@@ -1,0 +1,100 @@
+Shader "ABPlayer/Lecture"
+{
+    Properties
+    {
+        _MainTex ("Desk, paper, weave, terrazzo", 2D) = "white" {}
+        _Boards ("Chalkboards, campus, notices", 2D) = "white" {}
+        _SunDepth ("Baked daylight", 2D) = "white" {}
+        _Window ("Window projection", Vector) = (.32,.38,5.25,12)
+        _VenueLighting ("Film tint and exposure", Vector) = (0,0,0,1)
+    }
+    SubShader
+    {
+        Tags { "Queue"="Geometry" "RenderType"="Opaque" }
+        Pass
+        {
+            CGPROGRAM
+            #pragma target 3.0
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile_instancing
+            #include "UnityCG.cginc"
+            sampler2D _MainTex, _Boards, _SunDepth;
+            float4 _SunDepth_TexelSize, _Window;
+            half4 _VenueLighting;
+            struct Input
+            {
+                float4 p:POSITION;
+                half3 normal:NORMAL;
+                float4 uv:TEXCOORD0;
+                half4 color:COLOR;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+            struct Output
+            {
+                float4 pos:SV_POSITION;
+                float3 uv:TEXCOORD0;
+                float3 sun:TEXCOORD1;
+                half4 base:TEXCOORD2;
+                half4 light:TEXCOORD3;
+                half3 reflection:TEXCOORD4;
+                UNITY_VERTEX_OUTPUT_STEREO
+            };
+            Output vert(Input v)
+            {
+                Output o;
+                UNITY_SETUP_INSTANCE_ID(v);
+                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
+                o.pos=UnityObjectToClipPos(v.p);
+                o.uv=v.uv.xyz;
+                o.base=half4(v.color.rgb*v.color.rgb*4,v.color.a);
+                float3 p=v.p.xyz;
+                float x=p.x+_Window.z;
+                o.sun=float3(.5+(p.z-x*_Window.x)/_Window.w,2*(p.y+x*_Window.y)/_Window.w,(x+.25)/_Window.w);
+                half3 n=v.normal;
+                half3 key=normalize(half3(-1,_Window.y,-_Window.x));
+                half3 eye=normalize(ObjSpaceViewDir(v.p));
+                half3 ray=reflect(-eye,n);
+                half rim=1-saturate(dot(n,eye));
+                half sheen=saturate(dot(ray,key));
+                sheen*=sheen; sheen*=sheen; sheen*=sheen; sheen*=sheen;
+                half sky=saturate(.49h-.091h*p.x)*(.55h+saturate(-n.x)+.62h*saturate(n.y));
+                half down=saturate(n.y*.63h+.37h);
+                half wall=saturate((p.z-3.95h)*1.4h)*saturate(n.z*-.95h);
+                half wash=wall*saturate(1-abs(abs(p.x)-3.56h)*.65h)*saturate(1-abs(p.y-3.10h)*.63h);
+                half3 fill=half3(.145,.152,.178)+sky*half3(.31,.46,.65)
+                    +down*half3(.30,.263,.22)+wall*half3(.32,.29,.23)
+                    +wash*half3(.52,.46,.32);
+                o.light=half4(fill,saturate(dot(n,key)));
+                o.reflection=(rim*rim*.14h+sheen*.48h)*v.uv.w*half3(1,.91,.81);
+                return o;
+            }
+            half daylight(float3 s,half cosine)
+            {
+                float2 e=_SunDepth_TexelSize.xy*1.1;
+                float4 z;
+                z.x=tex2Dlod(_SunDepth,float4(s.xy+e*float2(.87,.37),0,0)).r;
+                z.y=tex2Dlod(_SunDepth,float4(s.xy-e*float2(.87,.37),0,0)).r;
+                z.z=tex2Dlod(_SunDepth,float4(s.xy+e*float2(.37,-.87),0,0)).r;
+                z.w=tex2Dlod(_SunDepth,float4(s.xy-e*float2(.37,-.87),0,0)).r;
+                float bias=.0008+.0018*(1-cosine);
+                return dot(smoothstep(s.z-bias-.00065,s.z-bias+.00065,z),float4(.25,.25,.25,.25));
+            }
+            half4 frag(Output i):SV_Target
+            {
+                if(i.uv.z<-.5) return half4(0,0,0,1);
+                half3 albedo=i.base.rgb;
+                if(i.uv.z>1.5) albedo*=tex2D(_Boards,i.uv.xy).rgb;
+                else if(i.uv.z>.5) albedo*=tex2D(_MainTex,i.uv.xy).rgb;
+                if(i.base.a<.5h) return half4(albedo*_VenueLighting.a,1);
+                half sun=0;
+                UNITY_BRANCH if(i.light.w>.025h && i.sun.y<.63 && abs(i.sun.x-.5)<.439)
+                    sun=i.light.w*daylight(i.sun,i.light.w);
+                half3 light=i.light.rgb+half3(3.42,2.34,1.18)*sun;
+                half3 color=(albedo*light+i.reflection)*_VenueLighting.a;
+                return half4(color+_VenueLighting.rgb*(albedo*.18h+.006h),1);
+            }
+            ENDCG
+        }
+    }
+}

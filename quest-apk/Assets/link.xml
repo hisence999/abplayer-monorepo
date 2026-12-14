@@ -1,0 +1,8 @@
+<linker>
+  <!-- Preserve ABPlayer managed JNI/UnitySendMessage entry points and Wave 3 native LiteRT depth runtime in IL2CPP Release builds -->
+  <assembly fullname="Assembly-CSharp">
+    <type fullname="ABPlayer.MyVulkanSurfacePlugin" preserve="all"/>
+    <type fullname="ABPlayer.OnDeviceDepthController" preserve="all"/>
+    <type fullname="ABPlayer.VideoPlayerManager" preserve="all"/>
+  </assembly>
+</linker>

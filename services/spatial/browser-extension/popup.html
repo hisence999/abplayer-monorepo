@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Spatial 3D 登录态同步</title>
+  <style>
+    body {
+      width: 320px;
+      margin: 0;
+      padding: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      background: #10141d;
+      color: #eef2f8;
+    }
+    h3 { margin: 0 0 6px; font-size: 15px; }
+    .sub { color: #93a0b8; font-size: 12px; margin-bottom: 12px; line-height: 1.45; }
+    .box {
+      background: #171d2a;
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+      font-size: 12px;
+      line-height: 1.6;
+    }
+    .ok { color: #36d399; }
+    .warn { color: #fbbd23; }
+    .err { color: #f87272; }
+    button {
+      width: 100%;
+      padding: 9px 12px;
+      border: none;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      background: linear-gradient(135deg, #2b8aff, #56b4ff);
+      color: #fff;
+      margin-bottom: 8px;
+    }
+    button.ghost {
+      background: rgba(255,255,255,0.08);
+      color: #eef2f8;
+      border: 1px solid rgba(255,255,255,0.12);
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .row { display: flex; gap: 8px; }
+    .row button { flex: 1; margin-bottom: 0; font-size: 12px; padding: 7px 8px; }
+    #log { margin-top: 10px; font-size: 12px; min-height: 20px; line-height: 1.45; word-break: break-word; }
+  </style>
+</head>
+<body>
+  <h3>Spatial 3D 登录态同步</h3>
+  <div class="sub">仅读取当前浏览器的 B站 会话，直接推送到本机 <code>127.0.0.1:8790</code>，不经过任何外部服务器。</div>
+  <div id="statusBox" class="box">正在检测 8790 服务状态...</div>
+  <button id="syncBiliBtn">一键同步 B站 登录态</button>
+  <div id="log"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

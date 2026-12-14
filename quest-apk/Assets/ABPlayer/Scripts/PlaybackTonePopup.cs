@@ -1,0 +1,506 @@
+using System;
+using System.Collections.Generic;
+using Oculus.Interaction;
+using Oculus.Interaction.Surfaces;
+using TMPro;
+using UnityEngine;
+using UnityEngine.UI;
+using static ABPlayer.CatalogWidgets;
+using Tone = ABPlayer.MyVulkanSurfacePlugin.PictureTone;
+using QualityTier = ABPlayer.MyVulkanSurfacePlugin.PlaybackQualityTier;
+
+namespace ABPlayer
+{
+    /// <summary>
+    /// Unified frosted-glass Quality, Playback Speed &amp; Picture Tone popup
+    /// (清晰度: Auto / 4K / 1080P60 / 1080P / 720P + 倍速: 0.5x..2.0x + 色调预设 &amp; 四通道微调)
+    /// using ABPlayer's 3-node Quest-safe raycast &amp; Underlay -5 overlay architecture.
+    /// </summary>
+    public sealed class PlaybackTonePopup : MonoBehaviour
+    {
+        static readonly Vector2 PanelSize = new(680f, 498f);
+        const float PadX = 28f;
+        const float ControlX = 116f;
+        const float ControlWidth = 680f - ControlX - PadX;
+        static readonly string[] ChannelLabels = { "亮度", "对比度", "色温", "色调" };
+        static readonly string[] PresetLabels = { "原色", "暖色", "冷色" };
+        static readonly float[] SpeedChoices = { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f };
+        static readonly string[] SpeedLabels = { "0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x" };
+        static readonly (string key, string label)[] DefaultQualities =
+        {
+            ("auto", "自动"),
+            ("4k", "4K"),
+            ("1080p60", "1080P60"),
+            ("1080p", "1080P"),
+            ("720p", "720P")
+        };
+
+        CatalogAppearance cachedStyle;
+        MyVulkanSurfacePlugin player;
+        VideoPlayerManager manager;
+        TopBarPanelView topBar;
+        FloatingOverlayHost host;
+        RectTransform front;
+        RectTransform qualityPillsHost;
+        readonly List<Button> qualityButtons = new();
+        readonly List<string> qualityKeys = new();
+        readonly List<string> qualityDisplayLabels = new();
+        string lastQualitySignature = "";
+        TMP_Text qualityHint;
+        readonly Button[] speedButtons = new Button[6];
+        readonly Button[] presetButtons = new Button[3];
+        readonly Slider[] sliders = new Slider[4];
+        readonly TMP_Text[] valueLabels = new TMP_Text[4];
+        Button resetButton;
+        Action<string> feedbackSink;
+        bool syncing, dirty;
+
+        public bool IsOpen => host != null && host.IsOpen;
+        public bool IsHovered => host != null && host.IsHovered;
+        public RectTransform Front => front;
+        public BoxCollider HitCollider => host?.HitCollider;
+
+        internal void Initialize(CatalogHomeView catalog, MyVulkanSurfacePlugin videoPlayer, TopBarPanelView owner) =>
+            Initialize(catalog ? catalog.Style : CatalogAppearance.Active,
+                FloatingOverlayHost.ResolveSharedUiParent(catalog, owner), videoPlayer, PlayerApp.GetVideoPlayerManager(), owner, null);
+
+        internal void Initialize(CatalogAppearance style, Transform sharedUiParent, MyVulkanSurfacePlugin videoPlayer, TopBarPanelView owner) =>
+            Initialize(style, sharedUiParent, videoPlayer, PlayerApp.GetVideoPlayerManager(), owner, null);
+
+        internal void Initialize(CatalogAppearance style, Transform sharedUiParent, MyVulkanSurfacePlugin videoPlayer,
+            VideoPlayerManager playerManager, TopBarPanelView owner, Action<string> onFeedback = null)
+        {
+            player = videoPlayer;
+            manager = playerManager ? playerManager : PlayerApp.GetVideoPlayerManager();
+            topBar = owner;
+            feedbackSink = onFeedback;
+            cachedStyle = style ? style : CatalogAppearance.Active;
+
+            host = new FloatingOverlayHost(
+                "Tone popup root", "Tone popup",
+                PanelSize, PanelSize,
+                sortingOrderOffset: 20,
+                captureLayer: OverlayCaptureLayers.PlaybackPopover,
+                style: cachedStyle,
+                sharedUiParent: sharedUiParent,
+                owner: topBar);
+            front = host.Front;
+
+            BuildBody(cachedStyle);
+            if (player)
+            {
+                player.PictureSettingsChanged += RefreshVisuals;
+                player.QualityChanged += OnQualityChanged;
+                player.SpeedChanged += RefreshVisuals;
+            }
+            RefreshVisuals();
+        }
+
+        void OnQualityChanged(QualityTier _) => RefreshVisuals();
+
+        void BuildBody(CatalogAppearance style)
+        {
+            float w = PanelSize.x;
+
+            // Header row
+            var heading = PanelText(front, "Tone heading", "画质与色调", 22f, style.ink);
+            heading.font = style.cardTemplate.Title.font;
+            heading.fontStyle = FontStyles.Bold;
+            Box(heading.rectTransform, PadX, 18f, 240f, 34f);
+
+            var formatBtn = PillButton(front, "空间格式", () =>
+            {
+                Haptics.Click();
+                Close();
+                topBar?.FormatPopup?.Open();
+            }, style, false, false, 16.5f);
+            formatBtn.name = "空间格式";
+            Box((RectTransform)formatBtn.transform, w - PadX - 96f - 10f - 110f - 10f - 112f, 17f, 112f, 36f);
+
+            resetButton = PillButton(front, "恢复默认", () =>
+            {
+                Haptics.Click();
+                dirty = true;
+                player?.ResetPictureSettings();
+            }, style, false, false, 16.5f);
+            resetButton.name = "恢复默认";
+            Box((RectTransform)resetButton.transform, w - PadX - 96f - 10f - 110f, 17f, 110f, 36f);
+
+            var closeBtn = PillButton(front, "× 关闭", () => { Haptics.Click(); Close(); }, style, false, false, 16.5f);
+            closeBtn.name = "关闭";
+            Box((RectTransform)closeBtn.transform, w - PadX - 96f, 17f, 96f, 36f);
+
+            // Row 1: Dynamic Quality selector (自动 / 4K / 1080P60 / 1080P / 720P...)
+            var qLbl = PanelText(front, "Quality label", "清晰度", 17.5f, new Color(1f, 1f, 1f, .92f));
+            qLbl.fontStyle = FontStyles.Bold;
+            Box(qLbl.rectTransform, PadX, 74f, 82f, 32f);
+            qualityPillsHost = Rect(front, "Quality pills");
+            Box(qualityPillsHost, ControlX, 70f, ControlWidth, 38f);
+            RebuildQualityPillsIfNeeded();
+
+            qualityHint = PanelText(front, "Quality hint", "", 14f, style.muted);
+            Box(qualityHint.rectTransform, ControlX, 112f, ControlWidth, 20f);
+
+            // Row 2: Playback Speed (0.5x .. 2.0x)
+            var spLbl = PanelText(front, "Speed label", "倍速", 17.5f, new Color(1f, 1f, 1f, .92f));
+            spLbl.fontStyle = FontStyles.Bold;
+            Box(spLbl.rectTransform, PadX, 142f, 82f, 32f);
+            const float speedGap = 8f;
+            float speedPillW = (ControlWidth - speedGap * (SpeedLabels.Length - 1)) / SpeedLabels.Length;
+            for (int i = 0; i < SpeedLabels.Length; i++)
+            {
+                float targetSpeed = SpeedChoices[i];
+                string cap = SpeedLabels[i];
+                var btn = PillButton(front, cap, () => SelectSpeed(targetSpeed, cap), style, false, false, 15f);
+                btn.name = "倍速_" + cap;
+                Box((RectTransform)btn.transform, ControlX + i * (speedPillW + speedGap), 138f, speedPillW, 36f);
+                speedButtons[i] = btn;
+            }
+
+            // Hairline divider separating Stream Quality/Speed from Picture Tone
+            var divider = Rect(front, "Header divider");
+            Box(divider, PadX, 188f, w - PadX * 2f, 1.5f);
+            Surface(divider, new Color(1f, 1f, 1f, .22f), false, null);
+
+            // Row 3: Tone Preset pills row
+            var presetLbl = PanelText(front, "Preset label", "色调预设", 17.5f, new Color(1f, 1f, 1f, .92f));
+            presetLbl.fontStyle = FontStyles.Bold;
+            Box(presetLbl.rectTransform, PadX, 204f, 84f, 32f);
+
+            for (int i = 0; i < PresetLabels.Length; i++)
+            {
+                var preset = (Tone)i;
+                var btn = PillButton(front, PresetLabels[i], () =>
+                {
+                    Haptics.Click();
+                    dirty = true;
+                    player?.SetPictureTone(preset);
+                }, style, false, false, 16.5f);
+                btn.name = PresetLabels[i];
+                Box((RectTransform)btn.transform, ControlX + i * 134f, 200f, 122f, 36f);
+                presetButtons[i] = btn;
+            }
+
+            // 4 channel sliders (Brightness, Contrast, Temp, Tint)
+            for (int ch = 0; ch < 4; ch++)
+            {
+                int channel = ch;
+                float rowY = 252f + ch * 56f;
+                string label = ChannelLabels[ch];
+
+                var nameTxt = PanelText(front, label + " label", label, 18f, Color.white);
+                nameTxt.fontStyle = FontStyles.Bold;
+                Box(nameTxt.rectTransform, PadX, rowY + 4f, 72f, 34f);
+
+                var minus = PillButton(front, "-", () => Step(channel, -5), style, false, false, 22f);
+                minus.name = label + "-";
+                var minusTxt = minus.GetComponentInChildren<TMP_Text>(true);
+                if (minusTxt) minusTxt.fontStyle = FontStyles.Bold;
+                Box((RectTransform)minus.transform, ControlX, rowY + 4f, 36f, 34f);
+
+                sliders[ch] = BuildSlider(front, label + "滑块", ControlX + 46f, rowY + 4f, 338f, 34f, style, val =>
+                {
+                    if (syncing || !player) return;
+                    dirty = true;
+                    player.SetPictureValue(channel, Mathf.RoundToInt(val), persist: true);
+                });
+
+                var plus = PillButton(front, "+", () => Step(channel, 5), style, false, false, 22f);
+                plus.name = label + "+";
+                var plusTxt = plus.GetComponentInChildren<TMP_Text>(true);
+                if (plusTxt) plusTxt.fontStyle = FontStyles.Bold;
+                Box((RectTransform)plus.transform, ControlX + 394f, rowY + 4f, 36f, 34f);
+
+                var readout = PanelText(front, label + " value", "0", 16.5f, new Color(1f, 1f, 1f, .92f));
+                readout.alignment = TextAlignmentOptions.MidlineRight;
+                Box(readout.rectTransform, ControlX + 436f, rowY + 4f, 100f, 34f);
+                valueLabels[ch] = readout;
+            }
+        }
+
+        void SelectSpeed(float speed, string label)
+        {
+            Haptics.Click();
+            player?.SetPlaybackSpeed(speed, persist: false);
+            feedbackSink?.Invoke($"播放倍速：{label}");
+            RefreshVisuals();
+        }
+
+        void SelectQualityKey(string key, string label, bool available, bool requiresLogin)
+        {
+            Haptics.Click();
+            if (!available)
+            {
+                feedbackSink?.Invoke(requiresLogin ? $"{label} 需要先在设置扫码登录" : $"当前片源暂不支持 {label}");
+                return;
+            }
+            string prevKey = player ? player.CurrentQualityKey : "auto";
+            player?.SetPreferredQualityKey(key, persist: true);
+            if (!manager) manager = PlayerApp.GetVideoPlayerManager();
+            bool reloaded = manager != null && manager.ReloadWithPreferredQuality(prevKey);
+            feedbackSink?.Invoke(reloaded ? $"正在重建解码器并续播 · {label}" : $"清晰度偏好 · {label}");
+            RefreshVisuals();
+        }
+
+        static string FormatQualityLabel(string key, string rawLabel)
+        {
+            if (!string.IsNullOrWhiteSpace(rawLabel)) return rawLabel.Trim();
+            return MyVulkanSurfacePlugin.NormalizeQualityKey(key) switch
+            {
+                "auto" => "自动",
+                "8k" => "8K",
+                "4k" => "4K",
+                "2k" => "2K",
+                "1080p60" => "1080P60",
+                "1080p" => "1080P",
+                "720p60" => "720P60",
+                "720p" => "720P",
+                "480p" => "480P",
+                "360p" => "360P",
+                _ => string.IsNullOrWhiteSpace(key) ? "自动" : key.Trim().ToUpperInvariant()
+            };
+        }
+
+        void RebuildQualityPillsIfNeeded()
+        {
+            if (!qualityPillsHost || cachedStyle == null) return;
+            if (!manager) manager = PlayerApp.GetVideoPlayerManager();
+            var dynamicList = manager != null ? manager.AvailableQualities : null;
+            var entries = new List<(string key, string label, bool available, bool requiresLogin)>(7)
+            {
+                ("auto", "自动", true, false)
+            };
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "auto" };
+
+            if (dynamicList != null && dynamicList.Count > 0)
+            {
+                for (int i = 0; i < dynamicList.Count && entries.Count < 7; i++)
+                {
+                    var opt = dynamicList[i];
+                    if (opt == null) continue;
+                    string normKey = MyVulkanSurfacePlugin.NormalizeQualityKey(opt.Key);
+                    if (string.IsNullOrEmpty(normKey) || !seen.Add(normKey)) continue;
+                    entries.Add((normKey, FormatQualityLabel(normKey, opt.Label), opt.Available, opt.RequiresLogin));
+                }
+            }
+            else
+            {
+                for (int i = 1; i < DefaultQualities.Length; i++)
+                    entries.Add((DefaultQualities[i].key, DefaultQualities[i].label, true, false));
+            }
+
+            var sigSb = new System.Text.StringBuilder();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (i > 0) sigSb.Append('|');
+                sigSb.Append(entries[i].key).Append(':').Append(entries[i].label)
+                     .Append(':').Append(entries[i].available ? '1' : '0')
+                     .Append(':').Append(entries[i].requiresLogin ? '1' : '0');
+            }
+            string sig = sigSb.ToString();
+            if (sig == lastQualitySignature && qualityButtons.Count == entries.Count)
+                return;
+
+            lastQualitySignature = sig;
+            Clear(qualityPillsHost);
+            qualityButtons.Clear();
+            qualityKeys.Clear();
+            qualityDisplayLabels.Clear();
+
+            int count = entries.Count;
+            float gap = count >= 7 ? 5f : (count >= 6 ? 6f : 10f);
+            float pillW = (ControlWidth - gap * (count - 1)) / Math.Max(1, count);
+            float fontSize = count >= 7 ? 12.5f : (count >= 6 ? 13.5f : 15f);
+            for (int i = 0; i < count; i++)
+            {
+                var entry = entries[i];
+                var btn = PillButton(qualityPillsHost, entry.label,
+                    () => SelectQualityKey(entry.key, entry.label, entry.available, entry.requiresLogin),
+                    cachedStyle, false, false, fontSize);
+                btn.name = "清晰度_" + entry.label;
+                if (!entry.available)
+                {
+                    var txt = btn.GetComponentInChildren<TMP_Text>(true);
+                    if (txt) txt.color = new Color(1f, 1f, 1f, 0.45f);
+                }
+                Box((RectTransform)btn.transform, i * (pillW + gap), 0f, pillW, 38f);
+                qualityButtons.Add(btn);
+                qualityKeys.Add(entry.key);
+                qualityDisplayLabels.Add(entry.label);
+            }
+        }
+
+        static Slider BuildSlider(RectTransform parent, string name, float x, float y, float width, float height,
+            CatalogAppearance style, Action<float> onChanged)
+        {
+            var root = Rect(parent, name);
+            Box(root, x, y, width, height);
+            // Full-height transparent hit plate so VR ray clicks & drags anywhere along the slider cleanly.
+            Surface(root, Color.clear, true, null);
+
+            var track = Rect(root, "Track");
+            track.anchorMin = new Vector2(0f, .5f);
+            track.anchorMax = new Vector2(1f, .5f);
+            track.pivot = new Vector2(.5f, .5f);
+            track.offsetMin = new Vector2(8f, -4f);
+            track.offsetMax = new Vector2(-8f, 4f);
+            RoundedSurface(track, new Color(0f, 0f, 0f, .26f), 4f, false);
+
+            var fillArea = Rect(root, "Fill area");
+            fillArea.anchorMin = new Vector2(0f, .5f);
+            fillArea.anchorMax = new Vector2(1f, .5f);
+            fillArea.pivot = new Vector2(.5f, .5f);
+            fillArea.offsetMin = new Vector2(8f, -4f);
+            fillArea.offsetMax = new Vector2(-8f, 4f);
+
+            var fill = Rect(fillArea, "Fill");
+            fill.anchorMin = Vector2.zero;
+            fill.anchorMax = new Vector2(0.5f, 1f);
+            fill.offsetMin = fill.offsetMax = Vector2.zero;
+            RoundedSurface(fill, new Color(1f, 1f, 1f, .86f), 4f, false);
+
+            var centerTick = Rect(root, "Neutral tick");
+            centerTick.anchorMin = centerTick.anchorMax = centerTick.pivot = new Vector2(.5f, .5f);
+            centerTick.anchoredPosition = Vector2.zero;
+            centerTick.sizeDelta = new Vector2(2f, 14f);
+            Surface(centerTick, new Color(1f, 1f, 1f, .72f), false, null);
+
+            // Keep handleArea height strictly equal to knob diameter (22px) so Slider's vertical stretch yields an exact circle.
+            var handleArea = Rect(root, "Handle slide area");
+            handleArea.anchorMin = new Vector2(0f, .5f);
+            handleArea.anchorMax = new Vector2(1f, .5f);
+            handleArea.pivot = new Vector2(.5f, .5f);
+            handleArea.offsetMin = new Vector2(11f, -11f);
+            handleArea.offsetMax = new Vector2(-11f, 11f);
+
+            var handle = Rect(handleArea, "Handle");
+            handle.sizeDelta = new Vector2(22f, 0f);
+            var handleImg = RoundedSurface(handle, Color.white, 11f, true);
+
+            var slider = root.gameObject.AddComponent<Slider>();
+            slider.direction = Slider.Direction.LeftToRight;
+            slider.transition = Selectable.Transition.None;
+            slider.minValue = MyVulkanSurfacePlugin.PictureMin;
+            slider.maxValue = MyVulkanSurfacePlugin.PictureMax;
+            slider.wholeNumbers = true;
+            slider.fillRect = fill;
+            slider.handleRect = handle;
+            slider.targetGraphic = handleImg;
+            slider.onValueChanged.AddListener(v => onChanged?.Invoke(v));
+            return slider;
+        }
+
+        void Step(int channel, int delta)
+        {
+            if (!player) return;
+            Haptics.Tick();
+            dirty = true;
+            player.SetPictureValue(channel, player.GetPictureValue(channel) + delta, persist: true);
+        }
+
+        public void Open(Transform customAnchor = null, bool placeAbove = false)
+        {
+            if (host == null) return;
+            RefreshVisuals();
+            host.Open(this, player, customAnchor, placeAbove);
+        }
+
+        public void Close()
+        {
+            if (host != null && host.Close(this))
+                FlushPrefs();
+        }
+
+        void FlushPrefs()
+        {
+            if (!dirty) return;
+            dirty = false;
+            var net = PlayerApp.GetNetworkManager();
+            if (net == null || !net.Connections.IsPreview) PlayerPrefs.Save();
+        }
+
+        public void Toggle(Transform customAnchor = null, bool placeAbove = false)
+        {
+            if (IsOpen) Close();
+            else Open(customAnchor, placeAbove);
+        }
+
+        void LateUpdate()
+        {
+            if (IsOpen) host.PlaceAtAnchor(player);
+        }
+
+        void OnDisable() => FlushPrefs();
+        void OnApplicationPause(bool paused) { if (paused) FlushPrefs(); }
+
+        public void RefreshVisuals()
+        {
+            if (!player) return;
+            syncing = true;
+            try
+            {
+                RebuildQualityPillsIfNeeded();
+                string qualityKey = MyVulkanSurfacePlugin.NormalizeQualityKey(player.CurrentQualityKey);
+                string activePrefLabel = FormatQualityLabel(qualityKey, "");
+                for (int i = 0; i < qualityButtons.Count && i < qualityKeys.Count; i++)
+                {
+                    bool selected = string.Equals(qualityKeys[i], qualityKey, StringComparison.OrdinalIgnoreCase);
+                    if (selected && i < qualityDisplayLabels.Count) activePrefLabel = qualityDisplayLabels[i];
+                    if (qualityButtons[i]) SetPillSelected(qualityButtons[i], selected);
+                }
+                if (qualityHint)
+                {
+                    int currentP = player.HighestResolutionP.Value;
+                    string activeQuality = manager?.ActiveSourceDescriptor?.ActiveQuality;
+                    string liveTier = !string.IsNullOrWhiteSpace(activeQuality)
+                        ? $"当前流 {FormatQualityLabel(activeQuality, "")}"
+                        : (currentP > 0 ? $"当前流 {currentP}P" : "正在探测流规格");
+                    qualityHint.text = $"已选 {activePrefLabel} · {liveTier} · 切换在线流会重建解码器并续播";
+                }
+                float curSpeed = player.PlaybackSpeed > 0.01f ? player.PlaybackSpeed : 1.0f;
+                for (int i = 0; i < speedButtons.Length; i++)
+                    if (speedButtons[i]) SetPillSelected(speedButtons[i], Mathf.Abs(curSpeed - SpeedChoices[i]) < 0.03f);
+
+                for (int i = 0; i < presetButtons.Length; i++)
+                {
+                    if (presetButtons[i]) SetPillSelected(presetButtons[i], player.MatchesTonePreset((Tone)i));
+                }
+                for (int ch = 0; ch < 4; ch++)
+                {
+                    int v = player.GetPictureValue(ch);
+                    if (sliders[ch]) sliders[ch].SetValueWithoutNotify(v);
+                    if (valueLabels[ch])
+                    {
+                        valueLabels[ch].text = FormatChannelValue(ch, v);
+                        valueLabels[ch].fontStyle = v != 0 ? FontStyles.Bold : FontStyles.Normal;
+                    }
+                }
+                if (resetButton) resetButton.interactable = !player.IsPictureNeutral;
+            }
+            finally { syncing = false; }
+        }
+
+        static string FormatChannelValue(int channel, int v)
+        {
+            if (v == 0) return "0";
+            return channel switch
+            {
+                2 => v > 0 ? $"暖 +{v}" : $"冷 {v}",
+                3 => v > 0 ? $"紫 +{v}" : $"绿 {v}",
+                _ => v > 0 ? $"+{v}" : v.ToString()
+            };
+        }
+
+        void OnDestroy()
+        {
+            FlushPrefs();
+            if (player)
+            {
+                player.PictureSettingsChanged -= RefreshVisuals;
+                player.QualityChanged -= OnQualityChanged;
+                player.SpeedChanged -= RefreshVisuals;
+            }
+            host?.Dispose();
+        }
+    }
+}

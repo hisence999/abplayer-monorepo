@@ -1,0 +1,35 @@
+# Unity calls public methods by name. The native renderer returns ImageReader leases by id.
+-keep class com.abplayer.xr.PlayerAPI { public *; private native <methods>; }
+-keepclassmembers class com.abplayer.xr.PlayerAPI {
+    public void SetPlaybackSpeed(float);
+    public void SetUnityRgbOutput(boolean, boolean, int, int);
+    public void SetOnDevice3DEnabled(boolean, boolean, float, float);
+    public void SetOnDevice3DParams(float, float);
+    public void NotifyOnDevice3DDiscontinuity();
+    public java.lang.String GetOnDevice3DStatus();
+    public void ClearFlatOVRSurface();
+}
+-keep class com.abplayer.xr.NativeDepthPipeline { private static native <methods>; }
+-keep,allowoptimization class com.abplayer.xr.HardwareFrames
+-keep class com.abplayer.xr.AbPlayerActivity { *; }
+-keep class com.abplayer.xr.ExternalLaunchParser { public *; }
+-keep class com.abplayer.xr.BiliAccountBridge { public *; }
+-keep class com.abplayer.xr.BiliWebLoginBridge { public *; }
+-keep class com.abplayer.xr.BiliWebLoginBridge$* { public *; }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.abplayer.xr.SpatialAudio { public *; }
+-keep,allowoptimization class com.abplayer.xr.VideoOutput
+-keep,allowoptimization class com.abplayer.xr.SpatialAudioProcessor
+-keep,allowoptimization class com.abplayer.xr.SpatialDsp
+-keep class com.abplayer.xr.OutputProbe { public *; }
+-keep,allowoptimization class androidx.media3.exoplayer.ExoPlayer
+-keep,allowoptimization class androidx.media3.exoplayer.dash.DashMediaSource
+-keep,allowoptimization class androidx.media3.exoplayer.dash.DashMediaSource$Factory { public <init>(...); }
+-keep,allowoptimization class androidx.media3.exoplayer.hls.HlsMediaSource
+-keep,allowoptimization class androidx.media3.exoplayer.source.MergingMediaSource
+-keep,allowoptimization class androidx.media3.exoplayer.source.ConcatenatingMediaSource2
+-keep,allowoptimization class androidx.media3.exoplayer.source.FilteringMediaSource
+-keep,allowoptimization class androidx.media3.exoplayer.source.SingleSampleMediaSource
+-keep,allowoptimization class androidx.media3.datasource.okhttp.OkHttpDataSource

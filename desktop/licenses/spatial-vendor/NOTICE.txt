@@ -1,0 +1,14 @@
+ABPlayer bundles unmodified pinned upstream source archives and stereo model
+weights for offline PC 3D initialization:
+
+- nunif (commit 45abf5eaa5f5a31ebfc93b6e0e1d6c57ed4b64ed) and iw3 stereo weights
+  Copyright (c) nagadomi — MIT License
+  https://github.com/nagadomi/nunif
+- Video-Depth-Anything_iw3 (commit e9541668c380524f128a3a75886c5f9143214554)
+  Apache License 2.0
+  https://github.com/nagadomi/Video-Depth-Anything_iw3
+- Depth-Anything_iw3 (commit 77edeb13b20a08b74ca914f2c691ae0b2cd24f6c)
+  Apache License 2.0
+  https://github.com/nagadomi/Depth-Anything_iw3
+
+Each bundled archive and checkpoint is SHA-256 verified before extraction or use.

@@ -1,0 +1,34 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 4ffe28ed022d3fe409646de633871e09, type: 3}
+  m_Name: crystal-grotto
+  m_EditorClassIdentifier: 
+  id: crystal-grotto
+  displayName: "\u751F\u7269\u8367\u5149\u6676\u6D1E"
+  subtitle: "\u6F6D\u6C34\u5012\u5F71 \xB7 \u6676\u7C07\u5149\u6CE2"
+  isPassthrough: 0
+  sortOrder: 10
+  accentColor: {r: 0.24, g: 0.85, b: 0.92, a: 1}
+  transitionVeilColor: {r: 0.025, g: 0.065, b: 0.105, a: 1}
+  thumbnail: {fileID: 21300000, guid: d40aff24d16830347ba44ffa88061b16, type: 3}
+  resourcesPrefabPath: Environments/CrystalGrotto/CrystalGrotto
+  supportsFilmLink: 1
+  requiresFilmMirrorTexture: 1
+  filmMirrorSize: {x: 256, y: 144}
+  usesAmbientFilmTint: 0
+  glassExposure: 1.65
+  hasReverb: 1
+  reverbName: "\u751F\u7269\u8367\u5149\u6676\u6D1E"
+  reverbRoomDb: -10.5
+  reverbDecay: 2.05
+  reverbDampHz: 4600
+  reverbSize: 1.35

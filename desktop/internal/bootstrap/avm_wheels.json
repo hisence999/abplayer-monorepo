@@ -1,0 +1,31 @@
+{
+  "requirements_sha256": "4d740e0e579086aba8f02f851bb3a55b63217607194fcb1a654b2db5ad275fa0",
+  "wheels": {
+    "annotated_doc-0.0.7-py3-none-any.whl": "6bc31bbbec6dfaaedc1676dbc11dbda96fe22a2b5c400e9ebad113fec44a9dc6",
+    "annotated_types-0.8.0-py3-none-any.whl": "f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0",
+    "anyio-4.16.0-py3-none-any.whl": "c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026",
+    "beautifulsoup4-4.15.0-py3-none-any.whl": "d6f88de62e1d4e38ecb1077eb9724cd0eff29d2a08ca16a401e9b9e93f117cf9",
+    "certifi-2026.11.20-py3-none-any.whl": "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
+    "charset_normalizer-3.5.3-cp311-cp311-win_amd64.whl": "cd5422fd4f8a7859846c9289e310dd95c0d1890c31819667942753e510f88f69",
+    "click-8.5.1-py3-none-any.whl": "8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37",
+    "colorama-0.4.6-py2.py3-none-any.whl": "4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6",
+    "fastapi-0.168.0-py3-none-any.whl": "9f16e57ab409c564c4e344bc40630150a37777f68166e83cac170ec23617bc98",
+    "h11-0.16.0-py3-none-any.whl": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86",
+    "idna-3.22-py3-none-any.whl": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4",
+    "opentelemetry_api-1.46.1-py3-none-any.whl": "d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5",
+    "pillow-13.0.0-cp311-cp311-win_amd64.whl": "d7710eb676e9bb68965cb045be0d333b4c0d7f9dfbaa7fbf121385b1588683d3",
+    "pydantic-2.14.4-py3-none-any.whl": "653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc",
+    "pydantic_core-2.50.5-cp311-cp311-win_amd64.whl": "d4ebf349b1b60049e80df5d9ea6725b1b7e434a7d006474b0f664fa72a6b3c75",
+    "python_multipart-0.0.34-py3-none-any.whl": "ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91",
+    "pywin32-312-cp311-cp311-win_amd64.whl": "d11417d84412f859b722fad0841b3614459ed0047f7542d8362e77884f6b6e8a",
+    "qrcode-8.2-py3-none-any.whl": "16e64e0716c14960108e85d853062c9e8bba5ca8252c0b4d0231b9df4060ff4f",
+    "requests-2.34.2-py3-none-any.whl": "2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0",
+    "send2trash-2.2.0-py3-none-any.whl": "7f540296d59744fbf2f88b0d6f3a484af78c94d3c20e0875a4d5eed61aef037c",
+    "soupsieve-2.10-py3-none-any.whl": "8596eb8967d744174820280fa62b4542a2e955bfaccca73ed8a13c6eb8e9b502",
+    "starlette-1.10.0-py3-none-any.whl": "478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4",
+    "typing_extensions-4.16.0-py3-none-any.whl": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+    "typing_inspection-0.4.5-py3-none-any.whl": "bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39",
+    "urllib3-2.8.0-py3-none-any.whl": "0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3",
+    "uvicorn-0.56.0-py3-none-any.whl": "978b4f27e7959078085df9213cc290aa1e3eb03de47dbee9dc3522dbd861827d"
+  }
+}

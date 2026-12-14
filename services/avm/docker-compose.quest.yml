@@ -1,0 +1,5 @@
+services:
+  avm:
+    image: avm-quest:local
+    build:
+      context: .

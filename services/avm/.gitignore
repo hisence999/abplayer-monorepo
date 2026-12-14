@@ -1,0 +1,79 @@
+# ----- Python -----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.Python
+venv/
+.venv/
+env/
+
+# ----- 运行时数据（含收藏/封面/数据库，不入库） -----
+/data/
+
+# ----- 本地工具（ffmpeg 等可选依赖二进制，不入库，按需本地安装） -----
+tools/
+!quest-client/theme-runtime/tools/
+!quest-client/theme-test/tools/
+
+# ----- 构建 / 打包产物 -----
+dist/
+build/
+*.spec
+
+# ----- 发布用压缩包（手动上传到 GitHub Releases，不入库） -----
+*.zip
+
+# ----- 前端依赖 -----
+web_src/node_modules/
+avm_web/node_modules/
+web_src/dist/
+*.tsbuildinfo
+
+# ----- npm 缓存 / PyInstaller 打包产物 -----
+.npmcache/
+dist_build/
+
+# ----- 日志与临时文件 -----
+*.log
+*.out
+*.err
+
+# ----- 根目录临时调试脚本（_ 前缀） -----
+/_*.py
+/_*.js
+/_*.html
+/_*.mjs
+/_*.txt
+/_*.png
+/_*.log
+/_*.out
+/_*.err
+/_c.txt
+/_cdp_profile/
+
+# ----- 运行时数据库（根目录 app.db 等同 data/ 库，不入库） -----
+app.db
+app/pics.db
+
+# ----- 打包产物（zip 解压目录 / 发布包，不入库） -----
+AVM-*-win64/
+dist/
+*.zip
+
+# ----- 系统 / 编辑器 -----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# ----- 个人笔记（不入库，仅本地保留） -----
+docs/todo.md
+TODO.md
+todo.md
+*.todo.md
+
+# Quest client local build state
+.gradle/
+local.properties
+*.apk

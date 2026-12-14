@@ -1,0 +1,38 @@
+# 片匣（AVM）容器编排示例
+#
+#   docker compose up -d --build
+#
+# 首次远程访问前在宿主机设置 AVM_ACCESS_TOKEN，日志不显示令牌。
+services:
+  avm:
+    build: .
+    container_name: avm
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      # 与宿主机文件属主对齐（NAS 上常见 1000，群晖常见实际用户 UID）
+      PUID: "1000"
+      PGID: "1000"
+      AVM_DATA_DIR: /data
+      AVM_ACCESS_TOKEN: "${AVM_ACCESS_TOKEN:-}"
+      # 刮削 / 下载需要走代理时，在这里声明（容器不会继承宿主机的代理环境变量）：
+      # HTTP_PROXY: "http://192.168.1.2:7890"
+      # HTTPS_PROXY: "http://192.168.1.2:7890"
+      # NO_PROXY: "localhost,127.0.0.1"
+    ports:
+      - "8770:8770"
+    volumes:
+      # 配置 / 数据库 / 封面 / 头像 / 预览图（务必持久化）
+      - ./data:/data
+      # 媒体库：路径按你的实际目录修改；建议只读挂载
+      - /path/to/your/media:/media:ro
+    # Chromium 依赖较大的 /dev/shm，给小了容易崩
+    shm_size: "256m"
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8770/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s

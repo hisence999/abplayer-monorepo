@@ -1,0 +1,34 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 4ffe28ed022d3fe409646de633871e09, type: 3}
+  m_Name: cloud-sea
+  m_EditorClassIdentifier: 
+  id: cloud-sea
+  displayName: "\u65E0\u8FB9\u665A\u971E\u4E91\u6D77"
+  subtitle: "\u66AE\u8272\u6D41\u4E91 \xB7 \u6D6E\u77F3\u6620\u5149"
+  isPassthrough: 0
+  sortOrder: 20
+  accentColor: {r: 0.98, g: 0.68, b: 0.44, a: 1}
+  transitionVeilColor: {r: 0.13, g: 0.08, b: 0.1, a: 1}
+  thumbnail: {fileID: 21300000, guid: 408f94397c1abe14db308dec451eada7, type: 3}
+  resourcesPrefabPath: Environments/CloudSea/CloudSea
+  supportsFilmLink: 1
+  requiresFilmMirrorTexture: 1
+  filmMirrorSize: {x: 256, y: 144}
+  usesAmbientFilmTint: 0
+  glassExposure: 1.05
+  hasReverb: 1
+  reverbName: "\u65E0\u8FB9\u665A\u971E\u4E91\u6D77"
+  reverbRoomDb: -18
+  reverbDecay: 1.35
+  reverbDampHz: 6200
+  reverbSize: 1.75

@@ -1,0 +1,466 @@
+# -*- coding: utf-8 -*-
+"""SQLite 连接与表结构。"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from typing import Any, Iterable, Iterator, Optional
+
+from .config import DB_PATH, ensure_dirs, read_only
+
+_INIT_LOCK = threading.Lock()
+_INITIALIZED = False
+_LIBRARY_ID = ""
+CODE_PREFIX_SQL = "upper(substr(code,1,CASE WHEN instr(code,'-')>1 THEN instr(code,'-')-1 ELSE length(code) END))"
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- PC 文件夹只在浏览时登记条目，不进入影片、刮削、推荐或观看历史表。
+CREATE TABLE IF NOT EXISTS pc_roots (
+    id TEXT PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    ordinal INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pc_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id < 1073741824),
+    root_id TEXT NOT NULL REFERENCES pc_roots(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    folder_id TEXT UNIQUE,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    session INTEGER NOT NULL DEFAULT 0,
+    position REAL NOT NULL DEFAULT 0,
+    watched_sec REAL NOT NULL DEFAULT 0,
+    closed INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(root_id, path)
+);
+
+-- Photos have their own grants, even when a video share points at the same folder.
+CREATE TABLE IF NOT EXISTS photo_roots (
+    id TEXT PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    ordinal INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS photo_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id < 2147483648),
+    root_id TEXT NOT NULL REFERENCES photo_roots(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    folder_id TEXT UNIQUE,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    UNIQUE(root_id, path)
+);
+
+CREATE TABLE IF NOT EXISTS movies (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    key             TEXT    NOT NULL UNIQUE,   -- 唯一归并键：番号或无番号时的路径指纹
+    code            TEXT    DEFAULT '',        -- 展示用番号
+    code_norm       TEXT    DEFAULT '',        -- 智能检索归一番号：半角/小写/去分隔符
+    has_code        INTEGER DEFAULT 0,
+    code_rule       TEXT    DEFAULT '',        -- 命中的识别规则名
+    title           TEXT    DEFAULT '',
+    original_title  TEXT    DEFAULT '',
+    plot            TEXT    DEFAULT '',
+    release_date    TEXT    DEFAULT '',
+    year            INTEGER,
+    runtime         INTEGER DEFAULT 0,         -- 分钟
+    studio_id       INTEGER REFERENCES studios(id) ON DELETE SET NULL,
+    publisher_id    INTEGER REFERENCES studios(id) ON DELETE SET NULL,
+    series_id       INTEGER REFERENCES series(id)  ON DELETE SET NULL,
+    director        TEXT    DEFAULT '',
+    rating          REAL    DEFAULT 0,
+    favorite        INTEGER DEFAULT 0,
+    watched         INTEGER DEFAULT 0,
+    play_count      INTEGER DEFAULT 0,
+    last_played     TEXT    DEFAULT '',
+    cover           TEXT    DEFAULT '',        -- data/covers 下的相对文件名
+    fanart          TEXT    DEFAULT '',
+    cover_source    TEXT    DEFAULT '',
+    subtitle        INTEGER DEFAULT 0,         -- 中文字幕
+    uncensored      INTEGER DEFAULT 0,
+    leak            INTEGER DEFAULT 0,
+    hd4k            INTEGER DEFAULT 0,
+    vr              INTEGER DEFAULT 0,
+    resolution      TEXT    DEFAULT '',        -- 解析出的分辨率标签 1080p/2160p/...
+    size            INTEGER DEFAULT 0,         -- 所有分片总字节数
+    file_count      INTEGER DEFAULT 0,
+    folder          TEXT    DEFAULT '',
+    scraped_at      TEXT    DEFAULT '',
+    scrape_source   TEXT    DEFAULT '',
+    note            TEXT    DEFAULT '',
+    created_at      TEXT    DEFAULT (datetime('now','localtime')),
+    updated_at      TEXT    DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS movie_files (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    movie_id  INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+    path      TEXT    NOT NULL UNIQUE,
+    filename  TEXT    DEFAULT '',
+    ext       TEXT    DEFAULT '',
+    size      INTEGER DEFAULT 0,
+    mtime     REAL    DEFAULT 0,
+    part      INTEGER DEFAULT 1,
+    missing   INTEGER DEFAULT 0,
+    missing_since TEXT  DEFAULT '',         -- 首次标记为「磁盘上已消失」的时间，用于宽限期清理
+    quick_hash INTEGER DEFAULT 0,           -- 内容指纹：size 与首尾采样哈希的 64 位摘要，用于精确去重
+    preferred  INTEGER DEFAULT 0            -- 1=该影片的播放文件；明细、串流与 Quest 都把它排在最前
+);
+
+CREATE TABLE IF NOT EXISTS actresses (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    name     TEXT NOT NULL UNIQUE,
+    alias    TEXT DEFAULT '',
+    avatar   TEXT DEFAULT '',
+    birthday TEXT DEFAULT '',
+    birthplace TEXT DEFAULT '',
+    hobby    TEXT DEFAULT '',
+    note     TEXT DEFAULT '',
+    favorite INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS genres  (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS studios (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS series  (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS tags    (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE);
+
+CREATE TABLE IF NOT EXISTS movie_actress (
+    movie_id   INTEGER NOT NULL REFERENCES movies(id)    ON DELETE CASCADE,
+    actress_id INTEGER NOT NULL REFERENCES actresses(id) ON DELETE CASCADE,
+    PRIMARY KEY (movie_id, actress_id)
+);
+CREATE TABLE IF NOT EXISTS movie_genre (
+    movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+    genre_id INTEGER NOT NULL REFERENCES genres(id) ON DELETE CASCADE,
+    PRIMARY KEY (movie_id, genre_id)
+);
+CREATE TABLE IF NOT EXISTS movie_tag (
+    movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+    tag_id   INTEGER NOT NULL REFERENCES tags(id)   ON DELETE CASCADE,
+    PRIMARY KEY (movie_id, tag_id)
+);
+
+CREATE TABLE IF NOT EXISTS scan_logs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT,
+    ended_at   TEXT,
+    added      INTEGER DEFAULT 0,
+    updated    INTEGER DEFAULT 0,
+    removed    INTEGER DEFAULT 0,
+    scanned    INTEGER DEFAULT 0,
+    message    TEXT DEFAULT ''
+);
+
+-- 刮削逐文件执行日志：记录每个文件/番号的刮削结果，便于查询与定位失败原因
+CREATE TABLE IF NOT EXISTS scrape_logs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    TEXT NOT NULL,                       -- 刮削任务标识（与 jobs 快照 key 对应）
+    started_at TEXT DEFAULT (datetime('now','localtime')),
+    file_path  TEXT DEFAULT '',
+    code       TEXT DEFAULT '',                     -- 解析出的番号
+    provider   TEXT DEFAULT '',                     -- 使用的刮削源
+    status     TEXT DEFAULT 'ok',                   -- ok | miss | error
+    reason     TEXT DEFAULT '',                     -- 失败/未命中原因（人类可读总结）
+    elapsed_ms INTEGER DEFAULT 0,                   -- 单文件耗时（毫秒）
+    movie_id   INTEGER,                             -- 命中后写入的影片 id（可选）
+    detail     TEXT DEFAULT ''                      -- 逐源明细 JSON：[{provider,status,reason,elapsed_ms}]
+);
+
+CREATE INDEX IF NOT EXISTS idx_sl_task    ON scrape_logs(task_id);
+CREATE INDEX IF NOT EXISTS idx_sl_status  ON scrape_logs(status);
+CREATE INDEX IF NOT EXISTS idx_sl_code    ON scrape_logs(code);
+CREATE INDEX IF NOT EXISTS idx_sl_started ON scrape_logs(started_at);
+
+-- 刮削「跳过名单」：沉淀已知稳定失败的影片，下次刮削自动跳过，避免反复重试浪费时间。
+-- 与 scrape_logs 的区别：logs 是历史流水，skip 是当前生效的「黑名单」。
+-- auto=1 表示由系统根据日志自动加入；auto=0 表示用户手动锁定（更不应被自动移除）。
+CREATE TABLE IF NOT EXISTS scrape_skip (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    movie_id   INTEGER NOT NULL UNIQUE,
+    code       TEXT DEFAULT '',
+    reason     TEXT DEFAULT '',
+    kind       TEXT DEFAULT 'miss',        -- miss | error：失败性质
+    count      INTEGER DEFAULT 1,          -- 连续失败次数
+    auto       INTEGER DEFAULT 1,          -- 1=系统自动加入 0=用户手动
+    created_at TEXT DEFAULT (datetime('now','localtime')),
+    updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_ss_movie   ON scrape_skip(movie_id);
+CREATE INDEX IF NOT EXISTS idx_ss_code    ON scrape_skip(code);
+
+CREATE INDEX IF NOT EXISTS idx_movies_code    ON movies(code);
+CREATE INDEX IF NOT EXISTS idx_movies_year    ON movies(year);
+CREATE INDEX IF NOT EXISTS idx_movies_studio  ON movies(studio_id);
+CREATE INDEX IF NOT EXISTS idx_movies_series  ON movies(series_id);
+CREATE INDEX IF NOT EXISTS idx_movies_created ON movies(created_at);
+CREATE INDEX IF NOT EXISTS idx_files_movie    ON movie_files(movie_id);
+CREATE INDEX IF NOT EXISTS idx_files_size     ON movie_files(size);
+CREATE INDEX IF NOT EXISTS idx_ma_actress     ON movie_actress(actress_id);
+CREATE INDEX IF NOT EXISTS idx_mg_genre       ON movie_genre(genre_id);
+
+CREATE TABLE IF NOT EXISTS watch_progress (
+    movie_id   INTEGER PRIMARY KEY REFERENCES movies(id) ON DELETE CASCADE,
+    file_id    INTEGER,
+    position   REAL DEFAULT 0,
+    duration   REAL DEFAULT 0,
+    finished   INTEGER DEFAULT 0,
+    updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS collections (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL,
+    cover_movie_id INTEGER,
+    created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS collection_items (
+    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    movie_id   INTEGER NOT NULL REFERENCES movies(id)    ON DELETE CASCADE,
+    position   INTEGER DEFAULT 0,
+    PRIMARY KEY (collection_id, movie_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wp_updated ON watch_progress(updated_at);
+CREATE INDEX IF NOT EXISTS idx_ci_coll    ON collection_items(collection_id);
+
+CREATE TABLE IF NOT EXISTS collection_playhead (
+    collection_id INTEGER PRIMARY KEY REFERENCES collections(id) ON DELETE CASCADE,
+    movie_id      INTEGER NOT NULL REFERENCES movies(id)        ON DELETE CASCADE,
+    updated_at    TEXT DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS watch_sessions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    movie_id   INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+    started_at TEXT DEFAULT (datetime('now','localtime')),
+    ended_at   TEXT,
+    start_pos  REAL DEFAULT 0,
+    end_pos    REAL DEFAULT 0,
+    watched_sec REAL DEFAULT 0,
+    finished   INTEGER DEFAULT 0,
+    method     TEXT DEFAULT 'external',
+    segments   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_ws_movie ON watch_sessions(movie_id);
+
+CREATE TABLE IF NOT EXISTS storage_roots (
+    path       TEXT PRIMARY KEY,
+    state      TEXT DEFAULT 'ok',
+    reason     TEXT DEFAULT '',
+    entries    INTEGER DEFAULT 0,
+    checked_at TEXT DEFAULT '',
+    last_ok_at TEXT DEFAULT ''
+);
+"""
+
+
+def _open_database() -> sqlite3.Connection:
+    if read_only():
+        return sqlite3.connect(DB_PATH.absolute().as_uri() + "?mode=ro", uri=True,
+                               timeout=30, check_same_thread=False)
+    return sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
+
+
+def _library_id(conn: sqlite3.Connection) -> str:
+    # 已有库的身份优先于启动参数。只读旧库可在本进程内临时派发身份。
+    sql = "SELECT value FROM meta WHERE key='library_id'"
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+        row = conn.execute(sql).fetchone()
+        if row:
+            return str(uuid.UUID(row[0]))
+    value = os.getenv("AVM_LIBRARY_ID", "").strip()
+    identity = str(uuid.UUID(value) if value else uuid.uuid4())
+    if read_only():
+        return identity
+    conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES ('library_id',?)", (identity,))
+    conn.commit()
+    return str(uuid.UUID(conn.execute(sql).fetchone()[0]))
+
+
+def library_id() -> str:
+    init_db()
+    return _LIBRARY_ID
+
+
+def init_db() -> None:
+    global _INITIALIZED, _LIBRARY_ID
+    with _INIT_LOCK:
+        if _INITIALIZED:
+            return
+        if not read_only():
+            ensure_dirs()
+        conn = _open_database()
+        try:
+            if not read_only():
+                conn.executescript(SCHEMA)
+                _migrate(conn)
+            _LIBRARY_ID = _library_id(conn)
+        finally:
+            conn.close()
+        _INITIALIZED = True
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """为新版本新增的列做 ALTER 迁移，保证老库可平滑升级。"""
+    movie_cols = {r[1] for r in conn.execute("PRAGMA table_info(movies)").fetchall()}
+    if "code_norm" not in movie_cols:
+        conn.execute("ALTER TABLE movies ADD COLUMN code_norm TEXT DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_movies_codenorm ON movies(code_norm)")
+        # 存量番号归一化：用 Python 的 _smart_code（半角/小写/去分隔符/全角转半角）全部重算，
+        # 避免依赖 SQLite 的 LOWER，保证 code_norm 一律小写，大小写搜索都能命中。
+        from .store import _smart_code
+        for code, mid in conn.execute("SELECT code, id FROM movies WHERE code <> ''"):
+            conn.execute("UPDATE movies SET code_norm = ? WHERE id = ?", (_smart_code(code), mid))
+    if "resolution" not in movie_cols:
+        conn.execute("ALTER TABLE movies ADD COLUMN resolution TEXT DEFAULT ''")
+    if "watchlist" not in movie_cols:
+        conn.execute("ALTER TABLE movies ADD COLUMN watchlist INTEGER DEFAULT 0")
+    if "fanart_source" not in movie_cols:
+        conn.execute("ALTER TABLE movies ADD COLUMN fanart_source TEXT DEFAULT ''")
+    file_cols = {r[1] for r in conn.execute("PRAGMA table_info(movie_files)").fetchall()}
+    if "quick_hash" not in file_cols:
+        conn.execute("ALTER TABLE movie_files ADD COLUMN quick_hash INTEGER DEFAULT 0")
+    if "missing_since" not in file_cols:
+        conn.execute("ALTER TABLE movie_files ADD COLUMN missing_since TEXT DEFAULT ''")
+    if "preferred" not in file_cols:
+        conn.execute("ALTER TABLE movie_files ADD COLUMN preferred INTEGER DEFAULT 0")
+    # 依赖新列的索引统一在迁移阶段补齐（此时列已存在），避免旧库 executescript 时报错
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_files_hash ON movie_files(quick_hash)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_movies_res ON movies(resolution)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_movies_director ON movies(director) WHERE director<>''")
+    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_movies_prefix ON movies({CODE_PREFIX_SQL}) WHERE has_code=1")
+    # 新增的发现/片单相关表（已完成库也能平滑升级）
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS watch_progress ("
+        "movie_id INTEGER PRIMARY KEY REFERENCES movies(id) ON DELETE CASCADE, "
+        "position REAL DEFAULT 0, duration REAL DEFAULT 0, finished INTEGER DEFAULT 0, "
+        "updated_at TEXT DEFAULT (datetime('now','localtime')))")
+    progress_cols = {r[1] for r in conn.execute("PRAGMA table_info(watch_progress)")}
+    if "file_id" not in progress_cols:
+        conn.execute("ALTER TABLE watch_progress ADD COLUMN file_id INTEGER")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS collections ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, "
+        "cover_movie_id INTEGER, created_at TEXT DEFAULT (datetime('now','localtime')))")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS collection_items ("
+        "collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE, "
+        "movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE, "
+        "position INTEGER DEFAULT 0, PRIMARY KEY (collection_id, movie_id))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_wp_updated ON watch_progress(updated_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ci_coll    ON collection_items(collection_id)")
+    # 观看历史 / 分段记录（A+B 档）
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS watch_sessions ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE, "
+        "started_at TEXT DEFAULT (datetime('now','localtime')), ended_at TEXT, "
+        "start_pos REAL DEFAULT 0, end_pos REAL DEFAULT 0, watched_sec REAL DEFAULT 0, "
+        "finished INTEGER DEFAULT 0, method TEXT DEFAULT 'external', segments TEXT)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS storage_roots ("
+        "path TEXT PRIMARY KEY, state TEXT DEFAULT 'ok', reason TEXT DEFAULT '', "
+        "entries INTEGER DEFAULT 0, checked_at TEXT DEFAULT '', last_ok_at TEXT DEFAULT '')")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ws_movie ON watch_sessions(movie_id)")
+    # 关注女优 / 智能清单 / 预览图墙
+    actress_cols = {r[1] for r in conn.execute("PRAGMA table_info(actresses)").fetchall()}
+    if "followed" not in actress_cols:
+        conn.execute("ALTER TABLE actresses ADD COLUMN followed INTEGER DEFAULT 0")
+    if "height" not in actress_cols:
+        conn.execute("ALTER TABLE actresses ADD COLUMN height TEXT DEFAULT ''")
+    if "bust" not in actress_cols:
+        conn.execute("ALTER TABLE actresses ADD COLUMN bust TEXT DEFAULT ''")
+    if "waist" not in actress_cols:
+        conn.execute("ALTER TABLE actresses ADD COLUMN waist TEXT DEFAULT ''")
+    if "hip" not in actress_cols:
+        conn.execute("ALTER TABLE actresses ADD COLUMN hip TEXT DEFAULT ''")
+    if "cup" not in actress_cols:
+        conn.execute("ALTER TABLE actresses ADD COLUMN cup TEXT DEFAULT ''")
+    if "birthplace" not in actress_cols:
+        conn.execute("ALTER TABLE actresses ADD COLUMN birthplace TEXT DEFAULT ''")
+    if "hobby" not in actress_cols:
+        conn.execute("ALTER TABLE actresses ADD COLUMN hobby TEXT DEFAULT ''")
+    if "profile" not in actress_cols:
+        conn.execute("ALTER TABLE actresses ADD COLUMN profile TEXT DEFAULT ''")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_act_follow ON actresses(followed)")
+    coll_cols = {r[1] for r in conn.execute("PRAGMA table_info(collections)").fetchall()}
+    if "kind" not in coll_cols:
+        conn.execute("ALTER TABLE collections ADD COLUMN kind TEXT DEFAULT 'manual'")
+    if "rule" not in coll_cols:
+        conn.execute("ALTER TABLE collections ADD COLUMN rule TEXT DEFAULT ''")
+    if "system_key" not in coll_cols:
+        conn.execute("ALTER TABLE collections ADD COLUMN system_key TEXT DEFAULT ''")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS movie_previews ("
+        "movie_id INTEGER PRIMARY KEY REFERENCES movies(id) ON DELETE CASCADE, "
+        "paths TEXT DEFAULT '', quality TEXT DEFAULT 'smart', "
+        "created_at TEXT DEFAULT (datetime('now','localtime')))")
+    # 老库平滑升级：movie_previews 补 quality 列（记录生成时的密度档位，用于按需懒刷新）
+    pv_cols = {r[1] for r in conn.execute("PRAGMA table_info(movie_previews)").fetchall()}
+    if "quality" not in pv_cols:
+        conn.execute("ALTER TABLE movie_previews ADD COLUMN quality TEXT DEFAULT 'smart'")
+    # 字幕文件登记：扫描发现或字幕包匹配对齐后写入，供前端展示与播放器自动加载
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS movie_subtitles ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE, "
+        "file_path TEXT NOT NULL, filename TEXT NOT NULL, "
+        "lang TEXT DEFAULT '', source TEXT DEFAULT 'matched', "
+        "created_at TEXT DEFAULT (datetime('now','localtime')))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sub_movie ON movie_subtitles(movie_id)")
+    # 刮削日志逐源明细：老库补 detail 列
+    log_cols = {r[1] for r in conn.execute("PRAGMA table_info(scrape_logs)").fetchall()}
+    if "detail" not in log_cols:
+        conn.execute("ALTER TABLE scrape_logs ADD COLUMN detail TEXT DEFAULT ''")
+    conn.commit()
+
+
+def connect() -> sqlite3.Connection:
+    init_db()
+    conn = _open_database()
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+@contextmanager
+def db() -> Iterator[sqlite3.Connection]:
+    """事务上下文：正常结束提交，异常回滚。"""
+    conn = connect()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def query_all(conn: sqlite3.Connection, sql: str, params: Iterable[Any] = ()) -> list[dict]:
+    return [dict(r) for r in conn.execute(sql, tuple(params)).fetchall()]
+
+
+def query_one(conn: sqlite3.Connection, sql: str, params: Iterable[Any] = ()) -> Optional[dict]:
+    row = conn.execute(sql, tuple(params)).fetchone()
+    return dict(row) if row else None
+
+
+def scalar(conn: sqlite3.Connection, sql: str, params: Iterable[Any] = (), default: Any = 0) -> Any:
+    row = conn.execute(sql, tuple(params)).fetchone()
+    if row is None or row[0] is None:
+        return default
+    return row[0]

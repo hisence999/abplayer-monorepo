@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          xmlns:tools="http://schemas.android.com/tools"
+          android:installLocation="auto">
+    <supports-screens android:smallScreens="true" android:normalScreens="true"
+                      android:largeScreens="true" android:xlargeScreens="true" android:anyDensity="true"/>
+    <uses-permission android:name="com.oculus.permission.BOUNDARY_VISIBILITY"/>
+    <!-- OpenXR 1.15 adds both entries whenever Quest Pro is in the device list. -->
+    <uses-feature android:name="oculus.software.eye_tracking" tools:node="remove"/>
+    <uses-permission android:name="com.oculus.permission.EYE_TRACKING" tools:node="remove"/>
+    <application android:icon="@mipmap/app_icon" android:roundIcon="@mipmap/app_icon_round" android:banner="@drawable/abplayer_launcher_banner" android:label="@string/app_name">
+        <meta-data android:name="unity.splash-enable" android:value="false" tools:replace="android:value"/>
+        <!-- Required on API 31+ (targetSdk 34) so LiteRT 2.4.1 ML Drift GPU can dlopen vendor OpenCL drivers (mirrors official LiteRT v2.4.1 AndroidManifest). -->
+        <uses-native-library android:name="libOpenCL.so" android:required="false"/>
+        <uses-native-library android:name="libOpenCL-car.so" android:required="false"/>
+        <uses-native-library android:name="libOpenCL-pixel.so" android:required="false"/>
+        <uses-native-library android:name="libGLES_mali.so" android:required="false"/>
+        <uses-native-library android:name="libvndksupport.so" android:required="false"/>
+        <!-- Replace default UnityPlayerActivity (and transitive AppUIActivity from com.unity.dt.app-ui) with singleTask immersive AbPlayerActivity so only one launcher exists. -->
+        <activity android:name="com.unity3d.player.UnityPlayerActivity" tools:node="remove"/>
+        <activity android:name="com.unity3d.player.appui.AppUIActivity" tools:node="remove"/>
+        <activity android:name="com.abplayer.xr.AbPlayerActivity"
+                  android:icon="@mipmap/app_icon"
+                  android:banner="@drawable/abplayer_launcher_banner"
+                  android:label="@string/app_name"
+                  android:theme="@style/UnityThemeSelector"
+                  android:screenOrientation="landscape"
+                  android:launchMode="singleTask"
+                  android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|fontScale|layoutDirection|density"
+                  android:resizeableActivity="false"
+                  android:exported="true">
+            <meta-data android:name="unityplayer.UnityActivity" android:value="true"/>
+            <meta-data android:name="com.oculus.vr.focusaware" android:value="true"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+                <category android:name="com.oculus.intent.category.VR"/>
+            </intent-filter>
+            <!-- Standard video & HLS external playback (cloud drives, file managers, MX Player contract). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:scheme="content"/>
+                <data android:scheme="file"/>
+                <data android:scheme="http"/>
+                <data android:scheme="https"/>
+                <data android:mimeType="video/*"/>
+                <data android:mimeType="application/vnd.apple.mpegurl"/>
+                <data android:mimeType="application/x-mpegURL"/>
+                <data android:mimeType="application/x-matroska"/>
+                <data android:mimeType="application/dash+xml"/>
+            </intent-filter>
+            <!-- Local file/content video URIs sent without an explicit MIME type (multi-dot patterns for API 29+ GLOB). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:scheme="file"/>
+                <data android:scheme="content"/>
+                <data android:host="*"/>
+                <data android:pathPattern=".*\\.mp4"/>
+                <data android:pathPattern=".*\\..*\\.mp4"/>
+                <data android:pathPattern=".*\\..*\\..*\\.mp4"/>
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.mp4"/>
+                <data android:pathPattern=".*\\.mkv"/>
+                <data android:pathPattern=".*\\..*\\.mkv"/>
+                <data android:pathPattern=".*\\..*\\..*\\.mkv"/>
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.mkv"/>
+                <data android:pathPattern=".*\\.webm"/>
+                <data android:pathPattern=".*\\..*\\.webm"/>
+                <data android:pathPattern=".*\\..*\\..*\\.webm"/>
+                <data android:pathPattern=".*\\.mov"/>
+                <data android:pathPattern=".*\\..*\\.mov"/>
+                <data android:pathPattern=".*\\..*\\..*\\.mov"/>
+                <data android:pathPattern=".*\\.m4v"/>
+                <data android:pathPattern=".*\\..*\\.m4v"/>
+                <data android:pathPattern=".*\\.ts"/>
+                <data android:pathPattern=".*\\..*\\.ts"/>
+                <data android:pathPattern=".*\\.m3u8"/>
+                <data android:pathPattern=".*\\..*\\.m3u8"/>
+                <data android:pathPattern=".*\\..*\\..*\\.m3u8"/>
+            </intent-filter>
+            <!-- Dedicated dual-track DeepLink contract (PiliPlus / external callers). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="abplayer" android:host="play"/>
+            </intent-filter>
+            <!-- Distribution pairing has a dedicated scheme. Keep this filter separate from external playback. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="abplayer-dist" android:host="config"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

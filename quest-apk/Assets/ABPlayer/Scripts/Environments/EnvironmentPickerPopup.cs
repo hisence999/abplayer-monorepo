@@ -1,0 +1,518 @@
+using System;
+using System.Collections.Generic;
+using TMPro;
+using UnityEngine;
+using UnityEngine.UI;
+using static ABPlayer.CatalogWidgets;
+
+namespace ABPlayer
+{
+    /// <summary>
+    /// Adaptive frosted-glass virtual environment picker bubble anchored above the
+    /// bottom drag-bar dock dot (FloatingOverlayHost / Underlay -5 / PlaybackPopover layer).
+    /// Automatically reflows its card grid as new environments are added to VirtualEnvironmentCatalog.
+    /// </summary>
+    public sealed class EnvironmentPickerPopup : MonoBehaviour
+    {
+        const float PadX = 24f;
+        const float HeaderH = 56f;
+        const float FooterH = 54f;
+        const float HeaderBtnY = 12f;
+        const float HeaderBtnH = 36f;
+        const float HeaderBtnGap = 10f;
+        const float CloseBtnW = 88f;
+        const float RecenterBtnW = 82f;
+        const float PassthroughBtnW = 108f;
+        const float FreeScreenBtnW = 138f;
+        const float CardGapX = 14f;
+        const float CardGapY = 14f;
+        const float CardWidth = 184f;
+        const float CardHeight = 136f;
+
+        readonly List<CardSlot> cardSlots = new List<CardSlot>();
+        CatalogAppearance cachedStyle;
+        MyVulkanSurfacePlugin player;
+        TopBarPanelView topBar;
+        FloatingOverlayHost host;
+        RectTransform front;
+        RectTransform cardsContainer;
+        Button returnFreeScreenButton;
+        Button quickPassthroughButton;
+        Button recenterButton;
+        Button closeButton;
+        Button filmLinkButton;
+        Button codeRainButton;
+        CardSlot hoveredCard;
+        float warmAt, dismissAt;
+        TMP_Text footerStatus;
+        Transform defaultAnchor;
+        Vector2 currentPanelSize = new Vector2(460f, 260f);
+
+        public bool IsOpen => host != null && host.IsOpen;
+        public bool IsHovered => host != null && host.IsHovered;
+        public RectTransform Front => front;
+        public BoxCollider HitCollider => host?.HitCollider;
+
+        sealed class CardSlot
+        {
+            public string EnvId;
+            public Color AccentColor;
+            public Button Button;
+            public Image CardBackground;
+            public Image SelectedRing;
+            public TMP_Text Title;
+            public TMP_Text Subtitle;
+            public RectTransform Preview;
+            public float Width;
+            public float Hover;
+        }
+
+        internal void Initialize(
+            CatalogAppearance style,
+            Transform sharedUiParent,
+            MyVulkanSurfacePlugin videoPlayer,
+            TopBarPanelView owner,
+            Transform anchor)
+        {
+            cachedStyle = style ? style : CatalogAppearance.Active;
+            player = videoPlayer ? videoPlayer : MyVulkanSurfacePlugin.Instance;
+            topBar = owner;
+            defaultAnchor = anchor;
+
+            ComputeLayout(out int cols, out int rows, out Vector2 size);
+            currentPanelSize = size;
+
+            host = new FloatingOverlayHost(
+                "Environment picker root",
+                "Environment picker",
+                currentPanelSize,
+                currentPanelSize,
+                sortingOrderOffset: 24,
+                captureLayer: OverlayCaptureLayers.PlaybackPopover,
+                style: cachedStyle,
+                sharedUiParent: sharedUiParent,
+                owner: topBar);
+            front = host.Front;
+
+            BuildBody(cachedStyle, cols, rows);
+
+            VirtualEnvironmentManager.EnvironmentChanged += OnEnvironmentStateChanged;
+            VirtualEnvironmentManager.FilmLinkChanged += OnFilmLinkStateChanged;
+            FixedVenueAdapter.SeatChanged += OnSeatStateChanged;
+            RefreshVisuals();
+        }
+
+        public void Open(Transform customAnchor = null)
+        {
+            if (host == null) return;
+            var anchor = customAnchor ? customAnchor : defaultAnchor;
+            dismissAt = 0f;
+            hoveredCard = null;
+            RefreshVisuals();
+            host.Open(this, player, anchor, placeAbove: true);
+        }
+
+        public void Toggle(Transform customAnchor = null)
+        {
+            if (IsOpen) Close();
+            else Open(customAnchor);
+        }
+
+        public bool Close() => host != null && host.Close(this);
+
+        void OnDisable()
+        {
+            if (IsOpen) Close();
+        }
+
+        void LateUpdate()
+        {
+            if (!IsOpen) return;
+            if (!player) player = MyVulkanSurfacePlugin.Instance;
+            if (player && player.IsPanoMode != null && player.IsPanoMode.Value)
+            {
+                Close();
+                return;
+            }
+            host.PlaceAtAnchor(player);
+            float now = Time.unscaledTime;
+            if (hoveredCard != null && now >= warmAt)
+            {
+                warmAt = float.PositiveInfinity;
+                var mgr = VirtualEnvironmentManager.Instance;
+                if (mgr) mgr.WarmEnvironment(mgr.Catalog.FindById(hoveredCard.EnvId));
+            }
+            foreach (var slot in cardSlots)
+            {
+                float target = slot == hoveredCard ? 1f : 0f;
+                if (slot.Hover == target) continue;
+                slot.Hover = Mathf.MoveTowards(slot.Hover, target, Time.unscaledDeltaTime / .14f);
+                float lift = Mathf.SmoothStep(0f, 1f, slot.Hover);
+                // Grow only the image. Keep the hit target and the text completely still.
+                Box(slot.Preview, 10f - 3f * lift, 14f - 2f * lift, slot.Width - 20f + 6f * lift, 58f + 3f * lift);
+                TintCard(slot);
+            }
+            if (dismissAt > 0f && now >= dismissAt)
+            {
+                float t = Mathf.Clamp01((now - dismissAt) / .14f);
+                host.FrontAlpha.alpha = 1f - Mathf.SmoothStep(0f, 1f, t);
+                if (t >= 1f) Close();
+            }
+        }
+
+        void ComputeLayout(out int cols, out int rows, out Vector2 panelSize)
+        {
+            var mgr = VirtualEnvironmentManager.Instance;
+            int count = mgr != null && mgr.Entries != null ? mgr.Entries.Count : 1;
+            count = Mathf.Max(1, count);
+            // Six floating environments above the five fixed venues.
+            cols = count <= 2 ? 2 : count <= 6 ? 3 : count <= 8 ? 4 : count <= 10 ? 5 : 6;
+            rows = Mathf.CeilToInt((float)count / cols);
+
+            float gridW = cols * CardWidth + (cols - 1) * CardGapX;
+            float gridH = rows * CardHeight + (rows - 1) * CardGapY;
+            float width = Mathf.Clamp(gridW + PadX * 2f, 640f, 1024f);
+            float height = HeaderH + 14f + gridH + 16f + FooterH + 14f;
+            panelSize = new Vector2(width, height);
+        }
+
+        void BuildBody(CatalogAppearance style, int cols, int rows)
+        {
+            float w = currentPanelSize.x;
+            float h = currentPanelSize.y;
+            Color ink = style ? style.ink : Color.white;
+            Color muted = style ? style.muted : new Color(1f, 1f, 1f, 0.72f);
+
+            var heading = PanelText(front, "EnvHeading", "空间环境", 21f, ink);
+            if (style && style.cardTemplate && style.cardTemplate.Title)
+                heading.font = style.cardTemplate.Title.font;
+            heading.fontStyle = FontStyles.Bold;
+            Box(heading.rectTransform, PadX, 14f, 140f, 34f);
+
+            returnFreeScreenButton = PillButton(front, "返回自由屏幕", OnReturnFreeScreenClicked, style, true, false, 15.5f);
+            returnFreeScreenButton.name = "EnvReturnFreeScreenButton";
+
+            quickPassthroughButton = PillButton(front, "返回透视", OnQuickPassthroughClicked, style, false, false, 15.5f);
+            quickPassthroughButton.name = "EnvQuickPassthroughButton";
+
+            recenterButton = PillButton(front, "回正", () =>
+            {
+                Haptics.Click();
+                VirtualEnvironmentManager.Instance?.RefreshAnchorToCurrentViewer();
+                topBar?.ShowFeedback("已回正视角", 1.5f);
+            }, style, false, false, 15.5f);
+            recenterButton.name = "EnvRecenterButton";
+
+            closeButton = PillButton(front, "× 关闭", () =>
+            {
+                Haptics.Click();
+                Close();
+            }, style, false, false, 15.5f);
+            closeButton.name = "EnvCloseButton";
+            LayoutHeaderActions(false, false);
+
+            var topDivider = Rect(front, "TopDivider");
+            Box(topDivider, PadX, HeaderH, w - PadX * 2f, 1.5f);
+            Surface(topDivider, new Color(1f, 1f, 1f, 0.16f), false, null);
+
+            float gridTop = HeaderH + 14f;
+            float gridH = rows * CardHeight + (rows - 1) * CardGapY;
+            cardsContainer = Rect(front, "CardsGrid");
+            Box(cardsContainer, PadX, gridTop, w - PadX * 2f, gridH);
+
+            RebuildCards(style, cols);
+
+            float footerDividerY = gridTop + gridH + 14f;
+            var bottomDivider = Rect(front, "BottomDivider");
+            Box(bottomDivider, PadX, footerDividerY, w - PadX * 2f, 1.5f);
+            Surface(bottomDivider, new Color(1f, 1f, 1f, 0.16f), false, null);
+
+            float footerY = footerDividerY + 12f;
+            filmLinkButton = PillButton(front, "电影氛围联动", () =>
+            {
+                Haptics.Click();
+                var mgr = VirtualEnvironmentManager.Instance;
+                if (mgr) mgr.SetFilmLinkEnabled(!mgr.FilmLinkEnabled);
+            }, style, true, false, 15.5f);
+            filmLinkButton.name = "EnvFilmLinkToggle";
+            Box((RectTransform)filmLinkButton.transform, PadX, footerY, 156f, 36f);
+
+            codeRainButton = PillButton(front, "代码雨", () =>
+            {
+                Haptics.Click();
+                var mgr = VirtualEnvironmentManager.Instance;
+                if (mgr) mgr.SetCodeRainEnabled(!mgr.CodeRainEnabled);
+                RefreshVisuals();
+            }, style, false, false, 15.5f);
+            codeRainButton.name = "EnvCodeRainToggle";
+            Box((RectTransform)codeRainButton.transform, PadX + 166f, footerY, 102f, 36f);
+
+            footerStatus = PanelText(front, "EnvFooterStatus", "", 14.5f, muted);
+            footerStatus.alignment = TextAlignmentOptions.MidlineRight;
+            Box(footerStatus.rectTransform, PadX + 280f, footerY, w - PadX * 2f - 280f, 36f);
+        }
+
+        void RebuildCards(CatalogAppearance style, int cols)
+        {
+            cardSlots.Clear();
+            Clear(cardsContainer);
+
+            var mgr = VirtualEnvironmentManager.Instance;
+            var entries = mgr != null ? mgr.Entries : null;
+            if (entries == null || entries.Count == 0) return;
+
+            float availW = currentPanelSize.x - PadX * 2f;
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var desc = entries[i];
+                if (!desc) continue;
+
+                int col = i % cols;
+                int row = i / cols;
+                int rowCols = cols == 6 && entries.Count - row*cols == 5 ? 5 : cols;
+                float cardW = (availW - (rowCols - 1) * CardGapX) / rowCols;
+                float x = col * (cardW + CardGapX);
+                float y = row * (CardHeight + CardGapY);
+
+                var cardRoot = Rect(cardsContainer, "EnvCard_" + desc.id);
+                Box(cardRoot, x, y, cardW, CardHeight);
+
+                var bg = RoundedSurface(cardRoot, new Color(1f, 1f, 1f, 0.08f), 16f, true);
+                var btn = cardRoot.gameObject.AddComponent<Button>();
+                btn.targetGraphic = bg;
+                var colors = btn.colors;
+                colors.normalColor = Color.white;
+                colors.highlightedColor = new Color(1.12f, 1.12f, 1.15f, 1f);
+                colors.pressedColor = new Color(0.88f, 0.90f, 0.95f, 1f);
+                colors.fadeDuration = 0.08f;
+                btn.colors = colors;
+
+                string capturedId = desc.id;
+                btn.onClick.AddListener(() =>
+                {
+                    Haptics.Click();
+                    if (VirtualEnvironmentManager.Instance?.SelectEnvironment(capturedId) == true)
+                        ScheduleDismissAfterSelect();
+                });
+
+                // Accent highlight strip / ring for selected state
+                var ringRect = Rect(cardRoot, "SelectedRing");
+                Box(ringRect, 6f, 6f, cardW - 12f, 5f);
+                var ringImg = RoundedSurface(ringRect, desc.accentColor, 3f, false);
+                ringImg.enabled = false;
+
+                // Preview banner area (thumbnail sprite or atmospheric accent swatch)
+                var bannerRect = Rect(cardRoot, "PreviewBanner");
+                Box(bannerRect, 10f, 14f, cardW - 20f, 58f);
+                if (desc.thumbnail)
+                {
+                    var thumbImg = Surface(bannerRect, Color.white, false, desc.thumbnail);
+                    thumbImg.preserveAspect = false;
+                }
+                else
+                {
+                    Color swatch = desc.isPassthrough
+                        ? new Color(0.62f, 0.68f, 0.78f, 0.24f)
+                        : new Color(desc.transitionVeilColor.r * 1.4f + desc.accentColor.r * 0.25f,
+                                    desc.transitionVeilColor.g * 1.4f + desc.accentColor.g * 0.25f,
+                                    desc.transitionVeilColor.b * 1.4f + desc.accentColor.b * 0.25f, 0.92f);
+                    RoundedSurface(bannerRect, swatch, 10f, false);
+
+                    var orb = Rect(bannerRect, "AccentOrb");
+                    Box(orb, (cardW - 20f) * 0.5f - 14f, 15f, 28f, 28f);
+                    RoundedSurface(orb, desc.accentColor, 14f, false);
+                }
+
+                var title = PanelText(cardRoot, "Title", desc.displayName, 17f, style ? style.ink : Color.white, center: false);
+                if (style && style.cardTemplate && style.cardTemplate.Title)
+                    title.font = style.cardTemplate.Title.font;
+                title.fontStyle = FontStyles.Bold;
+                title.alignment = TextAlignmentOptions.MidlineLeft;
+                title.textWrappingMode = TextWrappingModes.NoWrap;
+                title.overflowMode = SafeEllipsis(title.font);
+                Box(title.rectTransform, 12f, 75f, cardW - 24f, 28f);
+
+                var sub = PanelText(cardRoot, "Subtitle", desc.subtitle, 13f,
+                    style ? style.muted : new Color(1f, 1f, 1f, 0.76f), center: false);
+                sub.alignment = TextAlignmentOptions.MidlineLeft;
+                sub.textWrappingMode = TextWrappingModes.NoWrap;
+                sub.overflowMode = SafeEllipsis(sub.font);
+                if (cardW < 160f)
+                {
+                    sub.enableAutoSizing = true;
+                    sub.fontSizeMin = 11f;
+                    sub.fontSizeMax = 13f;
+                }
+                Box(sub.rectTransform, 12f, 103f, cardW - 24f, 24f);
+
+                var slot = new CardSlot
+                {
+                    Width = cardW,
+                    Preview = bannerRect,
+                    EnvId = desc.id,
+                    AccentColor = desc.accentColor,
+                    Button = btn,
+                    CardBackground = bg,
+                    SelectedRing = ringImg,
+                    Title = title,
+                    Subtitle = sub
+                };
+                cardSlots.Add(slot);
+                cardRoot.gameObject.AddComponent<CatalogHover>().Change = entered =>
+                {
+                    if (entered)
+                    {
+                        hoveredCard = slot;
+                        warmAt = Time.unscaledTime + .12f;
+                    }
+                    else if (hoveredCard == slot) hoveredCard = null;
+                };
+            }
+        }
+
+        static void TintCard(CardSlot slot)
+        {
+            var tint = slot.AccentColor;
+            tint.a = .30f;
+            Color resting = slot.SelectedRing.enabled
+                ? Color.Lerp(new Color(.18f, .20f, .26f, .48f), tint, .34f)
+                : new Color(1f, 1f, 1f, .08f);
+            slot.CardBackground.color = Color.Lerp(resting, tint, .68f * slot.Hover);
+        }
+
+        void ScheduleDismissAfterSelect()
+        {
+            // Accept another click during the fade. A passing ray alone must
+            // not reopen the panel over the arriving scene.
+            host.FrontAlpha.alpha = 1f;
+            dismissAt = Time.unscaledTime + .16f;
+        }
+
+        void OnReturnFreeScreenClicked()
+        {
+            Haptics.Click();
+            var mgr = VirtualEnvironmentManager.Instance;
+            if (mgr == null || !mgr.ReturnToFreeScreen()) return;
+            var dest = mgr.TargetDescriptor;
+            string note = dest && !dest.isPassthrough
+                ? $"已返回自由屏幕 · {dest.displayName}"
+                : "已返回自由屏幕";
+            topBar?.ShowFeedback(note, 1.8f);
+            ScheduleDismissAfterSelect();
+            RefreshVisuals();
+        }
+
+        void OnQuickPassthroughClicked()
+        {
+            Haptics.Click();
+            var mgr = VirtualEnvironmentManager.Instance;
+            if (mgr == null || !mgr.ReturnToPassthrough()) return;
+            topBar?.ShowFeedback("已切换至透视空间", 1.8f);
+            ScheduleDismissAfterSelect();
+            RefreshVisuals();
+        }
+
+        void LayoutHeaderActions(bool inVirtualEnv, bool inFixedVenue)
+        {
+            float cursorRight = currentPanelSize.x - PadX;
+            if (closeButton)
+            {
+                cursorRight -= CloseBtnW;
+                Box((RectTransform)closeButton.transform, cursorRight, HeaderBtnY, CloseBtnW, HeaderBtnH);
+            }
+            if (recenterButton)
+            {
+                recenterButton.gameObject.SetActive(inVirtualEnv);
+                if (inVirtualEnv)
+                {
+                    cursorRight -= HeaderBtnGap + RecenterBtnW;
+                    Box((RectTransform)recenterButton.transform, cursorRight, HeaderBtnY, RecenterBtnW, HeaderBtnH);
+                }
+            }
+            if (quickPassthroughButton)
+            {
+                quickPassthroughButton.gameObject.SetActive(inVirtualEnv);
+                if (inVirtualEnv)
+                {
+                    cursorRight -= HeaderBtnGap + PassthroughBtnW;
+                    Box((RectTransform)quickPassthroughButton.transform, cursorRight, HeaderBtnY, PassthroughBtnW, HeaderBtnH);
+                }
+            }
+            if (returnFreeScreenButton)
+            {
+                returnFreeScreenButton.gameObject.SetActive(inFixedVenue);
+                returnFreeScreenButton.interactable = inFixedVenue;
+                SetPillSelected(returnFreeScreenButton, inFixedVenue);
+                if (inFixedVenue)
+                {
+                    cursorRight -= HeaderBtnGap + FreeScreenBtnW;
+                    Box((RectTransform)returnFreeScreenButton.transform, cursorRight, HeaderBtnY, FreeScreenBtnW, HeaderBtnH);
+                }
+            }
+        }
+
+        void OnEnvironmentStateChanged(VirtualEnvironmentDescriptor _) => RefreshVisuals();
+        void OnFilmLinkStateChanged(bool _) => RefreshVisuals();
+        void OnSeatStateChanged() => RefreshVisuals();
+
+        public void RefreshVisuals()
+        {
+            var mgr = VirtualEnvironmentManager.Instance;
+            var current = mgr ? mgr.TargetDescriptor : null;
+            string currentId = current ? current.id : VirtualEnvironmentDescriptor.PassthroughId;
+            bool inVirtualEnv = current && !current.isPassthrough;
+            bool inFixedVenue = inVirtualEnv &&
+                (VirtualEnvironmentManager.IsFixedVenueDescriptor(current) ||
+                 (FixedVenueAdapter.Current != null && current == mgr.ActiveDescriptor));
+
+            for (int i = 0; i < cardSlots.Count; i++)
+            {
+                var slot = cardSlots[i];
+                bool selected = string.Equals(slot.EnvId, currentId, StringComparison.OrdinalIgnoreCase);
+                if (slot.SelectedRing) slot.SelectedRing.enabled = selected;
+                TintCard(slot);
+            }
+
+            LayoutHeaderActions(inVirtualEnv, inFixedVenue);
+            if (codeRainButton) SetPillSelected(codeRainButton, mgr && mgr.CodeRainEnabled);
+
+            if (filmLinkButton)
+            {
+                bool supportsFilm = inVirtualEnv && current.supportsFilmLink;
+                filmLinkButton.interactable = supportsFilm;
+                SetPillSelected(filmLinkButton, supportsFilm && mgr && mgr.FilmLinkEnabled);
+            }
+
+            if (footerStatus)
+            {
+                if (!inVirtualEnv)
+                {
+                    footerStatus.text = "实景透视 · 实时摄像头毛玻璃";
+                }
+                else
+                {
+                    bool followReverb = SpatialAudioBridge.FollowSceneReverb;
+                    string reverbPart = current.hasReverb && followReverb
+                        ? $"混响：{current.reverbName}"
+                        : "360° 虚拟环境毛玻璃";
+                    if (mgr && mgr.IsTransitioning)
+                        footerStatus.text = "正在切换空间…";
+                    else if (inFixedVenue)
+                        footerStatus.text = "固定银幕 · " + reverbPart;
+                    else
+                        footerStatus.text = reverbPart;
+                }
+            }
+        }
+
+        void OnDestroy()
+        {
+            VirtualEnvironmentManager.EnvironmentChanged -= OnEnvironmentStateChanged;
+            VirtualEnvironmentManager.FilmLinkChanged -= OnFilmLinkStateChanged;
+            FixedVenueAdapter.SeatChanged -= OnSeatStateChanged;
+            host?.Dispose();
+            host = null;
+        }
+    }
+}

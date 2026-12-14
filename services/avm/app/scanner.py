@@ -1,0 +1,500 @@
+import hashlib
+import os
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
+
+from .config import load_config, roots_to_scan, video_exts
+from .db import connect
+from .jobs import SCAN
+from .parser import parse_file
+from . import config, roots as roots_mod, scraper
+from .roots import norm_win_path, normalize_prefix, under_any
+
+
+class _ScanCancelled(Exception):
+    pass
+
+
+def _checkpoint():
+    if SCAN.is_cancelled():
+        raise _ScanCancelled
+
+
+def iter_video_files(roots, exts, ignore_suffixes=(), *, incomplete_dirs=None, checkpoint=None):
+    """用 os.scandir 递归枚举视频文件（比 os.walk 更快，直接拿 entry 信息）。
+
+    ignore_suffixes：下载器临时/未完成文件后缀，命中直接跳过，避免半成品入库。
+    """
+    ignores = tuple(str(s).lower() for s in (ignore_suffixes or ()))
+    if incomplete_dirs is None:
+        incomplete_dirs = set()
+    for root in roots:
+        stack = [root]
+        while stack:
+            if checkpoint:
+                checkpoint()
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if checkpoint:
+                            checkpoint()
+                        try:
+                            if entry.is_symlink():
+                                incomplete_dirs.add(normalize_prefix(entry.path))
+                            elif entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                low = entry.name.lower()
+                                if ignores and low.endswith(ignores):
+                                    continue
+                                ext = Path(entry.name).suffix.lower().lstrip(".")
+                                if ext in exts:
+                                    yield entry.path
+                        except OSError:
+                            incomplete_dirs.add(normalize_prefix(cur))
+            except OSError:
+                incomplete_dirs.add(normalize_prefix(cur))
+
+
+def _compute_quick_hash(path, size, sample=262144):
+    """内容指纹：size + 头/尾各 sample 字节的 sha1 摘要成 64 位整数。
+    只筛选候选项，去重前还会核验完整内容。"""
+    if size == 0:
+        return 0
+    try:
+        h = hashlib.sha1()
+        h.update(str(size).encode())
+        with open(path, "rb") as f:
+            h.update(f.read(sample))
+            if size > sample * 2:
+                f.seek(-sample, 2)
+                h.update(f.read(sample))
+        digest = h.digest()[:8]
+        val = int.from_bytes(digest, "big")
+        # SQLite INTEGER 为有符号 64 位，需把无符号 64 位指纹折回有符号区间
+        if val >= (1 << 63):
+            val -= (1 << 64)
+        return val
+    except OSError:
+        return 0
+
+
+def quick_scan(progress_cb=None):
+    cfg = load_config()
+    exts = {e.lower().lstrip(".") for e in video_exts(cfg)}
+    roots = roots_to_scan(cfg)
+    ignores = cfg.get("library", {}).get("ignore_suffixes") or []
+    total = 0
+    for _ in iter_video_files(roots, exts, ignores):
+        total += 1
+    return total
+
+
+def run_scan(progress_cb=None, incremental=True, workers=None, hash_files=False, auto_cleanup=None,
+             *, reserved=False):
+    if not reserved and not SCAN.start():
+        raise RuntimeError("已有扫描任务在执行中")
+    try:
+        _checkpoint()
+        return _run_scan(progress_cb, incremental, workers, hash_files, auto_cleanup)
+    except _ScanCancelled:
+        SCAN.finish("扫描已取消")
+        return {"cancelled": True}
+    except Exception:
+        if not reserved:
+            SCAN.finish("扫描失败")
+        raise
+
+
+def _run_scan(progress_cb, incremental, workers, hash_files, auto_cleanup):
+    """扫描媒体库。
+
+    incremental : 跳过 size/mtime 均未变的文件（基于 movie_files 内存索引）
+    workers     : 并发解析/算指纹的线程数（IO 与正则混合，默认 min(8, cpu)）
+    hash_files  : 是否计算内容指纹（用于去重）。关闭可进一步提速
+    auto_cleanup: 扫描结束是否自动清理失效记录（缺文件/空影片/孤儿元数据）。
+                  缺省读 config.library.auto_cleanup（默认开启）。
+
+    并发策略：阶段一多线程并行「解析文件名 + 计算内容指纹」（无共享状态、
+    无 DB 写）；阶段二由主线程串行 upsert 入库，保证同一番号的不同文件按序
+    写入，彻底避免 UNIQUE(key) 竞态。阶段六自动清理，保证库与磁盘一致。
+    """
+    if progress_cb is None:
+        progress_cb = SCAN.update
+    cfg = load_config()
+    exts = {e.lower().lstrip(".") for e in video_exts(cfg)}
+    roots = roots_to_scan(cfg)
+    root_states = roots_mod.probe_roots(roots)
+    usable_roots = [r for r in roots if root_states[r].usable]
+    down_roots = [r for r in roots if not root_states[r].usable]
+    if workers is None:
+        workers = min(8, (os.cpu_count() or 4))
+    sample = int(cfg.get("hash_sample_bytes", 262144))
+    min_size_mb = float(cfg["library"].get("min_size_mb", 0) or 0)
+    min_bytes = min_size_mb * 1024 * 1024
+
+    # 1) 内存索引，支撑增量跳过
+    conn = connect()
+    try:
+        existing = {}
+        for row in conn.execute("SELECT id, movie_id, path, size, mtime, missing, quick_hash FROM movie_files"):
+            _checkpoint()
+            existing[norm_win_path(row["path"])] = row
+        roots_mod.save_states(conn, root_states)
+        conn.commit()
+    finally:
+        conn.close()
+
+    to_process, alive, enumerated, skipped = [], set(), 0, 0
+    incomplete_dirs = set()
+    ignores = cfg.get("library", {}).get("ignore_suffixes") or []
+    SCAN.update(phase="enumerating", total=0, done=0, current="正在遍历目录…")
+    for path in iter_video_files(usable_roots, exts, ignores, incomplete_dirs=incomplete_dirs,
+                                 checkpoint=_checkpoint):
+        _checkpoint()
+        key = norm_win_path(path)
+        if key in alive:
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            incomplete_dirs.add(normalize_prefix(os.path.dirname(path)))
+            continue
+        alive.add(key)  # 过滤策略只影响入库，不影响在盘判定
+        size, mtime = st.st_size, st.st_mtime
+        if size < min_bytes:
+            continue
+        enumerated += 1
+        rec = existing.get(key)
+        if incremental and rec and not rec["missing"] \
+                and (not hash_files or rec["quick_hash"]) \
+                and abs(float(rec["size"] or 0) - size) < 0.5 \
+                and abs(float(rec["mtime"] or 0) - mtime) < 1:
+            skipped += 1
+            SCAN.update(skipped=skipped, total=enumerated,
+                        current=f"正在遍历目录（已发现 {enumerated} 个视频）")
+            continue
+        to_process.append((path, size, mtime))
+        SCAN.update(total=enumerated,
+                    current=f"正在遍历目录（已发现 {enumerated} 个视频）")
+
+    _checkpoint()
+    SCAN.update(phase="scanning", total=len(to_process), done=0, pending=len(to_process))
+
+    # 2) 阶段一：并发解析 + 计算指纹（无 DB 写）
+    def worker(item):
+        path, size, mtime = item
+        parsed = parse_file(path)
+        qh = _compute_quick_hash(path, size, sample) if hash_files else 0
+        return {"parsed": parsed, "path": path, "size": size, "mtime": mtime, "qh": qh}
+
+    parsed_items = []
+    ex = ThreadPoolExecutor(max_workers=workers)
+    try:
+        pending = set()
+        for item in to_process:
+            _checkpoint()
+            pending.add(ex.submit(worker, item))
+        while pending:
+            _checkpoint()
+            done, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+            for fut in done:
+                _checkpoint()
+                parsed_items.append(fut.result())
+            SCAN.update(scanned=len(parsed_items), done=len(parsed_items))
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    # 3) 核对未枚举路径。仅明确的 FileNotFoundError 视作缺失，过滤和读盘失败均保护。
+    _checkpoint()
+    for root in usable_roots:
+        if not roots_mod.probe_root(root).usable:
+            incomplete_dirs.add(normalize_prefix(root))
+    usable = roots_mod.usable_prefixes(root_states)
+    excluded = set(roots_mod.down_prefixes(root_states)) | incomplete_dirs
+    candidates = []
+    for key, rec in existing.items():
+        _checkpoint()
+        if key in alive or not under_any(key, usable) or under_any(key, excluded):
+            continue
+        try:
+            os.stat(rec["path"])
+            alive.add(key)
+        except FileNotFoundError:
+            candidates.append(rec)
+        except OSError:
+            incomplete_dirs.add(normalize_prefix(os.path.dirname(rec["path"])))
+    excluded.update(incomplete_dirs)
+    removed = [row for row in candidates if not under_any(row["path"], excluded)]
+
+    # 4) 缺失判定和移动识别在同一事务完成，取消时整批回滚。
+    from . import store
+    added = updated = unchanged = errors = 0
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        eligible = set()
+        for row in removed:
+            _checkpoint()
+            changed = conn.execute(
+                "UPDATE movie_files SET missing = 1, missing_since = "
+                "CASE WHEN COALESCE(missing,0) = 0 OR COALESCE(missing_since,'') = '' "
+                "THEN datetime('now','localtime') ELSE missing_since END WHERE id = ? AND path = ?",
+                (row["id"], row["path"]))
+            if changed.rowcount:
+                eligible.add(row["id"])
+        for mid in {row["movie_id"] for row in removed}:
+            _checkpoint()
+            store.refresh_aggregate(conn, mid)
+        for r in parsed_items:
+            _checkpoint()
+            rec = existing.get(norm_win_path(r["path"]))
+            path = rec["path"] if rec else r["path"]
+            conn.execute("SAVEPOINT scanned_file")
+            try:
+                act = store.upsert_scanned_file(conn, r["parsed"], path, r["size"], r["mtime"],
+                                                quick_hash=r["qh"], eligible_moved_ids=eligible)
+                if act == "added":
+                    added += 1
+                elif act == "updated":
+                    updated += 1
+                else:
+                    unchanged += 1
+            except Exception as exc:
+                conn.execute("ROLLBACK TO scanned_file")
+                SCAN.error(str(exc))
+                errors += 1
+            finally:
+                conn.execute("RELEASE scanned_file")
+            SCAN.update(added=added, updated=updated, scanned=len(parsed_items), errors=errors)
+        _checkpoint()
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 4.5) 本地元数据导入：把同目录的 .nfo/.json 读进来（离线，含番号回写），
+    #      让「新加入的库」扫描完即带上本地整理好的信息，无需再手动刮削。
+    _checkpoint()
+    SCAN.update(phase="local_nfo", current="正在导入本地 NFO/JSON…")
+    local_nfo_hit = import_local_nfo_after_scan(progress_cb)
+
+    # 5) 封面嗅探（单点执行，避免多线程竞争同一 movie 的封面）
+    _checkpoint()
+    batch_local_covers(progress_cb)
+
+    # 6) 自动清理：删除磁盘已消失的文件记录、空影片、孤儿元数据，保持库与磁盘一致
+    _checkpoint()
+    if auto_cleanup is None:
+        auto_cleanup = bool(cfg.get("library", {}).get("auto_cleanup", True))
+    cleaned = {"files": 0, "movies": 0, "orphans": {}}
+    if auto_cleanup and not errors and usable_roots:
+        SCAN.update(phase="cleaning", current="正在清理失效记录…")
+        _checkpoint()
+        cleaned = auto_cleanup_after_scan(alive, usable_roots, progress_cb, skip_roots=excluded)
+
+    tail = ("；%d 个存储位置不可用，该位置的影片未参与缺失判定" % len(down_roots)) if down_roots else ""
+    if incomplete_dirs:
+        tail += "；%d 个目录未完整扫描，已跳过缺失判定" % len(incomplete_dirs)
+    _checkpoint()
+    # Start the follow-up before releasing SCAN, so moving past the guide
+    # or closing the web page cannot interrupt the handoff.
+    if (not errors and usable_roots and not incomplete_dirs and not config.STAGING
+            and not config.read_only() and cfg["library"].get("auto_scrape") is True):
+        latest = load_config()
+        if latest["library"].get("auto_scrape") is True and latest["scraper"].get("enabled", True):
+            try:
+                ids = scraper.library_missing_ids(latest, seen=alive)
+                _checkpoint()
+                # Empty ids mean "whole library" to the legacy scrape endpoint.
+                if ids and not scraper.start_scrape_async(ids=ids, scope="missing", overwrite=False):
+                    SCAN.update(scrape_busy=1)
+                    tail += "；已有刮削任务，完成后可补刮缺失资料"
+            except _ScanCancelled:
+                raise
+            except Exception as exc:
+                SCAN.log(f"自动刮削未启动：{exc}", "warn")
+                SCAN.update(scrape_failed=1)
+                tail += "；自动刮削未启动，可手动补刮"
+    SCAN.finish(
+        "扫描完成：新增 %d / 更新 %d / 跳过 %d / 本地元数据 %d / 缺失 %d / 清理 %d%s"
+        % (added, updated, skipped, local_nfo_hit, len(removed),
+           cleaned["files"] + cleaned["movies"] + sum(cleaned["orphans"].values()), tail)
+    )
+    return {"total": enumerated, "added": added, "updated": updated,
+            "unchanged": unchanged, "missing": len(removed), "errors": errors,
+            "local_nfo": local_nfo_hit, "cleaned": cleaned,
+            "incomplete_dirs": sorted(incomplete_dirs),
+            "offline_roots": [s.to_dict() for s in root_states.values() if not s.usable]}
+
+
+def auto_cleanup_after_scan(alive_paths: set, roots: list, progress_cb=None, skip_roots=()):
+    """扫描后自动清理：
+
+    1. 删除位于扫描根目录下、本次未出现在磁盘上的文件记录（prune_missing）；
+    2. 连带删除因此失去所有文件的影片；
+    3. 清理孤儿元数据（女优 / 类型 / 厂商 / 系列 / 标签）。
+    全程基于本次扫描的 alive_paths 与 roots，不会误删其它目录的记录。
+    """
+    from . import store
+    if progress_cb is None:
+        progress_cb = SCAN.update
+    # 宽限期：文件消失后先保留记录，超过设定天数才真正清理（0=发现即清理）
+    _cfg = load_config()
+    grace_days = max(0, int(_cfg.get("library", {}).get("missing_grace_days", 30) or 0))
+    conn = connect()
+    try:
+        _checkpoint()
+        removed_files = store.prune_missing(
+            conn, alive_paths, roots, grace_days=grace_days, skip_roots=skip_roots, checkpoint=_checkpoint)
+        _checkpoint()
+        orphans = store.cleanup_orphans(conn)
+        _checkpoint()
+        conn.commit()
+    finally:
+        conn.close()
+    cleaned = {"files": removed_files, "movies": 0, "orphans": orphans}
+    # 统计被清理的空影片数（prune_missing 会连带删除无文件的影片，这里近似记为 0，
+    # 真正删除数体现在 orphans 之外；如需精确可再查，但意义不大，故省略）
+    SCAN.bump("cleaned_files", removed_files)
+    for k, v in orphans.items():
+        SCAN.bump(f"cleaned_{k}", v)
+    progress_cb(cleaned_files=removed_files, cleaned_orphans=orphans)
+    return cleaned
+
+
+def batch_local_covers(progress_cb=None):
+    """扫描后补本地图：先补封面，再补还没有的背景图。同一连接上写完再提交。"""
+    if progress_cb is None:
+        progress_cb = SCAN.update
+    from . import scraper
+    cfg = load_config()
+    conn = connect()
+    try:
+        cover_ids = [r["id"] for r in conn.execute(
+            "SELECT DISTINCT m.id FROM movies m "
+            "WHERE (m.cover IS NULL OR m.cover = '') "
+            "AND EXISTS (SELECT 1 FROM movie_files f WHERE f.movie_id = m.id AND f.missing = 0)"
+        )]
+        fanart_ids = [r["id"] for r in conn.execute(
+            "SELECT DISTINCT m.id FROM movies m "
+            "WHERE (m.fanart IS NULL OR m.fanart = '') "
+            "AND EXISTS (SELECT 1 FROM movie_files f WHERE f.movie_id = m.id AND f.missing = 0)"
+        )]
+        total = len(cover_ids)
+        done = 0
+        for mid in cover_ids:
+            _checkpoint()
+            try:
+                scraper.sniff_local_cover(conn, mid, cfg)
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+            else:
+                if conn.in_transaction:
+                    conn.commit()
+            done += 1
+            if done % 20 == 0:
+                progress_cb(cover_done=done, cover_total=total)
+        progress_cb(cover_done=total, cover_total=total)
+        for mid in fanart_ids:
+            _checkpoint()
+            try:
+                scraper.sniff_local_fanart(conn, mid, cfg)
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+            else:
+                if conn.in_transaction:
+                    conn.commit()
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def import_local_nfo_after_scan(progress_cb=None):
+    """扫描后自动导入同目录的本地 NFO / JSON 元数据。
+
+    只处理「还没有番号」或「还没刮削过」的影片：这两类最需要本地元数据来补全
+    （已识别且已刮削的影片，其本地 NFO 更新由后续刮削按 local_nfo 优先级处理，
+    扫描阶段不重复读盘）。命中后不标记 scraped_at，保留在线源补齐缺失字段的机会。
+    返回成功导入的影片数。
+    """
+    from . import scraper
+    if progress_cb is None:
+        progress_cb = SCAN.update
+    cfg = load_config()
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT m.id FROM movies m "
+            "WHERE EXISTS (SELECT 1 FROM movie_files f WHERE f.movie_id = m.id AND f.missing = 0) "
+            "AND (m.has_code = 0 OR m.scraped_at = '')"
+        ).fetchall()
+        ids = [r["id"] for r in rows]
+    finally:
+        conn.close()
+    total = len(ids)
+    if not total:
+        return 0
+    hit = 0
+    conn = connect()
+    try:
+        for i, mid in enumerate(ids):
+            _checkpoint()
+            try:
+                if scraper.import_local_nfo_one(conn, mid, cfg):
+                    hit += 1
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+            else:
+                if conn.in_transaction:
+                    conn.commit()
+            if (i + 1) % 20 == 0 or i == total - 1:
+                progress_cb(local_nfo_done=i + 1, local_nfo_total=total)
+        conn.commit()
+    finally:
+        conn.close()
+    return hit
+
+
+def remove_missing():
+    """清理已被标记为 missing 的文件记录，并删除因此失去所有文件的影片。"""
+    from . import store
+    conn = connect()
+    try:
+        ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM movie_files WHERE missing = 1").fetchall()]
+        for fid in ids:
+            conn.execute("DELETE FROM movie_files WHERE id = ?", (fid,))
+        orphan = conn.execute(
+            "SELECT m.id FROM movies m WHERE NOT EXISTS "
+            "(SELECT 1 FROM movie_files f WHERE f.movie_id = m.id)").fetchall()
+        for r in orphan:
+            store.delete_movie(conn, r["id"])
+        conn.commit()
+        return len(ids), len(orphan)
+    finally:
+        conn.close()
+
+
+def preview_parse(names):
+    """供前端「文件名解析预览」使用：返回每个输入名的解析结果（纯文件名解析，不访问磁盘）。"""
+    out = []
+    for nm in names:
+        nm = str(nm)
+        try:
+            r = parse_file(nm)
+        except Exception:
+            r = {"has_code": 0, "code": "", "code_rule": "", "part": 1, "subtitle": 0, "uncensored": 0}
+        out.append({
+            "input": nm,
+            "matched": bool(r.get("has_code")),
+            "code": r.get("code") or "",
+            "rule": r.get("code_rule") or "",
+            "part": r.get("part") or 1,
+            "subtitle": bool(r.get("subtitle")),
+            "uncensored": bool(r.get("uncensored")),
+        })
+    return out

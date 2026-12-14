@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
+  <defs>
+    <linearGradient id="bn-bg" x1="0" y1="0" x2="0.22" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="52%" stop-color="#F2F8FF"/>
+      <stop offset="100%" stop-color="#DAE9FF"/>
+    </linearGradient>
+    <radialGradient id="bn-aura-cyan" cx="0.42" cy="0.38" r="0.52">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.36"/>
+      <stop offset="52%" stop-color="#38BDF8" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bn-aura-indigo" cx="0.64" cy="0.58" r="0.46">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#3B82F6" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bn-floor" cx="0.5" cy="0.74" r="0.38">
+      <stop offset="0%" stop-color="#0071E3" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0071E3" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bn-visor-fill" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.99"/>
+      <stop offset="68%" stop-color="#F4F9FF" stop-opacity="0.97"/>
+      <stop offset="100%" stop-color="#E7F2FF" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="bn-visor-rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#B9D9FC"/>
+      <stop offset="50%" stop-color="#64ACFB"/>
+      <stop offset="100%" stop-color="#94C6FC"/>
+    </linearGradient>
+    <linearGradient id="bn-prism-back" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="52%" stop-color="#22C5F6"/>
+      <stop offset="100%" stop-color="#5AA7FA"/>
+    </linearGradient>
+    <linearGradient id="bn-prism-front" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#3BA0FF"/>
+      <stop offset="50%" stop-color="#0071E3"/>
+      <stop offset="100%" stop-color="#0050B5"/>
+    </linearGradient>
+    <linearGradient id="bn-prism-sheen" x1="0" y1="0" x2="1" y2="0.6">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="bn-wing-l" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.15"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.15"/>
+    </linearGradient>
+    <linearGradient id="bn-wing-r" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.14"/>
+      <stop offset="50%" stop-color="#3B82F6" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.14"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed luminous pearl-ice 16:9 canvas -->
+  <rect x="0" y="0" width="1280" height="720" fill="url(#bn-bg)"/>
+  <rect x="0" y="0" width="1280" height="720" fill="url(#bn-aura-cyan)"/>
+  <rect x="0" y="0" width="1280" height="720" fill="url(#bn-aura-indigo)"/>
+  <rect x="0" y="0" width="1280" height="720" fill="url(#bn-floor)"/>
+
+  <!-- Delicate curved spatial horizon arcs (ABPlayer holo-grid motif) -->
+  <path d="M 90 598 Q 640 526 1190 598" fill="none" stroke="#38BDF8" stroke-opacity="0.16" stroke-width="2.5"/>
+  <path d="M 60 644 Q 640 562 1220 644" fill="none" stroke="#38BDF8" stroke-opacity="0.12" stroke-width="2.5"/>
+  <path d="M 40 692 Q 640 604 1240 692" fill="none" stroke="#60A5FA" stroke-opacity="0.09" stroke-width="2.5"/>
+
+  <!-- Outer immersive ambient FOV wings flanking the visor -->
+  <path d="M 326 254 C 288 320, 288 402, 326 468" fill="none" stroke="url(#bn-wing-l)" stroke-width="11" stroke-linecap="round"/>
+  <path d="M 270 286 C 242 332, 242 390, 270 436" fill="none" stroke="#38BDF8" stroke-opacity="0.28" stroke-width="8" stroke-linecap="round"/>
+  <path d="M 954 254 C 992 320, 992 402, 954 468" fill="none" stroke="url(#bn-wing-r)" stroke-width="11" stroke-linecap="round"/>
+  <path d="M 1010 286 C 1038 332, 1038 390, 1010 436" fill="none" stroke="#6366F1" stroke-opacity="0.24" stroke-width="8" stroke-linecap="round"/>
+
+  <!-- Centered Quest Spatial Visor + Stereo Play Prism (scaled cleanly from 512x512 icon) -->
+  <g transform="translate(268, -12) scale(1.453)">
+    <path d="M 152 162 C 214 152, 298 152, 360 162 C 402 169, 430 202, 430 246 L 430 282 C 430 330, 398 364, 350 368 L 315 368 C 296 368, 284 356, 275 346 C 266 336, 246 336, 237 346 C 228 356, 216 368, 197 368 L 162 368 C 114 364, 82 330, 82 282 L 82 246 C 82 202, 110 169, 152 162 Z"
+          transform="translate(0, 16)" fill="#0050B5" fill-opacity="0.06"/>
+    <path d="M 152 162 C 214 152, 298 152, 360 162 C 402 169, 430 202, 430 246 L 430 282 C 430 330, 398 364, 350 368 L 315 368 C 296 368, 284 356, 275 346 C 266 336, 246 336, 237 346 C 228 356, 216 368, 197 368 L 162 368 C 114 364, 82 330, 82 282 L 82 246 C 82 202, 110 169, 152 162 Z"
+          transform="translate(0, 8)" fill="#0050B5" fill-opacity="0.09"/>
+
+    <path d="M 152 154 C 214 144, 298 144, 360 154 C 402 161, 430 194, 430 238 L 430 274 C 430 322, 398 356, 350 360 L 315 360 C 296 360, 284 348, 275 338 C 266 328, 246 328, 237 338 C 228 348, 216 360, 197 360 L 162 360 C 114 356, 82 322, 82 274 L 82 238 C 82 194, 110 161, 152 154 Z"
+          fill="url(#bn-visor-fill)" stroke="url(#bn-visor-rim)" stroke-width="6.5"/>
+    <path d="M 146 168 C 212 158, 300 158, 366 168" fill="none" stroke="#FFFFFF" stroke-opacity="0.96" stroke-width="4.5" stroke-linecap="round"/>
+
+    <path d="M 118 220 C 109 242, 109 270, 120 292" fill="none" stroke="#38BDF8" stroke-opacity="0.42" stroke-width="6.5" stroke-linecap="round"/>
+    <path d="M 394 220 C 403 242, 403 270, 392 292" fill="none" stroke="#38BDF8" stroke-opacity="0.42" stroke-width="6.5" stroke-linecap="round"/>
+
+    <path d="M 196 196 C 196 184, 209 177, 219 183 L 301 230 C 311 236, 311 251, 301 257 L 219 304 C 209 310, 196 303, 196 291 Z"
+          fill="url(#bn-prism-back)" fill-opacity="0.54"/>
+    <path d="M 228 206 C 228 194, 241 187, 251 193 L 333 240 C 343 246, 343 261, 333 267 L 251 314 C 241 320, 228 313, 228 301 Z"
+          fill="url(#bn-prism-front)" fill-opacity="0.96"/>
+    <path d="M 234 207 C 234 200, 241 196, 248 200 L 294 226 C 266 240, 246 261, 234 290 Z"
+          fill="url(#bn-prism-sheen)"/>
+  </g>
+</svg>

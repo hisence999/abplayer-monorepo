@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="desk-bg" x1="0" y1="0" x2="0.16" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="52%" stop-color="#F2F8FF"/>
+      <stop offset="100%" stop-color="#DDEBFF"/>
+    </linearGradient>
+    <radialGradient id="desk-aura" cx="0.68" cy="0.28" r="0.54">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="desk-bottom-glow" cx="0.46" cy="0.72" r="0.44">
+      <stop offset="0%" stop-color="#0071E3" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#0071E3" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="desk-screen-fill" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.99"/>
+      <stop offset="70%" stop-color="#F5FAFF" stop-opacity="0.97"/>
+      <stop offset="100%" stop-color="#E8F3FF" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="desk-screen-rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#B8D8FC"/>
+      <stop offset="50%" stop-color="#6CB1FB"/>
+      <stop offset="100%" stop-color="#96C8FC"/>
+    </linearGradient>
+    <linearGradient id="desk-stand" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8EC3FC"/>
+      <stop offset="50%" stop-color="#3B8FF6"/>
+      <stop offset="100%" stop-color="#8EC3FC"/>
+    </linearGradient>
+    <linearGradient id="desk-prism-back" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="52%" stop-color="#22C5F6"/>
+      <stop offset="100%" stop-color="#5AA7FA"/>
+    </linearGradient>
+    <linearGradient id="desk-prism-front" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#3BA0FF"/>
+      <stop offset="50%" stop-color="#0071E3"/>
+      <stop offset="100%" stop-color="#0050B5"/>
+    </linearGradient>
+    <linearGradient id="desk-prism-sheen" x1="0" y1="0" x2="1" y2="0.6">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.44"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="desk-arc" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0071E3"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Light luminous squircle base -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#desk-bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#desk-aura)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#desk-bottom-glow)"/>
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="none" stroke="#FFFFFF" stroke-opacity="0.94" stroke-width="4"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="none" stroke="#B7D4F6" stroke-opacity="0.92" stroke-width="3.5"/>
+
+  <!-- Soft layered elevation shadow under glass monitor -->
+  <rect x="86" y="140" width="340" height="222" rx="46" fill="#0050B5" fill-opacity="0.06"/>
+  <rect x="86" y="132" width="340" height="222" rx="46" fill="#0050B5" fill-opacity="0.09"/>
+
+  <!-- Minimalist floating glass desktop monitor -->
+  <rect x="86" y="124" width="340" height="222" rx="46" fill="url(#desk-screen-fill)" stroke="url(#desk-screen-rim)" stroke-width="7"/>
+  <!-- Top inner glass highlight -->
+  <path d="M 134 139 L 378 139" fill="none" stroke="#FFFFFF" stroke-opacity="0.97" stroke-width="4.5" stroke-linecap="round"/>
+
+  <!-- Minimalist desktop stand bar -->
+  <rect x="232" y="346" width="48" height="24" rx="8" fill="#A6CEFC"/>
+  <rect x="168" y="374" width="176" height="20" rx="10" fill="url(#desk-stand)"/>
+
+  <!-- Back stereo parallax prism (cyan depth plane, shifted up-left) -->
+  <path d="M 176 186 C 176 176, 187 170, 196 175 L 266 215 C 275 220, 275 233, 266 238 L 196 278 C 187 283, 176 277, 176 267 Z"
+        fill="url(#desk-prism-back)" fill-opacity="0.54"/>
+
+  <!-- Front hero stereo play prism (Apple blue) -->
+  <path d="M 204 195 C 204 185, 215 179, 224 184 L 294 224 C 303 229, 303 242, 294 247 L 224 287 C 215 292, 204 286, 204 276 Z"
+        fill="url(#desk-prism-front)" fill-opacity="0.96"/>
+
+  <!-- Subtle leading-edge optical sheen -->
+  <path d="M 210 196 C 210 190, 216 186, 222 189 L 260 211 C 237 223, 221 242, 210 267 Z"
+        fill="url(#desk-prism-sheen)"/>
+
+  <!-- Two balanced concentric spatial-stream arcs radiating symmetrically from prism apex -->
+  <path d="M 326 202 C 344 218, 344 252, 326 268" fill="none" stroke="url(#desk-arc)" stroke-width="11" stroke-linecap="round" stroke-opacity="0.88"/>
+  <path d="M 356 180 C 384 206, 384 264, 356 290" fill="none" stroke="url(#desk-arc)" stroke-width="10" stroke-linecap="round" stroke-opacity="0.46"/>
+</svg>

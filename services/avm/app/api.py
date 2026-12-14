@@ -1,0 +1,2414 @@
+# -*- coding: utf-8 -*-
+"""HTTP 接口层。"""
+from __future__ import annotations
+
+import csv
+import copy
+import io
+import os
+import socket
+import platform
+import string
+import subprocess
+import threading
+import time
+import json
+import sys
+import hashlib
+import ipaddress
+import tempfile
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional
+from datetime import datetime
+
+from fastapi import APIRouter, Body, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
+
+from . import ai as ai_mod
+from . import db as database
+from .file_actions import delete_selected
+from .multipart import describe_files, select_playlist
+from . import dedupe, images, nfo as nfo_mod, plugins, providers, scanner, scraper, scrape_diag, store, subtitles
+from .config import COVER_DIR, STAGING, avatar_dir, _deep_merge, ffmpeg_path, load_config, read_only, update_config
+from .db import connect, db, query_all, query_one
+from .jobs import SCAN, SCRAPE, ACTRESS_FETCH
+
+router = APIRouter(prefix="/api")
+
+# 当前程序版本（单一真源见 app/__init__.__version__，与发布版本保持一致）。
+from . import __version__ as APP_VERSION
+from .access import lan_peer_status
+from . import releases
+# 编译/构建日期，格式 YYYY-MM-DD。由 build.py 在打包时重写为实际构建日期；
+# 源码运行（python run.py）默认显示源码最近修改时间对应的日期。
+BUILD_DATE = "2026-08-16"
+
+
+# ------------------------------------------------------------------ 影片列表
+
+
+@router.get("/movies")
+def list_movies(
+    q: str = "", actress: str = "", genre: str = "", tag: str = "", studio: str = "",
+    series: str = "", prefix: str = "", year: Optional[int] = None, flags: str = "",
+    sort: str = "added_desc", op: str = "AND", page: int = 1, page_size: int = 60,
+    fields: Literal["full", "compact"] = "full",
+) -> Dict[str, Any]:
+    params = {
+        "q": q, "actress": actress, "genre": genre, "tag": tag, "studio": studio,
+        "series": series, "prefix": prefix, "year": year, "flags": flags,
+        "sort": sort, "op": op, "page": page, "page_size": page_size, "fields": fields,
+    }
+    with db() as conn:
+        return store.search_movies(conn, params)
+
+
+# 注意：必须定义在 /movies/{movie_id} 之前，否则会被 int 路径参数抢先匹配（422）
+@router.get("/movies/recommend")
+def recommend_movies(limit: int = 30, seed: int = 0, exclude_watched: bool = True,
+                     explore: float = 1.0) -> Dict[str, Any]:
+    """口味加权推荐（猜你喜欢）：基于观看历史打分后加权随机，附带推荐理由。
+
+    - exclude_watched：默认排除已看过的影片
+    - explore：越大越偏向高分（越"准"），越小越随机（越"探索"），默认 1.0
+    - seed：固定种子可复现同一批结果；0 表示每次随机
+    """
+    with db() as conn:
+        return store.recommend_movies(conn, limit, seed or None, exclude_watched, explore)
+
+
+@router.get("/movies/{movie_id}")
+def get_movie(movie_id: int) -> Dict[str, Any]:
+    with db() as conn:
+        movie = store.movie_detail(conn, movie_id)
+        if not movie:
+            raise HTTPException(404, "影片不存在")
+        movie["library_id"] = database.library_id()
+        return movie
+
+
+@router.put("/movies/{movie_id}")
+def edit_movie(movie_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    with db() as conn:
+        if not store.movie_exists(conn, movie_id):
+            raise HTTPException(404, "影片不存在")
+        store.update_movie(conn, movie_id, payload)
+        return {**store.movie_detail(conn, movie_id), "library_id": database.library_id()}
+
+
+def _delete_selected(payload: dict, *, records_only=False) -> dict:
+    try:
+        with db() as conn:
+            return delete_selected(conn, payload, records_only=records_only)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/files/delete-records")
+def delete_missing_records(payload: Dict[str, Any] = Body(default={})) -> dict:
+    return _delete_selected(payload, records_only=True)
+
+
+@router.post("/files/delete")
+def delete_files(payload: Dict[str, Any] = Body(default={})) -> dict:
+    return _delete_selected(payload)
+
+
+@router.delete("/movies/{movie_id}")
+def remove_movie(movie_id: int, delete_file: bool = False, trash_file: bool = False) -> Dict[str, Any]:
+    """仅移出片库。物理删除必须在文件接口逐个指定目标。"""
+    if delete_file or trash_file:
+        raise HTTPException(400, "请使用 /api/files/delete 并指定 target_file_ids")
+    with db() as conn:
+        if not query_one(conn, "SELECT id FROM movies WHERE id=?", (movie_id,)):
+            raise HTTPException(404, "影片不存在")
+        store.delete_movie(conn, movie_id)
+        return {"ok": True}
+
+
+@router.post("/movies/{movie_id}/toggle")
+def toggle_flag(movie_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    field = str(payload.get("field", "favorite"))
+    if field not in {"favorite", "watched", "watchlist"}:
+        raise HTTPException(400, "字段不支持切换")
+    with db() as conn:
+        row = query_one(conn, f"SELECT {field} AS v FROM movies WHERE id = ?", (movie_id,))
+        if row is None:
+            raise HTTPException(404, "影片不存在")
+        value = 0 if row["v"] else 1
+        conn.execute(f"UPDATE movies SET {field} = ? WHERE id = ?", (value, movie_id))
+        return {"ok": True, "field": field, "value": value}
+
+
+# ------------------------------------------------------------------ 播放/定位
+
+
+def _open_path(path: str, reveal: bool = False) -> Optional[int]:
+    """调用系统关联程序打开文件 / 目录。返回子进程 PID（Windows 经 os.startfile 无法获取，返回 None）。"""
+    system = platform.system()
+    if reveal:
+        if system == "Windows":
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        elif system == "Darwin":
+            subprocess.Popen(["open", "-R", path])
+        else:
+            subprocess.Popen(["xdg-open", str(Path(path).parent)])
+        return None
+    if system == "Windows":
+        os.startfile(path)  # type: ignore[attr-defined]
+        return None
+    elif system == "Darwin":
+        return subprocess.Popen(["open", path]).pid
+    else:
+        return subprocess.Popen(["xdg-open", path]).pid
+
+
+@router.post("/movies/{movie_id}/play")
+def play_movie(movie_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    reveal = bool(payload.get("reveal"))
+    file_id = payload.get("file_id")
+    with db() as conn:
+        files = store.movie_files_only(conn, movie_id)
+        if not files:
+            raise HTTPException(404, "找不到可播放的文件")
+        # 优先选仍然存在的文件：移动/改名后旧记录会被标记 missing，
+        # 直接取第一条可能拿到已失效的旧路径，表现为「文件已不存在」而无法播放。
+        usable = [f for f in files if not f.get("missing")] or files
+        target = usable[0]
+        if file_id is not None:
+            target = next((f for f in usable if str(f["id"]) == str(file_id)), None)
+            if not target:
+                raise HTTPException(404, "文件不属于该影片或已丢失")
+        if not os.path.exists(target["path"]):
+            raise HTTPException(404, f"文件已不存在：{target['path']}")
+        try:
+            pid = _open_path(target["path"], reveal)
+        except Exception as exc:
+            raise HTTPException(500, f"调用系统播放器失败：{exc}")
+        if not reveal:
+            # 建立观看场次，并启动后台监控线程记录「看了多久 / 哪几段」
+            session_id = store.start_session(conn, movie_id, 0.0, "external")
+            runtime = database.scalar(conn, "SELECT runtime FROM movies WHERE id=?", (movie_id,)) * 60
+            from . import monitor
+            monitor.start_external_monitor(
+                movie_id, target["path"], session_id, runtime_sec=runtime, pid=pid)
+            conn.execute(
+                "UPDATE movies SET play_count = play_count + 1, watched = 1, "
+                "last_played = datetime('now','localtime') WHERE id = ?",
+                (movie_id,),
+            )
+            return {"ok": True, "path": target["path"], "session_id": session_id}
+        return {"ok": True, "path": target["path"]}
+
+
+@router.get("/movies/{movie_id}/playback-file")
+def web_playback_file(movie_id: int) -> Dict[str, Any]:
+    """片单播放器在没有详情的情况下也能绑定起播文件和时间。"""
+    with db() as conn:
+        movie = store.playback_movie(conn, movie_id)
+        if not movie:
+            raise HTTPException(404, "影片不存在")
+        _, file, _ = select_playlist(movie)
+        if not file:
+            raise HTTPException(404, "找不到可播放的文件")
+        progress = movie["progress"] or {}
+        resume = not progress.get("finished") and progress.get("file_id") in (None, file["id"])
+        return {"file_id": file["id"], "position": progress.get("position", 0) if resume else 0}
+
+
+@router.post("/movies/{movie_id}/playback-file")
+def api_set_playback_file(movie_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """选定播放文件。明细把该文件排到最前，Quest 不传 file_id 时也会播它。"""
+    try:
+        file_id = int(payload.get("file_id") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "file_id 无效")
+    if file_id <= 0:
+        raise HTTPException(400, "file_id 无效")
+    with db() as conn:
+        try:
+            store.set_playback_file(conn, movie_id, file_id)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc))
+    return {"ok": True, "file_id": file_id}
+
+
+@router.post("/movies/{movie_id}/played")
+def mark_played(movie_id: int) -> Dict[str, Any]:
+    with db() as conn:
+        if not store.mark_played(conn, movie_id):
+            raise HTTPException(404, "找不到影片")
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ 封面
+
+
+@router.get("/cover/{movie_id}")
+def get_cover(movie_id: int, request: Request, w: Optional[int] = Query(None, ge=1, le=2048)) -> Response:
+    with db() as conn:
+        row = query_one(conn, "SELECT code, title, cover FROM movies WHERE id = ?", (movie_id,))
+    if row is None:
+        raise HTTPException(404, "影片不存在")
+    path = images.cover_path(row["cover"] or "")
+    if path:
+        st = path.stat()
+        etag = f'"{st.st_mtime_ns}.{st.st_size}.w{w}"' if w else f'"{int(st.st_mtime)}.{st.st_size}"'
+        headers = {"Cache-Control": "no-cache", "ETag": etag}
+        if request.headers.get("If-None-Match") == etag:
+            return Response(status_code=304, headers=headers)
+        if w is None:
+            return FileResponse(path, headers=headers)
+        preview = images.cover_thumbnail(path, w, etag)
+        if preview is not None:
+            content, media_type = preview
+            return Response(content, media_type=media_type, headers=headers)
+    svg = images.placeholder_svg(row["code"] or "", row["title"] or "")
+    etag = f'"{hashlib.md5(svg.encode("utf-8", "ignore")).hexdigest()}"'
+    if request.headers.get("If-None-Match") == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+    return Response(svg, media_type="image/svg+xml",
+                    headers={"Cache-Control": "no-cache", "ETag": etag})
+
+
+# ------------------------------------------------------------------ 女优头像 / 背景大图
+
+
+@router.get("/avatar/{name:path}")
+def get_avatar(name: str, request: Request) -> Response:
+    """返回女优头像。name 为本地相对文件名；若为远程 URL 则代理转发（规避跨域/防盗链）。"""
+    if images.is_remote(name):
+        return _proxy_image(name)
+    path = images.avatar_path(name)
+    if path:
+        st = path.stat()
+        etag = f'"{int(st.st_mtime)}.{st.st_size}"'
+        if request.headers.get("If-None-Match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        return FileResponse(str(path), headers={"Cache-Control": "no-cache", "ETag": etag})
+    # 无头像：返回一张中性占位 SVG
+    svg = images.placeholder_svg(name, "无头像")
+    etag = f'"{hashlib.md5(svg.encode("utf-8", "ignore")).hexdigest()}"'
+    return Response(svg, media_type="image/svg+xml",
+                    headers={"Cache-Control": "no-cache", "ETag": etag})
+
+
+@router.get("/fanart/{movie_id}")
+def get_fanart(movie_id: int, request: Request) -> Response:
+    """返回影片背景大图（fanart）。"""
+    with db() as conn:
+        row = query_one(conn, "SELECT code, title, fanart FROM movies WHERE id = ?", (movie_id,))
+    if row is None:
+        raise HTTPException(404, "影片不存在")
+    if images.is_remote(row["fanart"] or ""):
+        return _proxy_image(row["fanart"])
+    path = images.fanart_path(row["fanart"] or "")
+    if path:
+        st = path.stat()
+        etag = f'"{int(st.st_mtime)}.{st.st_size}"'
+        if request.headers.get("If-None-Match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        return FileResponse(str(path), headers={"Cache-Control": "no-cache", "ETag": etag})
+    svg = images.placeholder_svg(row["code"] or "", "无背景图")
+    etag = f'"{hashlib.md5(svg.encode("utf-8", "ignore")).hexdigest()}"'
+    return Response(svg, media_type="image/svg+xml",
+                    headers={"Cache-Control": "no-cache", "ETag": etag})
+
+
+@router.post("/media/cache-avatars")
+def cache_avatars() -> Dict[str, Any]:
+    """把仍是远程 URL 的女优头像批量下载落盘到自定义 avatar_dir（需在设置开启头像下载）。"""
+    cfg = load_config()
+    with db() as conn:
+        result = scraper.cache_remote_avatars(conn, cfg)
+    return {"ok": True, **result}
+
+
+@router.post("/actresses/cache-avatars")
+def fill_actress_avatars_api() -> Dict[str, Any]:
+    """（异步）重新刮削已刮削影片补全女优头像，进度见任务中心。
+
+    走 scrape_one(overwrite=False)，仅填补仍为空的女优头像，不覆盖已有本地头像、
+    不改动影片标题/封面等其它字段。需联网并建议配置代理。
+    """
+    return _start_actress_fetch("cache")
+
+
+@router.get("/plugins")
+def list_plugins_api() -> Dict[str, Any]:
+    """列出全部女优资料插件及其启用状态。"""
+    cfg = load_config()
+    enabled_map = (cfg.get("plugins", {}) or {}).get("enabled") or {}
+    plugs = []
+    for p in plugins.list_plugins():
+        plugs.append({
+            **p.describe(),
+            "enabled": enabled_map.get(p.id, not p.needs_network),
+        })
+    return {"plugins": plugs}
+
+
+@router.post("/plugins/{plugin_id}/toggle")
+def toggle_plugin(plugin_id: str) -> Dict[str, Any]:
+    """切换某个插件的启用状态。"""
+    p = plugins.get_plugin(plugin_id)
+    if not p:
+        raise HTTPException(404, "插件不存在")
+    cfg = load_config()
+    enabled_map = dict((cfg.get("plugins", {}) or {}).get("enabled") or {})
+    cur = enabled_map.get(plugin_id, not p.needs_network)
+    enabled_map[plugin_id] = not cur
+    update_config({"plugins": {"enabled": enabled_map}})
+    return {"ok": True, "plugin_id": plugin_id, "enabled": enabled_map[plugin_id]}
+
+
+@router.post("/actresses/{actress_id}/plugin-fetch")
+def actress_plugin_fetch(actress_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """调用女优资料插件为指定女优补充资料（头像等）。
+
+    payload: { plugin_id: str }。插件需在配置中启用。
+    """
+    plugin_id = (payload.get("plugin_id") or "").strip()
+    p = plugins.get_plugin(plugin_id)
+    if not p:
+        raise HTTPException(404, "插件不存在")
+    cfg = load_config()
+    enabled_map = (cfg.get("plugins", {}) or {}).get("enabled") or {}
+    if not enabled_map.get(plugin_id, not p.needs_network):
+        raise HTTPException(400, f"插件「{p.name}」未启用，请先在设置中开启")
+    with db() as conn:
+        row = conn.execute("SELECT * FROM actresses WHERE id=?", (actress_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "女优不存在")
+        actress_name = row["name"]
+        try:
+            result = p.fetch(actress_name, cfg)
+        except Exception as e:
+            raise HTTPException(400, f"插件获取失败：{e}")
+        updates: Dict[str, str] = {}
+        # 头像：有 avatar_url 则落盘为本地文件
+        avatar_url = result.get("avatar_url")
+        if avatar_url:
+            name_on_disk = images.save_avatar(actress_name, avatar_url, cfg)
+            if name_on_disk:
+                updates["avatar"] = name_on_disk
+        for f in ("height", "bust", "waist", "hip", "cup", "birthday"):
+            v = result.get(f)
+            if v and not row.get(f):
+                updates[f] = str(v)
+        if updates:
+            sets = ", ".join(f"{k}=?" for k in updates)
+            conn.execute(f"UPDATE actresses SET {sets} WHERE id=?", [*updates.values(), actress_id])
+        return {"ok": True, "plugin_id": plugin_id, "applied": updates}
+
+
+@router.post("/actresses/fill-avatars-gfriends")
+def fill_actress_avatars_gfriends_api(limit: int = Query(0)) -> Dict[str, Any]:
+    """（异步）从 gfriends 插件批量补全无头像女优，进度见任务中心。
+
+    需已启用 gfriends 插件；limit<=0 表示全部。仅处理 avatar 为空的女优，
+    已有头像的跳过。
+    """
+    return _start_actress_fetch("gfriends", limit)
+
+
+@router.post("/actresses/fetch-profile")
+def fetch_actress_profile_api(limit: int = Query(0)) -> Dict[str, Any]:
+    """（异步）用已启用的资料插件批量补全女优文字档案，进度见任务中心。
+
+    仅对缺失字段做补充（已有不覆盖）。limit<=0 表示全部。
+    """
+    return _start_actress_fetch("profile", limit)
+
+
+@router.post("/actresses/{actress_id}/fetch-profile")
+def fetch_one_actress_profile_api(actress_id: int) -> Dict[str, Any]:
+    """（同步）对单个女优立即用启用插件补全档案，返回变更结果。"""
+    cfg = load_config()
+    profile_plugins = [p for p in plugins.enabled_plugins(cfg)
+                       if set(p.capabilities) & {"height", "measurements", "birthday", "avatar"}]
+    if not profile_plugins:
+        raise HTTPException(400, "未启用任何女优资料插件（如 JavBus 女优资料、gfriends 头像）")
+    with db() as conn:
+        row = query_one(conn, "SELECT id, name FROM actresses WHERE id=?", (actress_id,))
+        if not row:
+            raise HTTPException(404, "女优不存在")
+        # 单女优是用户手动触发的重试，绕过负缓存，否则点了没反应
+        changed = _apply_actress_plugins(conn, row["id"], row["name"], profile_plugins, cfg,
+                                         use_cache=False)
+    return {"ok": True, "changed": changed, "actress_id": actress_id}
+
+
+#: 插件 capability -> 它能填的数据库字段
+_CAP_FIELDS = {
+    "height": ("height",),
+    "measurements": ("bust", "waist", "hip", "cup"),
+    "cup": ("cup",),
+    "birthday": ("birthday",),
+    "birthplace": ("birthplace",),
+    "hobby": ("hobby",),
+    "profile": ("profile",),
+}
+
+#: 「查无此人」负缓存：(插件 id, 女优名) -> 时间戳。批量补全时女优数量多、
+#: 查不到的往往占多数，而「查不到」恰恰最慢（要把直取与候选全试一遍）。
+#: 不缓存的话每点一次按钮都会把同样的失败重跑一遍。
+_ACTRESS_MISS_CACHE: Dict[Any, float] = {}
+_ACTRESS_MISS_TTL = 6 * 3600  # 6 小时内不再重复试探
+
+
+def _apply_actress_plugins(conn, actress_id: int, name: str,
+                          plugin_list, cfg: Dict[str, Any],
+                          use_cache: bool = True) -> bool:
+    """用一组资料插件拉取女优档案并合并落库（已有字段不覆盖）。
+
+    返回是否对数据库产生了实际变更。头像若插件返回 avatar_url 且本地无头像则落盘。
+
+    use_cache：是否启用「查无此人」负缓存。批量任务用 True；单个女优手动重试时
+    传 False，否则用户点了重试却因缓存被跳过。
+    """
+    # 当前库中该女优已有字段
+    cur = query_one(conn,
+                    "SELECT height,bust,waist,hip,cup,birthday,birthplace,hobby,profile,avatar "
+                    "FROM actresses WHERE id=?", (actress_id,))
+    sets: Dict[str, Any] = {}
+    has_local_avatar = bool(cur and cur["avatar"])
+    now = time.time()
+
+    for p in plugin_list:
+        # 短路：该插件能提供的字段库里都已齐全（头像也有了），就没必要再联网
+        caps = set(getattr(p, "capabilities", ()) or ())
+        need_avatar = "avatar" in caps and not has_local_avatar
+        need_fields = [f for c in caps for f in _CAP_FIELDS.get(c, ())
+                       if not ((cur or {}).get(f) or "" if isinstance((cur or {}).get(f), str)
+                               else (cur or {}).get(f))]
+        if not need_avatar and not need_fields:
+            continue
+        # 负缓存命中：上次已经确认这个插件查不到此人，直接跳过
+        mkey = (getattr(p, "id", "") or type(p).__name__, name)
+        if use_cache and now - _ACTRESS_MISS_CACHE.get(mkey, 0) < _ACTRESS_MISS_TTL:
+            continue
+        try:
+            result = p.fetch(name, cfg)
+        except Exception:
+            _ACTRESS_MISS_CACHE[mkey] = now
+            continue
+        if not result:
+            _ACTRESS_MISS_CACHE[mkey] = now
+            continue
+        # 抓到了：清掉该键的负缓存，避免后续误判
+        _ACTRESS_MISS_CACHE.pop(mkey, None)
+        for fld in ("height", "bust", "waist", "hip", "cup", "birthday",
+                    "birthplace", "hobby", "profile"):
+            val = (result.get(fld) or "").strip() if isinstance(result.get(fld), str) \
+                else result.get(fld)
+            if val in (None, "", 0):
+                continue
+            # 已有非空不覆盖；但 profile（简介）允许用更完整的整篇替换旧的首段
+            existing = cur.get(fld) if cur else None
+            if fld == "profile":
+                if existing and len(val) <= len(existing):
+                    continue
+            elif existing not in (None, ""):
+                continue
+            sets[fld] = val
+        # 头像：仅当本地无头像且插件提供时落盘
+        if not has_local_avatar and result.get("avatar_url"):
+            disk = images.save_avatar(name, result["avatar_url"], cfg)
+            if disk:
+                sets["avatar"] = disk
+                has_local_avatar = True
+
+    if sets:
+        cols = ", ".join(f"{k}=?" for k in sets)
+        vals = list(sets.values()) + [actress_id]
+        conn.execute(f"UPDATE actresses SET {cols} WHERE id=?", vals)
+        return True
+    return False
+
+
+def _start_actress_fetch(mode: str, limit: int = 0) -> Dict[str, Any]:
+    """统一入口：校验后用共享线程池异步执行女优资料抓取，状态写入 ACTRESS_FETCH。"""
+    if not ACTRESS_FETCH.start():
+        raise HTTPException(409, "已有女优资料抓取任务在执行中")
+    cfg = load_config()
+    from .threadpool import submit_task
+    submit_task(_run_actress_fetch, mode, limit, cfg)
+    return {"ok": True, "mode": mode}
+
+
+def _run_actress_fetch(mode: str, limit: int, cfg: Dict[str, Any]) -> None:
+    """女优资料抓取后台执行体（共享线程池内运行）。
+
+    统一通过 ACTRESS_FETCH 上报进度/日志；支持取消。日志进入统一任务中心。
+    """
+    from .plugins.gfriends import _load_file_tree  # 局部导入，避免循环依赖
+
+    job = ACTRESS_FETCH
+
+    def log(msg, level="info"):
+        job.log(msg, level)
+
+    try:
+        if mode == "cache":
+            # 重新刮削已刮削影片，补全女优头像
+            providers_list = providers.build_providers(cfg)
+            if not providers_list:
+                job.error("未启用任何数据源，无法补全女优头像")
+                job.finish("未启用数据源")
+                return
+            with db() as conn:
+                before = query_one(
+                    conn, "SELECT COUNT(*) c FROM actresses WHERE avatar='' OR avatar IS NULL")["c"]
+                movie_ids = [r["id"] for r in query_all(
+                    conn, "SELECT id FROM movies WHERE code<>'' AND scraped_at IS NOT NULL")]
+                job.update(total=len(movie_ids), phase="fetching")
+                log(f"开始补全女优头像：扫描 {len(movie_ids)} 部影片")
+                for mid in movie_ids:
+                    if job.cancelled:
+                        break
+                    try:
+                        scraper.scrape_one(conn, mid, providers_list, cfg, overwrite=False)
+                    except Exception as e:
+                        job.fail += 1
+                        log(f"影片 {mid} 刮削失败：{e}", "warn")
+                    job.tick()
+                after = query_one(
+                    conn, "SELECT COUNT(*) c FROM actresses WHERE avatar='' OR avatar IS NULL")["c"]
+                filled = max(before - after, 0)
+                job.ok = filled
+                job.finish(f"已补全 {filled} 个女优头像（扫描 {len(movie_ids)} 部影片）")
+            return
+
+        if mode == "gfriends":
+            p = plugins.get_plugin("gfriends")
+            if not p:
+                job.error("gfriends 插件不存在")
+                job.finish("插件不存在")
+                return
+            enabled_map = (cfg.get("plugins", {}) or {}).get("enabled") or {}
+            if not enabled_map.get("gfriends", not p.needs_network):
+                job.error("gfriends 插件未启用，请先在设置中开启")
+                job.finish("gfriends 未启用")
+                return
+            with db() as conn:
+                rows = query_all(
+                    conn, "SELECT id, name FROM actresses WHERE avatar='' OR avatar IS NULL ORDER BY id")
+                if limit and limit > 0:
+                    rows = rows[:limit]
+                job.update(total=len(rows), phase="fetching")
+                log(f"待补全女优数：{len(rows)}；正在探测 gfriends 仓库连通性…")
+                # 预先探测 gfriends 仓库连通性：不可达则整体快速失败
+                try:
+                    _load_file_tree(timeout=8.0)
+                except Exception as e:
+                    job.error(f"gfriends 仓库不可达：{e}")
+                    job.finish("gfriends 仓库不可达")
+                    return
+                log(f"开始从 gfriends 补全 {len(rows)} 个女优头像")
+                filled = failed = skipped = 0
+                for r in rows:
+                    if job.cancelled:
+                        break
+                    try:
+                        result = p.fetch(r["name"], cfg)
+                        url = result.get("avatar_url")
+                        if not url:
+                            skipped += 1
+                            continue
+                        name_on_disk = images.save_avatar(r["name"], url, cfg)
+                        if name_on_disk:
+                            conn.execute("UPDATE actresses SET avatar=? WHERE id=?",
+                                         (name_on_disk, r["id"]))
+                            filled += 1
+                        else:
+                            failed += 1
+                    except Exception as e:
+                        failed += 1
+                        log(f"「{r['name']}」获取失败：{e}", "warn")
+                    job.tick(r["name"])
+                    job.update(ok=filled, fail=failed)
+                job.ok = filled
+                job.finish(f"gfriends 补全完成：成功 {filled} · 失败 {failed} · 跳过 {skipped}")
+            return
+
+        if mode == "profile":
+            # 用已启用的「资料类插件」补全女优档案（身高/三围/生日/出生地/爱好/头像等）
+            profile_plugins = [p for p in plugins.enabled_plugins(cfg)
+                               if set(p.capabilities) & {"height", "measurements", "birthday", "avatar"}]
+            if not profile_plugins:
+                job.error("未启用任何女优资料插件（如 JavBus 女优资料、gfriends 头像），请先在设置中开启")
+                job.finish("无可用资料插件")
+                return
+            with db() as conn:
+                # 只处理确实缺资料的女优。原来不加过滤会全表重跑，
+                # 资料已完整的女优也要白白联网一遍（批量任务慢的主因之一）。
+                rows = query_all(
+                    conn,
+                    "SELECT id, name FROM actresses WHERE "
+                    "(height IS NULL OR height='') OR (bust IS NULL OR bust='') "
+                    "OR (cup IS NULL OR cup='') OR (birthday IS NULL OR birthday='') "
+                    "OR (avatar IS NULL OR avatar='') ORDER BY id")
+                if limit and limit > 0:
+                    rows = rows[:limit]
+                job.update(total=len(rows), phase="fetching")
+                log(f"开始用 {len(profile_plugins)} 个资料插件补全 {len(rows)} 个女优档案")
+                updated = failed = skipped = 0
+                for r in rows:
+                    if job.cancelled:
+                        break
+                    try:
+                        changed = _apply_actress_plugins(conn, r["id"], r["name"], profile_plugins, cfg)
+                        if changed:
+                            updated += 1
+                        else:
+                            skipped += 1
+                    except Exception as e:
+                        failed += 1
+                        log(f"「{r['name']}」资料补全失败：{e}", "warn")
+                    job.tick(r["name"])
+                    job.update(ok=updated, fail=failed)
+                job.ok = updated
+                job.finish(f"女优资料补全完成：更新 {updated} · 失败 {failed} · 跳过 {skipped}")
+            return
+
+        job.error(f"未知模式：{mode}")
+        job.finish("未知模式")
+    except Exception as e:
+        job.error(str(e))
+        job.finish("女优资料抓取异常：" + str(e))
+
+
+@router.get("/actresses/fetch-status")
+def actress_fetch_status() -> Dict[str, Any]:
+    """女优资料抓取任务进度（任务中心轮询）。"""
+    return ACTRESS_FETCH.snapshot()
+
+
+@router.post("/actresses/fetch-cancel")
+def actress_fetch_cancel() -> Dict[str, Any]:
+    """取消正在进行的女优资料抓取任务。"""
+    ACTRESS_FETCH.cancel()
+    return {"ok": True}
+
+
+def _proxy_image(url: str) -> Response:
+    """代理远程图片，规避前端跨域与防盗链；失败时返回占位 SVG。"""
+    try:
+        import requests
+        cfg = load_config()
+        proxy = (cfg.get("scraper", {}).get("proxy") or "") or None
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        resp = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"}, proxies=proxies)
+        resp.raise_for_status()
+        ctype = resp.headers.get("Content-Type", "image/jpeg")
+        if not ctype.startswith("image/"):
+            ctype = "image/jpeg"
+        return Response(resp.content, media_type=ctype,
+                        headers={"Cache-Control": "public, max-age=3600"})
+    except Exception:
+        svg = images.placeholder_svg("ERR", "图片获取失败")
+        return Response(svg, media_type="image/svg+xml",
+                        headers={"Cache-Control": "public, max-age=60"})
+
+
+@router.post("/movies/{movie_id}/cover")
+def set_cover(movie_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    cfg = load_config()
+    location = str(payload.get("url") or payload.get("path") or "").strip()
+    with db() as conn:
+        movie = query_one(conn, "SELECT id,key FROM movies WHERE id=?", (movie_id,))
+        if not movie:
+            raise HTTPException(404, "影片不存在")
+        if not location:  # 不传地址时自动嗅探本地图片
+            name = scraper.sniff_local_cover(conn, movie_id, cfg)
+        else:
+            name = scraper.save_cover(conn, movie, location, cfg, source="manual")
+        if not name:
+            raise HTTPException(400, "封面获取失败，请检查地址或本地文件是否有效")
+        return {"ok": True, "cover": name}
+
+
+@router.post("/movies/{movie_id}/cover/upload")
+async def upload_cover(movie_id: int, file: UploadFile = File(...)) -> Dict[str, Any]:
+    data = await file.read()
+    with db() as conn:
+        movie = query_one(conn, "SELECT key FROM movies WHERE id=?", (movie_id,))
+        if not movie:
+            raise HTTPException(404, "影片不存在")
+        name = images.save_bytes(movie["key"], data, file.filename or "")
+        if not name:
+            raise HTTPException(400, "图片无效")
+        conn.execute(
+            "UPDATE movies SET cover = ?, cover_source = 'upload' WHERE id = ?", (name, movie_id))
+    return {"ok": True, "cover": name}
+
+
+@router.delete("/movies/{movie_id}/cover")
+def clear_cover(movie_id: int) -> Dict[str, Any]:
+    with db() as conn:
+        row = query_one(conn, "SELECT cover FROM movies WHERE id = ?", (movie_id,))
+        if row and row["cover"]:
+            p = COVER_DIR / row["cover"]
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        conn.execute("UPDATE movies SET cover = '', cover_source = '' WHERE id = ?", (movie_id,))
+    return {"ok": True}
+
+
+@router.post("/covers/local-sniff")
+def sniff_all_covers() -> Dict[str, Any]:
+    return scraper.batch_local_covers()
+
+
+@router.post("/movies/{movie_id}/extract-cover")
+def extract_cover(movie_id: int) -> Dict[str, Any]:
+    """从影片视频中抽一帧作为封面（未刮削到封面的影片可用）。"""
+    cfg = load_config()
+    ffmpeg = ffmpeg_path(cfg)
+    with db() as conn:
+        if not store.movie_exists(conn, movie_id):
+            raise HTTPException(404, "影片不存在")
+        name = store.extract_cover_from_video(conn, movie_id, ffmpeg)
+    if not name:
+        raise HTTPException(400, "抽帧失败：ffmpeg 不可用、视频无法读取或无有效帧")
+    if name == "skipped":
+        raise HTTPException(409, "该影片已有正式封面（刮削/上传），不会用视频抽帧覆盖")
+    return {"ok": True, "cover": name, "cover_source": "video"}
+
+
+@router.post("/covers/extract-all")
+def extract_all_covers() -> Dict[str, Any]:
+    """批量：为所有「没有封面」的影片从视频抽帧生成封面。"""
+    cfg = load_config()
+    ffmpeg = ffmpeg_path(cfg)
+    with db() as conn:
+        ids = [r["id"] for r in query_all(
+            conn, "SELECT id FROM movies WHERE cover = '' AND has_code = 1")]
+    ok = 0
+    failed = 0
+    for mid in ids:
+        try:
+            with db() as conn:
+                name = store.extract_cover_from_video(conn, mid, ffmpeg)
+            if name:
+                ok += 1
+            else:
+                failed += 1
+        except Exception:
+            failed += 1
+    return {"ok": True, "extracted": ok, "failed": failed, "total": len(ids)}
+
+
+# ------------------------------------------------------------------ 分类/统计
+
+
+@router.get("/facets")
+def get_facets(limit: int = 300) -> Dict[str, Any]:
+    with db() as conn:
+        return store.facets(conn, limit)
+
+
+@router.get("/actresses")
+def get_actresses(q: str = "", sort: str = "count", limit: int = 500) -> Dict[str, Any]:
+    with db() as conn:
+        return {"items": store.actress_wall(conn, q, sort, limit)}
+
+
+@router.get("/actresses/{actress_id}")
+def get_actress_detail(actress_id: str, page: int = 1, page_size: int = 24,
+                       sort: str = "date") -> Dict[str, Any]:
+    with db() as conn:
+        d = store.actress_detail(conn, actress_id, page, page_size, sort)
+    if not d:
+        raise HTTPException(status_code=404, detail="女优不存在")
+    return d
+
+
+@router.put("/actresses/{actress_id}")
+def edit_actress(actress_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    allowed = {"alias", "avatar", "birthday", "note", "favorite",
+               "height", "bust", "waist", "hip", "cup", "birthplace", "hobby", "profile"}
+    fields = {k: str(v) for k, v in payload.items() if k in allowed}
+    if not fields:
+        raise HTTPException(400, "没有可更新的字段")
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    with db() as conn:
+        conn.execute(f"UPDATE actresses SET {sets} WHERE id = ?", [*fields.values(), actress_id])
+        return {"ok": True}
+
+
+@router.post("/actresses/{actress_id}/rename")
+def rename_actress(actress_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """重命名女优（若新名已存在同名记录则自动合并）。"""
+    name = (payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(400, "名字不能为空")
+    try:
+        with db() as conn:
+            return store.rename_actress(conn, actress_id, name)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/actresses/{target_id}/merge")
+def merge_actress(target_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """把 source 女优合并到 target 女优。payload: { source_id }"""
+    source_id = int(payload.get("source_id") or 0)
+    if not source_id:
+        raise HTTPException(400, "缺少 source_id")
+    try:
+        with db() as conn:
+            return store.merge_actresses(conn, source_id, target_id, delete_source=True)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/actresses/{ident}/favorite")
+def toggle_actress_favorite(ident: str) -> Dict[str, Any]:
+    """收藏/取消收藏女优（ident 可为 id 或名称）。"""
+    with db() as conn:
+        a = (query_one(conn, "SELECT * FROM actresses WHERE id = ?", (int(ident),))
+             if str(ident).isdigit()
+             else query_one(conn, "SELECT * FROM actresses WHERE name = ?", (str(ident),)))
+        if not a:
+            raise HTTPException(404, "女优不存在")
+        new_val = 0 if (a.get("favorite") or 0) else 1
+        conn.execute("UPDATE actresses SET favorite = ? WHERE id = ?", (new_val, a["id"]))
+        return {"ok": True, "favorite": new_val}
+
+
+@router.post("/actresses/{ident}/follow")
+def toggle_actress_follow(ident: str) -> Dict[str, Any]:
+    """关注 / 取消关注女优（ident 可为 id 或名称）。"""
+    with db() as conn:
+        a = (query_one(conn, "SELECT * FROM actresses WHERE id = ?", (int(ident),))
+             if str(ident).isdigit()
+             else query_one(conn, "SELECT * FROM actresses WHERE name = ?", (str(ident),)))
+        if not a:
+            raise HTTPException(404, "女优不存在")
+        new_val = store.toggle_follow(conn, a["id"])
+    return {"ok": True, "followed": new_val}
+
+
+@router.get("/stats")
+def get_stats() -> Dict[str, Any]:
+    with db() as conn:
+        data = store.stats(conn)
+        data["recent"] = [store._row_to_card(r) for r in data["recent"]]
+        data["scan_logs"] = query_all(
+            conn, "SELECT * FROM scan_logs ORDER BY id DESC LIMIT 10")
+        return data
+
+
+@router.get("/profile")
+def get_profile_route() -> Dict[str, Any]:
+    with db() as conn:
+        return store.taxonomy(conn)
+
+
+@router.get("/rankings")
+def get_rankings(kind: str = "watched", limit: int = 30) -> Dict[str, Any]:
+    with db() as conn:
+        return {"items": store.rankings(conn, kind, limit)}
+
+
+@router.get("/watch-history")
+def get_watch_history(
+    page: int = 1,
+    size: int = 50,
+    from_: str = Query(None, alias="from"),
+    to: str = Query(None, alias="to"),
+    method: str = Query(None),
+    q: str = Query(None),
+) -> Dict[str, Any]:
+    with db() as conn:
+        return store.watch_history(conn, page, size, from_, to, method, q)
+
+
+@router.get("/stats-enhanced")
+def get_stats_enhanced() -> Dict[str, Any]:
+    with db() as conn:
+        return store.stats_enhanced(conn)
+
+
+@router.get("/stats/taste-profile")
+def get_taste_profile(year: int = 0) -> Dict[str, Any]:
+    """观影口味画像：8 个维度（0~100），用于雷达图。year=0 表示全部时间。"""
+    with db() as conn:
+        return store.taste_profile(conn, year)
+
+
+# ------------------------------------------------------------------ 年度回顾
+
+
+@router.get("/year-in-review")
+def get_year_in_review(year: int = None) -> Dict[str, Any]:
+    if not year:
+        year = datetime.now().year
+    try:
+        year = int(year)
+    except (TypeError, ValueError):
+        year = datetime.now().year
+    with db() as conn:
+        return store.year_in_review(conn, year)
+
+
+# ------------------------------------------------------------------ 扫描
+
+
+@router.post("/scan")
+def start_scan(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    if not SCAN.start():
+        raise HTTPException(409, "已有扫描任务在执行中")
+    launch_reserved_scan(payload)
+    return {"ok": True}
+
+
+def launch_reserved_scan(payload: Dict[str, Any]) -> None:
+    incremental = bool(payload.get("incremental", True))
+    workers = payload.get("workers") or None
+    hash_files = bool(payload.get("hash_files", False))
+    auto_cleanup = payload.get("auto_cleanup", None)
+    def _run():
+        try:
+            scanner.run_scan(
+                reserved=True,
+                progress_cb=SCAN.update,
+                incremental=incremental,
+                workers=workers,
+                hash_files=hash_files,
+                auto_cleanup=auto_cleanup,
+            )
+        except Exception as e:
+            SCAN.error(str(e))
+            SCAN.finish("扫描失败：" + str(e))
+    try:
+        threading.Thread(target=_run, daemon=True).start()
+    except RuntimeError:
+        SCAN.finish("无法启动扫描")
+        raise
+
+
+@router.get("/scan/status")
+def scan_status() -> Dict[str, Any]:
+    return SCAN.snapshot()
+
+
+@router.post("/scan/cancel")
+def scan_cancel() -> Dict[str, Any]:
+    SCAN.cancel()
+    return {"ok": True}
+
+
+@router.post("/scan/local-covers")
+def rescan_local_covers() -> Dict[str, Any]:
+    """重新嗅探所有无封面影片的本地图片，命中则落盘写回 cover。
+
+    用于「补上本地已有的封面」：新增本地封面文件后，无需全量重扫即可补图。
+    命名规则见 images.find_local_cover（{视频名}-poster/cover 或同名、poster/cover 等）。
+    """
+    from . import scanner
+    cfg = load_config()
+    with db() as conn:
+        before = query_one(
+            conn, "SELECT COUNT(*) c FROM movies WHERE cover='' OR cover IS NULL")["c"]
+        rows = query_all(
+            conn,
+            "SELECT DISTINCT m.id FROM movies m "
+            "WHERE (m.cover IS NULL OR m.cover = '') "
+            "AND EXISTS (SELECT 1 FROM movie_files f WHERE f.movie_id = m.id AND f.missing = 0)",
+        )
+        found = 0
+        for r in rows:
+            try:
+                if scraper.sniff_local_cover(conn, r["id"], cfg):
+                    found += 1
+            except Exception:
+                pass
+        after = query_one(
+            conn, "SELECT COUNT(*) c FROM movies WHERE cover='' OR cover IS NULL")["c"]
+    return {"ok": True, "movies_scanned": len(rows),
+            "covers_before_empty": before, "covers_after_empty": after,
+            "filled": max(before - after, 0)}
+
+
+@router.post("/parse-preview")
+def parse_preview(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    names = payload.get("names") or []
+    if isinstance(names, str):
+        names = [n for n in names.splitlines() if n.strip()]
+    return {"items": scanner.preview_parse(list(names)[:200])}
+
+
+# ------------------------------------------------------------------ 抓取
+
+
+@router.get("/providers")
+def list_providers() -> Dict[str, Any]:
+    cfg = load_config()
+    active = [p.name for p in providers.build_providers(cfg)]
+    return {"available": providers.describe(), "active": active}
+
+
+@router.post("/scraper/test")
+def test_scrape(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """
+    快速验证当前（或临时覆盖的）抓取配置能否真实抓到元数据。
+
+    不写入数据库，仅做探测，用于国内网络下确认代理 / CF Cookie 配置有效，
+    再决定是否全量抓取。可携带 ``override`` 传入临时代理 / Cookie 即时测试，
+    也可携带 ``code`` 指定测试番号（留空则用库里第一个有番号的影片）。
+    """
+    base_cfg = load_config(refresh=True)
+    override = payload.get("override") or {}
+    cfg = _deep_merge(base_cfg, override) if override else copy.deepcopy(base_cfg)
+
+    plist = providers.build_providers(cfg)
+    if not plist:
+        return {"ok": False, "reason": "没有启用任何元数据源", "code": None,
+                "results": [], "cover_ok": False, "cover_url": None}
+
+    code = str(payload.get("code") or "").strip()
+    movie_for_test: Optional[Dict[str, Any]] = None
+    if not code:
+        with db() as conn:
+            row = query_one(
+                conn,
+                "SELECT code, title FROM movies WHERE has_code=1 AND code != '' "
+                "ORDER BY id LIMIT 1",
+            )
+            if row:
+                code = row["code"]
+                movie_for_test = {"code": row["code"], "title": row["title"], "key": row["code"]}
+    if not code:
+        return {"ok": False, "reason": "库里没有可用番号，请在「测试番号」框填一个真实番号",
+                "code": None, "results": [], "cover_ok": False, "cover_url": None}
+    if movie_for_test is None:
+        movie_for_test = {"code": code, "title": code, "key": code}
+        # 本地 NFO 源要按影片文件路径去找同名 .nfo / .json，只有番号是查不到的。
+        # 若库里存在该番号，就取真实影片（含 files）来测，否则本地源必然「返回空」。
+        try:
+            with db() as conn:
+                row = query_one(conn, "SELECT id FROM movies WHERE code=? LIMIT 1", (code,))
+                if row:
+                    det = store.movie_detail(conn, int(row["id"]))
+                    if det and det.get("files"):
+                        movie_for_test = det
+        except Exception:
+            pass
+
+    results: List[Dict[str, Any]] = []
+    first_cover: Optional[str] = None
+    for p in plist:
+        # 智能刮削会跳过的源（如 avwiki 只收录素人片）：直接标注「跳过」，
+        # 不发请求。否则测普通番号时会因反爬/404 报红，看起来像故障。
+        try:
+            if not p.can_handle(movie_for_test):
+                results.append({
+                    "provider": p.name, "ok": False, "skipped": True,
+                    "reason": "该番号类型不在本源收录范围（实际刮削会自动跳过，非故障）",
+                })
+                continue
+        except Exception:
+            pass
+        try:
+            meta = p.fetch(movie_for_test)
+        except Exception as exc:
+            results.append({"provider": p.name, "ok": False, "reason": f"请求异常: {exc}"})
+            continue
+        if meta:
+            fields = {k: v for k, v in meta.items() if k != "source"}
+            results.append({"provider": p.name, "ok": True, "fields": fields})
+            if not first_cover and meta.get("cover"):
+                first_cover = str(meta["cover"])
+        else:
+            reason = getattr(p, "last_error", "") or "返回空（验证页 / 番号不存在 / 代理不通）"
+            results.append({"provider": p.name, "ok": False, "reason": reason})
+
+    cover_ok = False
+    if first_cover:
+        try:
+            data = images.download(first_cover, cfg)
+            cover_ok = bool(data)
+        except Exception:
+            cover_ok = False
+
+    success = any(r.get("ok") for r in results)
+    return {
+        "ok": success,
+        "code": code,
+        "cover_ok": cover_ok,
+        "cover_url": first_cover,
+        "results": results,
+    }
+
+
+@router.post("/scrape")
+def start_scrape(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    ids = payload.get("ids")
+    scope = str(payload.get("scope", "missing"))
+    overwrite = payload.get("overwrite")
+    force = bool(payload.get("force", False))
+    if not scraper.start_scrape_async(ids, scope, overwrite, force=force):
+        raise HTTPException(409, "已有抓取任务在执行中")
+    return {"ok": True}
+
+
+@router.get("/scrape/status")
+def scrape_status() -> Dict[str, Any]:
+    return SCRAPE.snapshot()
+
+
+@router.post("/scrape/cancel")
+def scrape_cancel() -> Dict[str, Any]:
+    SCRAPE.cancel()
+    return {"ok": True}
+
+
+@router.get("/scrape/tasks")
+def scrape_tasks(limit: int = 50) -> Dict[str, Any]:
+    """列出历史刮削任务汇总（用于日志查询页选择任务）。"""
+    with db() as conn:
+        rows = query_all(
+            conn,
+            """
+            SELECT task_id,
+                   MIN(started_at) AS started_at,
+                   COUNT(*)        AS total,
+                   SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END)    AS ok,
+                   SUM(CASE WHEN status='miss' THEN 1 ELSE 0 END)   AS miss,
+                   SUM(CASE WHEN status='error' THEN 1 ELSE 0 END)  AS error,
+                   ROUND(AVG(elapsed_ms), 1)                        AS avg_ms
+            FROM scrape_logs
+            GROUP BY task_id
+            ORDER BY MAX(id) DESC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        return {"items": rows}
+
+
+@router.post("/maintenance/check-missing")
+def check_missing() -> Dict[str, Any]:
+    """快速核对缺失：只检查库里已入库的路径是否还存在（不遍历目录）。
+
+    比全盘扫描快得多，可随手点一次；发现消失的文件即标记缺失并开始宽限期计时。
+    """
+    with db() as conn:
+        from .config import load_config, roots_to_scan
+        from . import roots as roots_mod
+        states = roots_mod.probe_roots(roots_to_scan(load_config()), conn)
+        result = store.check_missing_files(conn, skip_prefixes=roots_mod.down_prefixes(states))
+        result["offline_roots"] = [s.to_dict() for s in states.values() if not s.usable]
+        conn.commit()
+    return {"ok": True, **result}
+
+
+@router.post("/maintenance/genres/normalize")
+def genres_normalize() -> Dict[str, Any]:
+    """把已入库的同义类型并成规范名。幂等。"""
+    with db() as conn:
+        result = store.merge_duplicate_genres(conn)
+        conn.commit()
+    return {"ok": True, **result}
+
+
+@router.get("/maintenance/summary")
+def maintenance_summary() -> Dict[str, Any]:
+    """维护中心聚合数据：待办概览 + 最近一次扫描信息。"""
+    with db() as conn:
+        hc = store.health_check(conn)
+        counts = hc.get("counts", {})
+        noscrape = query_one(conn,
+            "SELECT COUNT(*) AS c FROM movies m "
+            "WHERE (m.scraped_at IS NULL OR m.scraped_at='') "
+            "AND EXISTS(SELECT 1 FROM movie_files f WHERE f.movie_id=m.id AND f.missing=0)")["c"]
+        watchlist = query_one(conn, "SELECT COUNT(*) AS c FROM movies WHERE watchlist=1")["c"]
+        total = query_one(conn, "SELECT COUNT(*) AS c FROM movies")["c"]
+        last_scan = query_one(conn,
+            "SELECT started_at, added, updated, removed FROM scan_logs ORDER BY id DESC LIMIT 1")
+        return {
+            "ok": True,
+            "total": total,
+            "noscrape": noscrape,
+            "watchlist": watchlist,
+            "missing_files": counts.get("missing_files", 0),
+            "missing_cover": counts.get("missing_cover", 0),
+            "placeholder_cover": counts.get("placeholder_cover", 0),
+            "unrecognized": counts.get("unrecognized", 0),
+            "duplicates": counts.get("duplicates", 0),
+            "split_incomplete": counts.get("split_incomplete", 0),
+            "last_scan": dict(last_scan) if last_scan else None,
+        }
+
+
+@router.get("/scrape/logs")
+def scrape_logs(task_id: str = "", status: str = "", code: str = "",
+                page: int = 1, size: int = 50) -> Dict[str, Any]:
+    """逐文件刮削日志查询：可按任务、状态、番号过滤，支持分页。
+
+    - task_id：某次刮削任务 id（来自 /scrape/status 的 task_id 或 /scrape/tasks）
+    - status ：ok | miss | error（空=全部）
+    - code   ：番号模糊搜索
+    """
+    page = max(1, int(page))
+    size = max(1, min(200, int(size)))
+    where = []
+    args: List[Any] = []
+    if task_id:
+        where.append("task_id = ?")
+        args.append(task_id)
+    if status:
+        where.append("status = ?")
+        args.append(status)
+    if code:
+        where.append("code LIKE ?")
+        args.append(f"%{code}%")
+    sql_where = ("WHERE " + " AND ".join(where)) if where else ""
+    with db() as conn:
+        total = query_one(conn, f"SELECT COUNT(*) AS n FROM scrape_logs {sql_where}", args)["n"]
+        rows = query_all(
+            conn,
+            f"""SELECT id, task_id, started_at, file_path, code, provider,
+                       status, reason, elapsed_ms, movie_id
+                FROM scrape_logs {sql_where}
+                ORDER BY id DESC LIMIT ? OFFSET ?""",
+            args + [size, (page - 1) * size],
+        )
+    return {
+        "items": rows,
+        "total": total,
+        "page": page,
+        "size": size,
+        "pages": (total + size - 1) // size if total else 0,
+    }
+
+
+@router.delete("/scrape/logs")
+def scrape_logs_delete(task_id: str = "", status: str = "") -> Dict[str, Any]:
+    """清理刮削日志。
+
+    - task_id：仅删除某次任务日志（空=不限）
+    - status ：ok | miss | error（空=全部状态）
+    两者皆空时清空整张 scrape_logs 表，请在前端二次确认。
+    """
+    where = []
+    args: List[Any] = []
+    if task_id:
+        where.append("task_id = ?")
+        args.append(task_id)
+    if status:
+        where.append("status = ?")
+        args.append(status)
+    sql_where = ("WHERE " + " AND ".join(where)) if where else ""
+    with db() as conn:
+        deleted = query_one(
+            conn, f"SELECT COUNT(*) AS n FROM scrape_logs {sql_where}", args
+        )["n"]
+        if deleted:
+            conn.execute(f"DELETE FROM scrape_logs {sql_where}", args)
+            conn.commit()
+    return {"deleted": deleted, "task_id": task_id, "status": status}
+
+
+@router.get("/scrape/skips")
+def scrape_skips() -> Dict[str, Any]:
+    """列出刮削跳过名单（已知稳定失败的影片），供维护页查看与解除。"""
+    with db() as conn:
+        rows = query_all(
+            conn,
+            """SELECT s.id, s.movie_id, s.code, s.reason, s.kind, s.count, s.auto,
+                      s.created_at, s.updated_at, m.title, m.cover
+               FROM scrape_skip s
+               LEFT JOIN movies m ON m.id = s.movie_id
+               ORDER BY s.count DESC, s.updated_at DESC""",
+        )
+    return {"items": rows, "total": len(rows)}
+
+
+def _latest_scrape_logs(conn, limit: int = 200, failed_only: bool = False) -> List[Dict[str, Any]]:
+    """每个番号只留最新一条刮削日志。没有番号的按文件路径归并。"""
+    sql = """
+        SELECT * FROM scrape_logs
+        WHERE id IN (
+            SELECT MAX(id) FROM scrape_logs
+            GROUP BY CASE
+                WHEN TRIM(IFNULL(code, '')) <> '' THEN UPPER(TRIM(code))
+                ELSE 'path:' || IFNULL(file_path, '')
+            END
+        )
+    """
+    if failed_only:
+        sql += " AND status <> 'ok'"
+    sql += " ORDER BY started_at DESC LIMIT ?"
+    return query_all(conn, sql, (int(limit),))
+
+
+@router.get("/scrape/failures")
+def scrape_failures(
+    limit: int = 200,
+    group: str = "",      # blocked | neterr | miss | parse_err | code_issue | mixed | 空=全部
+    only_unskipped: bool = True,  # 默认不显示已被稳定跳过（自动屏蔽）的项
+) -> Dict[str, Any]:
+    """刮削失败原因面板数据源。
+
+    返回每个失败影片的逐源诊断（kind/原因/推荐操作），并按归类分组计数。
+    只看每个番号的最新一次记录：后来已经成功的，不再因为更早的反爬日志留在面板上。
+    与 scrape_skip 自愈名单区分：被稳定跳过的项默认排除（它们已不再反复尝试）。
+    """
+    with db() as conn:
+        logs = _latest_scrape_logs(conn, limit=int(limit), failed_only=True)
+        skips = set()
+        if only_unskipped:
+            for r in query_all(conn, "SELECT code FROM scrape_skip"):
+                skips.add((r["code"] or "").upper())
+    items = []
+    for row in logs:
+        code = (row.get("code") or "").upper()
+        if only_unskipped and code in skips:
+            continue
+        diag = scrape_diag.diagnose(row.get("detail"))
+        if group and diag["summary_kind"] != group:
+            if not any(s["kind"] == group for s in diag["sources"]):
+                continue
+        items.append({
+            "code": row.get("code"),
+            "file_path": row.get("file_path"),
+            "movie_id": row.get("movie_id"),
+            "provider": row.get("provider"),
+            "reason": row.get("reason"),
+            "ts": row.get("started_at"),
+            "diagnosis": diag,
+        })
+    groups = scrape_diag.group_failures([it["diagnosis"] for it in items])
+    return {"ok": True, "items": items, "groups": groups, "total": len(items)}
+
+
+@router.post("/open-file")
+def open_file(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """在文件管理器中定位并选中指定路径（用于刮削失败但未入库的影片）。"""
+    path = (payload.get("path") or "").strip()
+    if not path:
+        raise HTTPException(400, "缺少 path 参数")
+    if not os.path.exists(path) and not os.path.exists(os.path.dirname(path)):
+        raise HTTPException(404, f"文件不存在：{path}")
+    try:
+        _open_path(path, reveal=True)
+    except Exception as exc:
+        raise HTTPException(500, f"打开文件夹失败：{exc}")
+    return {"ok": True, "path": path}
+
+
+@router.post("/scrape/retry-neterr")
+def retry_neterr_failures(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """一键重试所有「临时网络错误/反爬拦截」的影片（不碰稳定 miss/解析失败）。"""
+    with db() as conn:
+        codes = set()
+        logs = _latest_scrape_logs(conn, limit=500, failed_only=True)
+        for row in logs:
+            diag = scrape_diag.diagnose(row.get("detail"))
+            if diag["summary_kind"] in ("neterr", "blocked") or any(
+                    s["kind"] in ("neterr", "blocked") for s in diag["sources"]):
+                if row.get("code"):
+                    codes.add(row["code"])
+        if codes:
+            placeholders = ",".join("?" for _ in codes)
+            conn.execute(
+                f"DELETE FROM scrape_skip WHERE UPPER(code) IN ({placeholders}) "
+                f"AND kind IN ('net','neterr','blocked')", tuple(c.upper() for c in codes))
+        # codes -> movie ids，交给 run_scrape 强制重抓（run_scrape 内部自行连接、按 ids 直接命中）
+        ids = [r["id"] for r in query_all(
+            conn, f"SELECT id FROM movies WHERE UPPER(code) IN ({placeholders})",
+            tuple(c.upper() for c in codes))] if codes else []
+        if not ids:
+            return {"ok": True, "retried_codes": sorted(codes), "matched": 0}
+        scraper.run_scrape(ids=ids, force=True)
+        result = query_one(conn, "SELECT COUNT(*) c FROM movies WHERE id IN "
+                                 "(SELECT movie_id FROM scrape_logs WHERE status<>'ok')")
+    return {"ok": True, "retried_codes": sorted(codes), "matched": result["c"] if result else 0}
+
+
+@router.post("/scrape/retry-with-provider")
+def retry_with_provider(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """带指定数据源重试：仅对已失败影片用指定 provider 重抓（换源）。
+
+    body: { "provider": "av-wiki", "codes": ["ABC-123", ...] 可选 }
+
+    换源重抓为耗时操作（需联网），放到后台线程执行，立即返回「已触发」，
+    前端可轮询 /api/scrape/status 查看进度。
+    """
+    provider_name = str(payload.get("provider", "")).strip()
+    codes = payload.get("codes") or []
+    if not provider_name:
+        raise HTTPException(400, "provider 不能为空")
+    cfg = load_config(refresh=True)
+    all_plist = providers.build_providers(cfg)
+    plist = [p for p in all_plist if p.name == provider_name]
+    if not plist:
+        raise HTTPException(400, f"未启用数据源：{provider_name}")
+    with db() as conn:
+        # 目标 code：显式指定则用之，否则取所有刮削失败的影片
+        target_codes = [str(c).upper() for c in codes] if codes else \
+            [r["code"].upper() for r in query_all(conn,
+                "SELECT DISTINCT code FROM scrape_logs WHERE status<>'ok' AND code<>''")]
+        if target_codes:
+            ph = ",".join("?" for _ in target_codes)
+            conn.execute(f"DELETE FROM scrape_skip WHERE UPPER(code) IN ({ph})",
+                         tuple(target_codes))
+            rows = query_all(conn, f"SELECT id FROM movies WHERE UPPER(code) IN ({ph})",
+                             tuple(target_codes))
+            ids = [r["id"] for r in rows]
+        else:
+            ids = []
+
+    def _task(mids: List[int], pl: list, pcfg, pname: str) -> None:
+        try:
+            c = connect()
+            try:
+                for mid in mids:
+                    try:
+                        scraper.scrape_one(c, mid, pl, pcfg, overwrite=True)
+                    except Exception as exc:
+                        c.execute(
+                            "INSERT INTO scrape_logs (task_id, code, provider, status, reason, movie_id) "
+                            "VALUES ('retry-provider', '', ?, 'error', ?, ?)",
+                            (pname, f"重试失败：{exc}", mid))
+                        c.commit()
+            finally:
+                c.close()
+        except Exception as exc:
+            SCRAPE.error(f"换源重抓线程异常：{exc}")
+
+    if ids:
+        threading.Thread(target=_task, args=(ids, plist, cfg, provider_name), daemon=True).start()
+    return {"ok": True, "provider": provider_name, "triggered": len(ids),
+            "message": "已在后台用该数据源重抓，可到刮削状态页查看进度"}
+
+
+@router.delete("/scrape/skips")
+def scrape_skips_delete(movie_id: int = 0) -> Dict[str, Any]:
+    """解除跳过名单。
+
+    - movie_id>0：仅解除该影片（重新纳入刮削候选）。
+    - movie_id=0 ：清空整张 scrape_skip（全部重新尝试），请前端二次确认。
+    返回解除条数。
+    """
+    with db() as conn:
+        if movie_id:
+            cur = conn.execute("DELETE FROM scrape_skip WHERE movie_id = ?", (movie_id,))
+        else:
+            cur = conn.execute("DELETE FROM scrape_skip")
+        conn.commit()
+        removed = cur.rowcount
+    return {"removed": removed, "movie_id": movie_id}
+
+
+@router.post("/reparse-codes")
+def reparse_codes(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """存量番号重解析：用最新 parser 重新识别未识别/全部影片的番号。"""
+    only_missing = bool(payload.get("only_missing", True))
+    with db() as conn:
+        result = store.reparse_all_codes(conn, only_missing=only_missing)
+    return {"ok": True, **result}
+
+
+# ------------------------------------------------------------------ AI 增强
+@router.get("/ai/status")
+def ai_status() -> Dict[str, Any]:
+    """返回 AI 是否可用（基于当前配置）。"""
+    cfg = load_config(refresh=True)
+    return {"enabled": ai_mod.is_available(cfg), "model": (cfg.get("ai") or {}).get("model", "")}
+
+
+@router.post("/ai/generate-synopsis/{movie_id}")
+def ai_generate_synopsis(movie_id: int) -> Dict[str, Any]:
+    cfg = load_config(refresh=True)
+    with db() as conn:
+        m = store.movie_detail(conn, movie_id)
+        if not m:
+            raise HTTPException(status_code=404, detail="影片不存在")
+        try:
+            text = ai_mod.generate_synopsis(m, cfg)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=str(e))
+        # 写回 plot（不覆盖人工编辑的非空值逻辑：用户主动点击即覆盖）
+        store.update_movie(conn, movie_id, {"plot": text})
+    return {"ok": True, "plot": text}
+
+
+@router.post("/ai/suggest-tags/{movie_id}")
+def ai_suggest_tags(movie_id: int) -> Dict[str, Any]:
+    cfg = load_config(refresh=True)
+    with db() as conn:
+        m = store.movie_detail(conn, movie_id)
+        if not m:
+            raise HTTPException(status_code=404, detail="影片不存在")
+        try:
+            tags = ai_mod.suggest_tags(m, cfg)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=str(e))
+    return {"ok": True, "tags": tags}
+
+
+@router.post("/ai/search-intent")
+def ai_search_intent(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    cfg = load_config(refresh=True)
+    query = str(payload.get("query", "")).strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="query 为空")
+    try:
+        cond = ai_mod.parse_search_intent(query, cfg)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    return {"ok": True, "conditions": cond}
+
+
+@router.post("/movies/{movie_id}/scrape")
+def scrape_single(movie_id: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    cfg = load_config(refresh=True)
+    plist = providers.build_providers(cfg)
+    # 指定数据源重试：仅保留命中的 provider（换源）
+    only = payload.get("provider")
+    if only:
+        plist = [p for p in plist if p.name == only] or plist
+    with db() as conn:
+        result = scraper.scrape_one(conn, movie_id, plist, cfg, bool(payload.get("overwrite", True)))
+        result["movie"] = store.movie_detail(conn, movie_id)
+    return result
+
+
+# ------------------------------------------------------------------ 导入导出
+
+
+@router.post("/movies/{movie_id}/nfo")
+def export_nfo(movie_id: int) -> Dict[str, Any]:
+    with db() as conn:
+        movie = store.movie_detail(conn, movie_id)
+    if not movie:
+        raise HTTPException(404, "影片不存在")
+    if not movie["files"]:
+        raise HTTPException(400, "该影片没有关联文件")
+    target = Path(movie["files"][0]["path"]).with_suffix(".nfo")
+    try:
+        target.write_text(nfo_mod.build_nfo(movie), encoding="utf-8")
+    except Exception as exc:
+        raise HTTPException(500, f"写入失败：{exc}")
+    return {"ok": True, "path": str(target)}
+
+
+def _gen_previews_sync(movie_id: int, target: str, quality: str = None):
+    """同步生成并落库预览图（可在共享线程池内异步运行），返回 (paths, error)。"""
+    cfg = load_config()
+    ffmpeg = ffmpeg_path(cfg)
+    q = (quality or cfg.get("previews_quality") or "smart").strip() or "smart"
+    out_dir = COVER_DIR / "preview" / str(movie_id)
+    try:
+        new_paths = store.generate_previews(target, str(out_dir), ffmpeg, 0, q)
+    except Exception as exc:
+        return None, str(exc)
+    if not new_paths:
+        return None, "ffmpeg 不可用或抽帧失败（请在设置中配置 ffmpeg 路径）"
+    with db() as conn:
+        store.set_previews(conn, movie_id, new_paths, q)
+    return new_paths, None
+
+
+@router.get("/movies/{movie_id}/previews")
+def movie_previews(movie_id: int, generate: bool = False) -> Dict[str, Any]:
+    current_q = (load_config().get("previews_quality") or "smart").strip() or "smart"
+    with db() as conn:
+        meta = store.get_previews_meta(conn, movie_id)
+        if meta is None:
+            raise HTTPException(404, "影片不存在")
+        paths, stored_q = meta
+        # A GET with a different preview density normally replaces the cached
+        # directory in a background job. Never regenerate during validation.
+        if STAGING or read_only():
+            if generate:
+                raise HTTPException(403, "验证模式不能重建预览")
+            stored_q = current_q
+        target = store.movie_primary_file(conn, movie_id) if generate or (paths and stored_q != current_q) else None
+    regenerating = False
+    if generate:
+        # 手动生成（详情页按钮）：强制按当前档位抽
+        if not target or not os.path.exists(target):
+            raise HTTPException(400, "找不到可播放的文件")
+        paths, err = _gen_previews_sync(movie_id, target, current_q)
+        if err:
+            return {"available": False, "error": err, "paths": []}
+    elif paths and stored_q != current_q:
+        # 懒加载：配置密度档位变了，下次观看（读预览）时按新档位后台重抽，
+        # 避免改配置后一次性全库重抽占用资源
+        if target and os.path.exists(target):
+            import shutil
+            old_dir = COVER_DIR / "preview" / str(movie_id)
+            if old_dir.exists():
+                shutil.rmtree(old_dir, ignore_errors=True)
+            with db() as conn:
+                store.set_previews(conn, movie_id, [], current_q)
+            from .threadpool import submit_task
+            submit_task(_gen_previews_sync, movie_id, target, current_q)
+            regenerating = True
+    urls = [f"/covers/preview/{movie_id}/{os.path.basename(p)}" for p in (paths or [])]
+    return {"available": True, "paths": paths or [], "urls": urls,
+            "regenerating": regenerating}
+
+
+@router.post("/movies/{movie_id}/previews/generate")
+def generate_previews_bg(movie_id: int, body: dict = Body(default={})) -> Dict[str, Any]:
+    """后台异步生成预览图（播放器打开时调用，不阻塞播放）。
+    已存在则直接返回；force=True 时按当前密度档位重新生成（用于改档后刷新）。"""
+    force = bool(body.get("force"))
+    current_q = (load_config().get("previews_quality") or "smart").strip() or "smart"
+    with db() as conn:
+        meta = store.get_previews_meta(conn, movie_id)
+        if meta is None:
+            raise HTTPException(404, "影片不存在")
+        paths, _ = meta
+        target = store.movie_primary_file(conn, movie_id)
+        if not target or not os.path.exists(target):
+            raise HTTPException(400, "找不到可播放的文件")
+    if paths and not force:
+        return {"started": False, "message": "预览图已存在"}
+    if force:
+        # 清空旧帧目录，避免新密度下旧文件残留
+        import shutil
+        old_dir = COVER_DIR / "preview" / str(movie_id)
+        if old_dir.exists():
+            shutil.rmtree(old_dir, ignore_errors=True)
+        with db() as conn:
+            store.set_previews(conn, movie_id, [], current_q)
+    from .threadpool import submit_task
+    submit_task(_gen_previews_sync, movie_id, target, current_q)
+    return {"started": True, "message": "已在后台生成预览图"}
+
+
+@router.post("/previews/regenerate-all")
+def regenerate_all_previews() -> Dict[str, Any]:
+    """按当前密度档位，后台重新生成全部影片的预览图（改档后刷新用）。"""
+
+    current_q = (load_config().get("previews_quality") or "smart").strip() or "smart"
+
+    def _run() -> None:
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT movie_id FROM movie_files WHERE COALESCE(missing,0)=0"
+            ).fetchall()
+        for r in rows:
+            mid = int(r["movie_id"])
+            with db() as conn:
+                target = store.movie_primary_file(conn, mid)
+            if not target or not os.path.exists(target):
+                continue
+            import shutil
+            old_dir = COVER_DIR / "preview" / str(mid)
+            if old_dir.exists():
+                shutil.rmtree(old_dir, ignore_errors=True)
+            with db() as conn:
+                store.set_previews(conn, mid, [], current_q)
+            _gen_previews_sync(mid, target, current_q)
+
+    from .threadpool import submit_task
+    submit_task(_run)
+    return {"started": True, "message": "已在后台重新生成全部预览图"}
+
+
+@router.get("/covers/preview/{movie_id}/{fname}")
+def preview_file(movie_id: int, fname: str) -> Response:
+    p = COVER_DIR / "preview" / str(movie_id) / fname
+    if not p.exists():
+        raise HTTPException(404, "预览图不存在")
+    return FileResponse(str(p), media_type="image/jpeg")
+
+
+@router.post("/movies/{movie_id}/session/start")
+def start_watch_session(movie_id: int, body: dict = Body(default={})):
+    with db() as conn:
+        sid = store.start_session(conn, movie_id, float(body.get('start_pos') or 0),
+                                  body.get('method', 'external'))
+    return {"session_id": sid}
+
+
+@router.post("/movies/{movie_id}/session/{sid}/update")
+def update_watch_session(movie_id: int, sid: int, body: dict = Body(default={})):
+    with db() as conn:
+        store.update_session(conn, sid, float(body.get('watched_sec') or 0), body.get('segments'))
+    return {"ok": True}
+
+
+@router.post("/movies/{movie_id}/session/{sid}/end")
+def end_watch_session(movie_id: int, sid: int, body: dict = Body(default={})):
+    with db() as conn:
+        store.end_session(conn, sid, float(body.get('end_pos') or 0),
+                          float(body.get('watched_sec') or 0),
+                          int(body.get('finished') or 0), body.get('segments'))
+    return {"ok": True}
+
+
+@router.get("/movies/{movie_id}/sessions")
+def movie_watch_sessions(movie_id: int, limit: int = Query(60, ge=1, le=500)):
+    with db() as conn:
+        return store.movie_sessions(conn, movie_id, limit)
+
+
+@router.get("/watch-analytics")
+def watch_analytics():
+    with db() as conn:
+        return store.watch_analytics(conn)
+
+
+def _stream_source(movie_id: int, file_id: int | None) -> tuple[int, str]:
+    with db() as conn:
+        file = next((f for f in store.movie_files_only(conn, movie_id)
+                     if not f["missing"] and (file_id is None or f["id"] == file_id)), None)
+    if not file or not Path(file["path"]).is_file():
+        raise HTTPException(404, "视频文件不存在或未入库")
+    return file["id"], file["path"]
+
+
+@router.get("/stream/{movie_id}")
+def stream_movie(movie_id: int, file_id: int | None = None):
+    """流式播放主视频文件（支持 Range 断点续传）。
+
+    若该片已被「播放兼容层」重封装（MKV 容器 / AC3·DTS 音轨等浏览器不兼容的情况），
+    优先返回重封装产物，从而在网页内直接播放。
+    """
+    file_id, path = _stream_source(movie_id, file_id)
+    from . import remux as remux_mod
+    if remux_mod.is_ready(file_id, path):
+        path = str(remux_mod.remuxed_path(file_id))
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    media = {"mp4": "video/mp4", "webm": "video/webm", "ogg": "video/ogg",
+             "mov": "video/quicktime", "mkv": "video/x-matroska", "avi": "video/x-msvideo",
+             "m4v": "video/mp4", "ts": "video/mp2t", "flv": "video/x-flv"}.get(
+        ext, "application/octet-stream")
+    return FileResponse(path, media_type=media, filename=os.path.basename(path))
+
+
+@router.get("/movies/{movie_id}/playback-info")
+def playback_info(movie_id: int, file_id: int | None = None) -> Dict[str, Any]:
+    """播放兼容性信息：能否直接播、是否值得重封装、当前准备进度。
+
+    前端在网页播放失败时调用，据此决定「重封装后再试」还是「改用系统播放器」。
+    """
+    cfg = load_config(refresh=True)
+    file_id, path = _stream_source(movie_id, file_id)
+    from . import remux as remux_mod
+    st = remux_mod.status(file_id)
+    return {
+        "auto_remux": bool((cfg.get("stream") or {}).get("auto_remux", True)),
+        "prepared": remux_mod.is_ready(file_id, path),
+        "status": st.get("status"),
+        "percent": st.get("percent", 0),
+        "message": st.get("message", ""),
+        **remux_mod.analyze(path, cfg),
+    }
+
+
+@router.post("/movies/{movie_id}/prepare-stream")
+def prepare_stream(movie_id: int, file_id: int | None = None) -> Dict[str, Any]:
+    """启动「重封装为 MP4」（异步、零重编码），返回当前进度。"""
+    cfg = load_config(refresh=True)
+    if not bool((cfg.get("stream") or {}).get("auto_remux", True)):
+        raise HTTPException(400, "播放兼容层未启用")
+    file_id, path = _stream_source(movie_id, file_id)
+    from . import remux as remux_mod
+    if remux_mod.is_ready(file_id, path):
+        return {"ok": True, "status": "done", "percent": 100, "message": "已就绪"}
+    info = remux_mod.analyze(path, cfg)
+    if not info.get("remuxable"):
+        return {"ok": False, "status": "unsupported",
+                "message": info.get("reason") or "该片需要转码，建议用系统播放器"}
+    return {"ok": True, **remux_mod.start(file_id, path, cfg)}
+
+
+@router.get("/movies/{movie_id}/prepare-stream/status")
+def prepare_stream_status(movie_id: int, file_id: int | None = None) -> Dict[str, Any]:
+    """查询重封装进度（前端轮询）。"""
+    file_id, path = _stream_source(movie_id, file_id)
+    from . import remux as remux_mod
+    st = remux_mod.status(file_id)
+    if remux_mod.is_ready(file_id, path) and st.get("status") != "running":
+        return {"status": "done", "percent": 100, "message": st.get("message") or "已就绪"}
+    return st
+
+
+@router.get("/stream-cache")
+def stream_cache_stats() -> Dict[str, Any]:
+    """重封装缓存占用（供设置页展示）。"""
+    from . import remux as remux_mod
+    return remux_mod.cache_stats()
+
+
+@router.post("/stream-cache/clear")
+def stream_cache_clear() -> Dict[str, Any]:
+    """清空重封装缓存（可随时重建，只是下次播放要再等一次重封装）。"""
+    from . import remux as remux_mod
+    return {"ok": True, "removed": remux_mod.clear_cache()}
+
+
+@router.get("/export/csv")
+def export_csv() -> StreamingResponse:
+    with db() as conn:
+        rows = store.search_movies(conn, {"page": 1, "page_size": 100000})["items"]
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["番号", "标题", "女优", "类型", "厂商", "系列", "发行日期",
+                     "时长", "评分", "字幕", "无码", "大小(GB)", "目录"])
+    for r in rows:
+        writer.writerow([
+            r["display_code"], r["title"], " / ".join(r["actresses"]), " / ".join(r["genres"]),
+            r["studio"], r["series"], r["release_date"], r["runtime"], r["rating"],
+            "是" if r["subtitle"] else "", "是" if r["uncensored"] else "",
+            round((r["size"] or 0) / 1024 ** 3, 2), r["folder"],
+        ])
+    data = "\ufeff" + buf.getvalue()
+    return StreamingResponse(
+        iter([data]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="av-museum.csv"'},
+    )
+
+
+# ------------------------------------------------------------------ 配置/文件浏览
+
+
+@router.get("/config")
+def get_config() -> Dict[str, Any]:
+    return load_config(refresh=True)
+
+
+@router.put("/config")
+def put_config(request: Request, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    if "library" in payload and not request.state.is_local:
+        raise HTTPException(403, "请在电脑上修改片库设置")
+    return update_config(payload)
+
+
+def _lan_addresses() -> List[str]:
+    """返回本机所有非回环 IPv4 地址（供局域网访问展示）。"""
+    addrs: List[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            if info[0] == socket.AF_INET:
+                ip = info[4][0]
+                if ip and not ip.startswith("127.") and ip not in addrs:
+                    addrs.append(ip)
+    except Exception:
+        pass
+    # 兜底：UDP 探测本机对外 IP
+    if not addrs:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                addrs.append(ip)
+        except Exception:
+            pass
+        finally:
+            s.close()
+    # 排序：把大概率是虚拟化/容器网桥的网段（172.16/12、链路本地 169.254）排到最后，
+    # 让真正的局域网地址（如 192.168.x / 10.x / 143.168.x 等）排在前面，二维码默认更可能正确。
+    def _rank(ip: str) -> int:
+        if ip.startswith("169.254."):
+            return 2
+        if ip.startswith("172."):
+            oct2 = ip.split(".")[1]
+            if oct2.isdigit() and 16 <= int(oct2) <= 31:
+                return 2
+        return 0
+    return sorted(addrs, key=_rank)
+
+
+def _build_date() -> str:
+    """返回编译/构建日期。
+
+    - 若 BUILD_DATE 已被打包脚本改写为真实构建日期则直接使用；
+    - 否则（源码直接运行）回退到本文件最近修改日期，作为"代码编译日期"。
+    """
+    import datetime as _dt
+    default_placeholder = "2026-08-16"
+    if BUILD_DATE and BUILD_DATE != default_placeholder:
+        return BUILD_DATE
+    try:
+        mtime = os.path.getmtime(__file__)
+        return _dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
+    except Exception:
+        return BUILD_DATE
+
+
+@router.get("/server/info")
+def server_info(request: Request) -> Dict[str, Any]:
+    """返回访问令牌与监听信息（供前端设置页展示）。"""
+    from .config import ensure_access_token
+    cfg = load_config(refresh=True)
+    host = _bind_host(request)
+    port = getattr(request.app.state, "bind_port", cfg.get("server", {}).get("port", 8770))
+    tok = ensure_access_token()
+    lan = _lan_addresses()
+    local_url = f"http://127.0.0.1:{port}/"
+    urls = [local_url]
+    for ip in lan:
+        urls.append(f"http://{ip}:{port}/")
+    return {
+        "host": host,
+        "port": port,
+        "access_token": tok,
+        "require_token_remote": True,
+        "lan_addresses": lan,
+        "access_urls": urls,
+        "local_url": local_url,
+        "app_version": APP_VERSION,
+        "build_date": _build_date(),
+        "update_feed": releases.BASE + "latest.json",
+        "update_repo": releases.REPO_URL,
+        # 容器 / 无桌面环境下「用系统播放器」「在文件夹中显示」不可用，
+        # 前端据此隐藏按钮（Docker 镜像会设置 AVM_CONTAINER=1）。
+        "capabilities": {
+            "external_player": not os.environ.get("AVM_CONTAINER"),
+            "reveal_folder": not os.environ.get("AVM_CONTAINER"),
+        },
+    }
+
+
+@router.get("/server/check-update")
+def check_update(channel: str = Query("stable")) -> Dict[str, Any]:
+    return releases.check_update()
+
+
+@router.get("/server/download-update/{sha256}")
+def download_update(sha256: str) -> StreamingResponse:
+    return releases.download(sha256)
+
+
+@router.get("/server/qr")
+def server_qr(addr: str = "", size: int = 220) -> Response:
+    """生成不含凭据的地址二维码。
+
+    addr 可为空（默认取首个局域网地址）、主机名/IP，或完整 URL。
+    """
+    cfg = load_config(refresh=True)
+    port = cfg.get("server", {}).get("port", 8770)
+    if addr:
+        if addr.startswith("http://") or addr.startswith("https://"):
+            text = addr
+        else:
+            text = f"http://{addr}:{port}/"
+    else:
+        lan = _lan_addresses()
+        text = f"http://{lan[0] if lan else '127.0.0.1'}:{port}/"
+    import qrcode
+    qr = qrcode.QRCode(box_size=8, border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)
+    qr.add_data(text)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="#111", back_color="#fff")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return Response(content=buf.getvalue(), media_type="image/png")
+
+
+@router.post("/server/reset-token")
+def reset_token() -> Dict[str, Any]:
+    """重置访问令牌（留空后由 ensure_access_token 生成新值）。"""
+    from .config import ensure_access_token
+    update_config({"server": {"access_token": ""}})
+    tok = ensure_access_token()
+    return {"access_token": tok}
+
+
+@router.get("/fs/list")
+def fs_list(request: Request, path: str = Query("")) -> Dict[str, Any]:
+    """给设置页做目录选择用。path 为空时返回盘符 / 根目录。"""
+    if not request.state.is_local:
+        raise HTTPException(403, "请在电脑上选择文件夹")
+    if not path:
+        roots: List[Dict[str, str]] = []
+        if platform.system() == "Windows":
+            for letter in string.ascii_uppercase:
+                drive = f"{letter}:\\"
+                if os.path.exists(drive):
+                    roots.append({"name": drive, "path": drive})
+        else:
+            roots.append({"name": "/", "path": "/"})
+        home = str(Path.home())
+        roots.append({"name": f"用户目录 ({home})", "path": home})
+        return {"path": "", "parent": None, "dirs": roots}
+
+    p = Path(path)
+    if not p.is_dir():
+        raise HTTPException(400, "目录不存在")
+    dirs = []
+    try:
+        for child in sorted(p.iterdir(), key=lambda x: x.name.lower()):
+            if child.is_dir() and not child.name.startswith("."):
+                dirs.append({"name": child.name, "path": str(child)})
+    except PermissionError:
+        raise HTTPException(403, "无权访问该目录")
+    return {"path": str(p), "parent": str(p.parent) if p.parent != p else None, "dirs": dirs}
+
+
+# ------------------------------------------------------------------ 发现与片单
+
+
+@router.get("/movies/{movie_id}/similar")
+def get_similar(movie_id: int, limit: int = 12) -> Dict[str, Any]:
+    with db() as conn:
+        if not store.movie_exists(conn, movie_id):
+            raise HTTPException(404, "影片不存在")
+        return store.similar_movies(conn, movie_id, limit)
+
+
+class WebProgress(BaseModel):
+    position: float = Field(default=0, ge=0, allow_inf_nan=False)
+    duration: float = Field(default=0, ge=0, allow_inf_nan=False)
+    file_id: int | None = Field(default=None, gt=0, strict=True)
+
+
+@router.put("/movies/{movie_id}/progress")
+def put_progress(movie_id: int, payload: WebProgress) -> Dict[str, Any]:
+    position, duration = payload.position, payload.duration
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        file_id = payload.file_id
+        if file_id is None:
+            movie = store.playback_movie(conn, movie_id)
+            if not movie:
+                raise HTTPException(404, "影片不存在")
+            files = movie["files"]
+            old_id = (movie["progress"] or {}).get("file_id")
+            if len(files) != 1 or old_id not in (None, files[0]["id"]):
+                raise HTTPException(409, "请指定播放文件 file_id，已保留原文件进度")
+            file_id = files[0]["id"]
+        else:
+            files = describe_files(store.movie_files_only(conn, movie_id))
+        file = next((f for f in files if f["id"] == file_id and not f["missing"]), None)
+        if not file:
+            raise HTTPException(404, "文件不属于该影片或已丢失")
+        finished = file["part_number"] == file["part_count"] and duration > 0 and position >= duration * .95
+        store.set_watch_progress(conn, movie_id, position, duration, file_id=file_id, finished=finished)
+    return {"ok": True, "file_id": file_id, "position": position, "duration": duration, "finished": finished}
+
+
+@router.get("/continue-watching")
+def get_continue_watching(limit: int = 20) -> Dict[str, Any]:
+    with db() as conn:
+        return store.continue_watching(conn, limit)
+
+
+@router.get("/recent-watch")
+def get_recent_watch(page: int = 1, size: int = 60) -> Dict[str, Any]:
+    with db() as conn:
+        return store.recent_watch(conn, page, size)
+
+
+@router.delete("/continue-watching")
+def clear_continue_watching() -> Dict[str, Any]:
+    with db() as conn:
+        conn.execute("DELETE FROM watch_progress")
+    return {"ok": True}
+
+
+@router.get("/collections")
+def api_list_collections() -> Dict[str, Any]:
+    with db() as conn:
+        store.ensure_system_collections(conn)
+        return {"items": store.list_collections(conn)}
+
+
+@router.get("/tags")
+def api_list_tags() -> Dict[str, Any]:
+    with db() as conn:
+        return {"items": store.list_tags(conn)}
+
+
+@router.post("/tags/rename")
+def api_rename_tag(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    try:
+        with db() as conn:
+            return store.rename_tag(conn, payload.get("old"), payload.get("new"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.post("/tags/delete")
+def api_delete_tag(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    try:
+        with db() as conn:
+            return store.delete_tag(conn, payload.get("name"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.post("/collections")
+def api_create_collection(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    name = str(payload.get("name", "")).strip()
+    kind = str(payload.get("kind", "manual"))
+    rule = payload.get("rule", "")
+    with db() as conn:
+        try:
+            cid = store.create_collection(conn, name, kind, rule)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        collection = next((c for c in store.list_collections(conn) if c["id"] == cid), None)
+    return {"ok": True, "id": cid, "collection": collection}
+
+
+@router.put("/collections/{cid}")
+def api_rename_collection(cid: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    name = str(payload.get("name", "")).strip()
+    with db() as conn:
+        try:
+            store.rename_collection(conn, cid, name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    return {"ok": True}
+
+
+@router.delete("/collections/{cid}")
+def api_delete_collection(cid: int) -> Dict[str, Any]:
+    with db() as conn:
+        try:
+            store.delete_collection(conn, cid)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    return {"ok": True}
+
+
+@router.get("/collections/{cid}")
+def api_collection_detail(cid: int, page: int = 1, page_size: int = 60) -> Dict[str, Any]:
+    with db() as conn:
+        data = store.collection_movies(conn, cid, page, page_size)
+        data["collection"] = next((c for c in store.list_collections(conn) if c["id"] == cid), None)
+    return data
+
+
+@router.post("/collections/{cid}/movies")
+def api_add_to_collection(cid: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    movie_id = int(payload.get("movie_id"))
+    with db() as conn:
+        if not store.movie_exists(conn, movie_id):
+            raise HTTPException(404, "影片不存在")
+        store.add_to_collection(conn, cid, movie_id)
+    return {"ok": True}
+
+
+@router.delete("/collections/{cid}/movies/{movie_id}")
+def api_remove_from_collection(cid: int, movie_id: int) -> Dict[str, Any]:
+    with db() as conn:
+        store.remove_from_collection(conn, cid, movie_id)
+    return {"ok": True}
+
+
+@router.post("/collections/{cid}/order")
+def api_reorder_collection(cid: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    ids = payload.get("ids") or []
+    with db() as conn:
+        try:
+            store.reorder_collection(conn, cid, [int(x) for x in ids])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    return {"ok": True}
+
+
+@router.post("/collections/{cid}/playhead")
+def api_set_playhead(cid: int, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    movie_id = int(payload.get("movie_id"))
+    with db() as conn:
+        store.set_collection_playhead(conn, cid, movie_id)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ 去重 / 存储 / 批量
+
+
+@router.get("/dedup")
+def dedup_scan() -> Dict[str, Any]:
+    with db() as conn:
+        result = dedupe.scan(conn)
+    dedupe.attach_frame_info(
+        [*(result.get("exact") or []), *(result.get("version") or [])],
+        workers=8,
+    )
+    return result
+
+
+@router.post("/dedup/resolve")
+def dedup_resolve(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    if "kind" not in payload or "keep_file_id" not in payload:
+        raise HTTPException(400, "请指定去重类型、保留项和 target_file_ids")
+    return _delete_selected(payload)
+
+
+@router.get("/quality")
+def quality_scan() -> Dict[str, Any]:
+    """劣质片智能筛查：广告/推销样片、低码率压片、同番号多版本劣质版、损坏不完整。"""
+    with db() as conn:
+        return dedupe.scan_quality(conn)
+
+
+@router.get("/storage")
+def storage() -> Dict[str, Any]:
+    with db() as conn:
+        return store.storage_stats(conn)
+
+
+@router.get("/storage/software")
+def software_storage() -> Dict[str, Any]:
+    """软件自身数据目录占用（封面/预览/头像/背景/临时/数据库）+ 可清理项。"""
+    with db() as conn:
+        return store.software_storage_stats(conn)
+
+
+@router.post("/storage/software/clean")
+def clean_software_storage_api(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """清理软件数据：targets 可取 temp / preview_orphan / preview_all / db_vacuum。"""
+    targets = payload.get("targets") or []
+    if isinstance(targets, str):
+        targets = [targets]
+    valid = {"temp", "preview_orphan", "preview_all", "db_vacuum"}
+    targets = [t for t in targets if t in valid]
+    if not targets:
+        raise HTTPException(400, "没有可清理的目标")
+    with db() as conn:
+        return store.clean_software_storage(conn, targets)
+
+
+@router.get("/integrity")
+def integrity() -> Dict[str, Any]:
+    with db() as conn:
+        return store.integrity_issues(conn)
+
+
+@router.get("/health-check")
+def health_check() -> Dict[str, Any]:
+    with db() as conn:
+        return store.health_check(conn)
+
+
+@router.post("/movies/batch")
+def batch_update_movies(payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    ids = payload.get("ids") or []
+    if not isinstance(ids, list):
+        raise HTTPException(400, "ids 必须是数组")
+    ids = [int(i) for i in ids]
+    with db() as conn:
+        updated = store.batch_update(conn, ids, payload)
+    return {"ok": True, "updated": updated}
+
+
+def _bind_host(request: Request) -> str:
+    host = getattr(request.app.state, "bind_host", None)
+    if host is None:
+        host = os.getenv("AVM_HOST") or load_config().get("server", {}).get("host", "127.0.0.1")
+    return str(host).strip().lower()
+
+
+@router.get("/health")
+def health(request: Request) -> Dict[str, Any]:
+    host = _bind_host(request)
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+        loopback = (getattr(address, "ipv4_mapped", None) or address).is_loopback
+    except ValueError:
+        loopback = host.rstrip(".") == "localhost"
+    result: Dict[str, Any] = {
+        "ok": True,
+        "library_id": database.library_id(),
+        "db_path": str(database.DB_PATH.absolute()),
+        "bind_scope": "loopback" if loopback else "lan",
+        "version": APP_VERSION,
+    }
+    if getattr(request.state, "is_local", False):
+        peer_ip, active, seen = lan_peer_status()
+        if seen:
+            result["lan_peer_ip"] = peer_ip
+            result["lan_peer_active"] = active
+            result["lan_peer_seen"] = True
+    return result
+
+
+# ------------------------------------------------------------------ 字幕匹配与对齐
+
+
+@router.get("/movies/{movie_id}/subtitles")
+def list_movie_subtitles(movie_id: int) -> List[Dict[str, Any]]:
+    with db() as conn:
+        if not store.movie_exists(conn, movie_id):
+            raise HTTPException(404, "影片不存在")
+        return subtitles.list_subtitles(conn, movie_id)
+
+
+@router.post("/subtitles/match")
+def match_subtitles(request: Request, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """扫描字幕包目录，按番号匹配库内影片（仅探测，不改磁盘/库）。"""
+    if not request.state.is_local:
+        raise HTTPException(403, "仅本机可提交字幕目录")
+    directory = str(payload.get("directory", "")).strip()
+    if not directory or not os.path.isdir(directory):
+        raise HTTPException(400, "请提供有效的字幕目录")
+    with db() as conn:
+        return subtitles.match_subtitles_to_movies(conn, directory)
+
+
+@router.post("/subtitles/upload-and-match")
+async def upload_and_match_subtitles(files: List[UploadFile] = File(default=[])) -> Dict[str, Any]:
+    """前端用 <input type=file multiple> 选择字幕文件，上传后在服务端做匹配。
+
+    文件先落到临时目录，再按番号匹配库内影片；不改写原上传文件，仅探测。
+    """
+    if not files:
+        raise HTTPException(400, "请选择字幕文件")
+    tmp_dir = Path(tempfile.gettempdir()) / "avm_subs"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    saved: List[str] = []
+    for f in files:
+        suffix = os.path.splitext(f.filename or "")[1].lower()
+        if suffix not in subtitles.SUBTITLE_EXTS:
+            continue
+        dest = tmp_dir / f"{uuid.uuid4().hex}{suffix}"
+        data = await f.read()
+        dest.write_bytes(data)
+        saved.append(str(dest))
+    if not saved:
+        raise HTTPException(400, "未识别到字幕文件（支持 srt/ass/ssa/vtt/sub/smi/txt）")
+    with db() as conn:
+        res = subtitles.match_subtitle_files(conn, saved)
+    res["uploaded"] = saved
+    return res
+
+
+@router.post("/subtitles/align")
+def align_subtitles(request: Request, payload: Dict[str, Any] = Body(default={})) -> Dict[str, Any]:
+    """把字幕对齐到影片：重命名/复制到视频同目录，并登记数据库。
+
+    body: { items: [{ subtitle_path, movie_id }], copy?: bool }
+    对每个条目执行，并返回每个条目的对齐结果。
+    """
+    if not request.state.is_local:
+        raise HTTPException(403, "仅本机可提交字幕路径")
+    items = payload.get("items") or []
+    if not isinstance(items, list) or not items:
+        raise HTTPException(400, "items 不能为空")
+    copy = bool(payload.get("copy", False))
+    results = []
+    with db() as conn:
+        for it in items:
+            sp = str(it.get("subtitle_path", "")).strip()
+            mid = int(it.get("movie_id", 0))
+            if not sp or not mid:
+                results.append({"ok": False, "error": "参数缺失", "subtitle_path": sp})
+                continue
+            try:
+                res = subtitles.align_subtitle(conn, sp, mid, copy=copy)
+                results.append({"ok": True, **res})
+            except Exception as e:  # noqa: BLE001
+                results.append({"ok": False, "error": str(e), "subtitle_path": sp})
+    return {"ok": True, "results": results}

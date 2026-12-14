@@ -1,0 +1,45 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  serializedVersion: 8
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: GrottoRock
+  m_Shader: {fileID: 4800000, guid: 9a4a4b52ddd77fe46a945cebe4c90f51, type: 3}
+  m_Parent: {fileID: 0}
+  m_ModifiedSerializedProperties: 0
+  m_ValidKeywords: []
+  m_InvalidKeywords: []
+  m_LightmapFlags: 4
+  m_EnableInstancingVariants: 0
+  m_DoubleSidedGI: 0
+  m_CustomRenderQueue: -1
+  stringTagMap: {}
+  disabledShaderPasses: []
+  m_LockedProperties: 
+  m_SavedProperties:
+    serializedVersion: 3
+    m_TexEnvs:
+    - _NoiseTex:
+        m_Texture: {fileID: 2800000, guid: 6b276e7a0e495b34b932dcd690ceec6c, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+    m_Ints: []
+    m_Floats:
+    - _Ambient: 0.02
+    - _CrystalLight: 1
+    - _DetailScale: 0.45
+    - _Directional: 0.8
+    - _FilmLight: 1
+    - _MossAmount: 1
+    - _Relief: 0.16
+    m_Colors:
+    - _MoonColor: {r: 0.35, g: 0.45, b: 0.7, a: 1}
+    - _MossColor: {r: 0.05, g: 0.85, b: 0.6, a: 1}
+    - _RockDark: {r: 0.09999997, g: 0.10999996, b: 0.13999996, a: 1}
+    - _RockLight: {r: 0.29999998, g: 0.28999996, b: 0.32999998, a: 1}
+  m_BuildTextureStacks: []
+  m_AllowLocking: 1

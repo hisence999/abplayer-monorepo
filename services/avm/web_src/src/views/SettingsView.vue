@@ -1,0 +1,1540 @@
+<script setup>
+import { ref, reactive, computed, onMounted } from 'vue'
+import { state } from '../state.js'
+import {
+  getConfig, putConfig, listProviders, testScraper as apiTest,
+  parsePreview as apiParse, fsList, sniffCovers, extractAllCovers, csvUrl, cacheAvatars,
+  fillActressAvatars, rescanLocalCovers, fetchActressProfile, getServerInfo, resetToken,
+  listPlugins, togglePlugin, regenAllPreviews, streamCacheStats, clearStreamCache,
+} from '../api.js'
+import { toast, confirmDialog } from '../utils.js'
+import { useTasks } from '../composables/useTasks.js'
+import { LANGUAGES, i18nState, setLang } from '../i18n'
+import { t } from '../i18n/index.js'
+
+const { runScan, runScrape } = useTasks()
+
+const TABS = [
+  ['library', 'settings.tab.library'],
+  ['scraper', 'settings.tab.scraper'],
+  ['parser', 'settings.tab.parser'],
+  ['ai', 'settings.tab.ai'],
+  ['appearance', 'settings.tab.appearance'],
+  ['sites', 'settings.tab.sites'],
+  ['remote', 'settings.tab.remote'],
+  ['about', 'settings.tab.about'],
+]
+const tab = ref('library')
+
+/* 预置结构，避免异步加载前模板访问 undefined */
+const cfg = reactive({
+  library: { paths: [], min_size_mb: 0, ignore_keywords: [], video_extensions: [], missing_grace_days: 30, delete_to_recycle_bin: true },
+  cover: { auto_local: false, download: false },
+  media: { avatar_dir: 'avatars', fanart_dir: 'fanarts', avatar_download: false, fanart_download: true },
+  scraper: {
+    order: [], timeout: 20, delay_ms: 0, workers: 4, proxy: '', overwrite: false,
+    chrome_debug_port: 9222,
+    avwiki: { base_url: '', cookie: '' },
+    javbus: { base_url: '', cookie: '' },
+    javdb: { base_url: '', cookie: '' },
+    http_json: {}, http_html: {},
+  },
+  ffmpeg_path: '',
+  previews_quality: 'smart',
+  ai: { enabled: false, base_url: 'https://api.openai.com/v1', api_key: '', model: 'gpt-4o-mini', temperature: 0.4 },
+  stream: { auto_remux: true, remux_cache_mb: 4096 },
+  wiki: { languages: ['ja', 'zh'] },
+  online_sites: [],
+})
+
+/* 常见站点预设：首次进入或点「添加常见站点」时一次性补入。
+   lower=true 表示跳转前把 {code} 转为小写（如 JavBus / 123av 的路径为小写番号）。 */
+const PRESET_SITES = [
+  { id: 'preset_javbus', name: 'JavBus', url: 'https://javbus.com/{code}', lower: true, enabled: true },
+  { id: 'preset_javwiki', name: 'AV-Wiki', url: 'https://av-wiki.net/{code}/', enabled: true },
+  { id: 'preset_javdb', name: 'JavDB', url: 'https://javdb.com/search?q={code}', lower: true, enabled: true },
+  { id: 'preset_javlibrary', name: 'JavLibrary', url: 'https://www.javlibrary.com/cn/vl_searchbyid.php?keyword={code}', enabled: true },
+  { id: 'preset_missav', name: '123av', url: 'https://123av.com/cn/v/{code}', lower: true, enabled: true },
+  { id: 'preset_jable', name: 'Jable', url: 'https://jable.tv/videos/{code}/', lower: true, enabled: true },
+]
+
+const providers = reactive({ available: [], active: [] })
+const provOn = reactive({})
+const saving = ref(false)
+const loading = ref(false)
+
+/* 文本镜像（数组 ↔ 逗号串） */
+const ignoreText = ref('')
+const extText = ref('')
+const jsonText = ref('{}')
+const htmlText = ref('{}')
+
+async function load() {
+  loading.value = true
+  try {
+    const c = await getConfig()
+    Object.assign(cfg, c)
+    cfg.library = Object.assign({ paths: [], min_size_mb: 0, ignore_keywords: [], video_extensions: [], auto_scan_interval: 0, missing_grace_days: 30, delete_to_recycle_bin: true }, c.library)
+    autoScan.value = Number(cfg.library.auto_scan_interval) > 0
+    autoScanInterval.value = Number(cfg.library.auto_scan_interval) > 0 ? Number(cfg.library.auto_scan_interval) : 10
+    cfg.cover = Object.assign({ auto_local: false, download: false }, c.cover)
+    cfg.stream = Object.assign({ auto_remux: true, remux_cache_mb: 4096 }, c.stream)
+    cfg.media = Object.assign(
+      { avatar_dir: 'avatars', fanart_dir: 'fanarts', avatar_download: false, fanart_download: true },
+      c.media,
+    )
+    cfg.scraper = Object.assign(
+      { order: [], timeout: 20, delay_ms: 0, workers: 4, proxy: '', overwrite: false, chrome_debug_port: 9222, avwiki: {}, javbus: {}, javdb: {}, http_json: {}, http_html: {} },
+      c.scraper,
+    )
+    cfg.scraper.avwiki = Object.assign({ base_url: '', cookie: '' }, cfg.scraper.avwiki)
+    cfg.scraper.javbus = Object.assign({ base_url: '', cookie: '' }, cfg.scraper.javbus)
+    cfg.scraper.javdb = Object.assign({ base_url: '', cookie: '' }, cfg.scraper.javdb)
+    cfg.wiki = Object.assign({ languages: ['ja', 'zh'] }, c.wiki)
+    cfg.online_sites = Array.isArray(c.online_sites) ? c.online_sites : []
+    // 首次使用（后端尚无任何站点配置）时，预填一组常见站点，用户可自由增删改
+    if (!cfg.online_sites.length && !c.online_sites) {
+      cfg.online_sites = PRESET_SITES.map((s) => ({ ...s }))
+    }
+    cfg.previews_quality = c.previews_quality || 'smart'
+
+    ignoreText.value = (cfg.library.ignore_keywords || []).join(', ')
+    extText.value = (cfg.library.video_extensions || []).join(', ')
+    jsonText.value = JSON.stringify(cfg.scraper.http_json || {}, null, 2)
+    htmlText.value = JSON.stringify(cfg.scraper.http_html || {}, null, 2)
+
+    const pv = await listProviders()
+    // 按用户已保存的 order 重排数据源。否则每次打开设置页都回到后端注册顺序，
+    // 用户调整过的优先级（例如把本地 NFO 拖到最前）看起来就像没保存成功。
+    const orderList = cfg.scraper.order || []
+    const orderIdx = new Map(orderList.map((id, i) => [id, i]))
+    providers.available = (pv.available || []).slice().sort((a, b) => {
+      const ia = orderIdx.has(a.id) ? orderIdx.get(a.id) : Number.MAX_SAFE_INTEGER
+      const ib = orderIdx.has(b.id) ? orderIdx.get(b.id) : Number.MAX_SAFE_INTEGER
+      return ia - ib
+    })
+    providers.active = pv.active || []
+    providers.available.forEach((p) => { provOn[p.id] = orderList.includes(p.id) })
+    loadStreamCache()
+    state.config = cfg
+  } catch (e) { toast(e.message, 'err') } finally { loading.value = false }
+}
+
+/* ---------------- 媒体库 ---------------- */
+const autoScan = ref(false)
+const autoScanInterval = ref(10)
+async function toggleAutoScrape(event) {
+  const checked = event.target.checked
+  saving.value = true
+  try {
+    // The desktop may have changed scan folders since settings were opened.
+    await putConfig({ library: { auto_scrape: checked } })
+    cfg.library.auto_scrape = checked
+    toast(t('settings.libSaved'), 'ok')
+  } catch (e) {
+    event.target.checked = cfg.library.auto_scrape === true
+    toast(e.message, 'err')
+  } finally { saving.value = false }
+}
+
+async function saveLibrary() {
+  saving.value = true
+  try {
+    const patch = {
+      ffmpeg_path: cfg.ffmpeg_path || '',
+      previews_quality: cfg.previews_quality || 'smart',
+      library: {
+        paths: cfg.library.paths || [],
+        min_size_mb: Number(cfg.library.min_size_mb) || 0,
+        ignore_keywords: ignoreText.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+        video_extensions: extText.value.split(/[,，]/).map((s) => s.trim().toLowerCase())
+          .filter(Boolean).map((s) => (s.startsWith('.') ? s : '.' + s)),
+        auto_scan_interval: autoScan.value ? Math.max(1, Number(autoScanInterval.value) || 10) : 0,
+        missing_grace_days: Math.max(0, Number(cfg.library.missing_grace_days) || 0),
+        delete_to_recycle_bin: !!cfg.library.delete_to_recycle_bin,
+      },
+      stream: {
+        auto_remux: !!cfg.stream.auto_remux,
+        remux_cache_mb: Math.max(0, Number(cfg.stream.remux_cache_mb) || 0),
+      },
+      cover: { auto_local: !!cfg.cover.auto_local, download: !!cfg.cover.download },
+      media: {
+        avatar_dir: (cfg.media.avatar_dir || 'avatars').toString().trim() || 'avatars',
+        fanart_dir: (cfg.media.fanart_dir || 'fanarts').toString().trim() || 'fanarts',
+        avatar_download: !!cfg.media.avatar_download,
+        fanart_download: !!cfg.media.fanart_download,
+      },
+    }
+    await putConfig(patch)
+    toast(t('settings.libSaved'), 'ok')
+    await load()
+  } catch (e) { toast(e.message, 'err') } finally { saving.value = false }
+}
+
+/* ---------------- 网页播放兼容（浏览器不认的容器 → 快速重封装） ---------------- */
+const cacheMb = ref(0)
+const clearingCache = ref(false)
+async function loadStreamCache() {
+  try {
+    const r = await streamCacheStats()
+    cacheMb.value = Math.round((r.bytes || 0) / 1024 / 1024)
+  } catch (e) { /* 非致命 */ }
+}
+async function clearCacheNow() {
+  clearingCache.value = true
+  try {
+    const r = await clearStreamCache()
+    toast(t('settings.playCleared', { n: r.removed || 0 }), 'ok')
+    await loadStreamCache()
+  } catch (e) { toast(e.message, 'err') } finally { clearingCache.value = false }
+}
+
+/* 按当前密度档位重新生成全部预览图（改档后刷新已生成影片） */
+const regenPv = ref(false)
+async function regeneratePreviews() {
+  if (!(await confirmDialog(
+    t('settings.regenPreviewTitle'),
+    t('settings.regenPreviewDesc'),
+    { danger: true, okText: t('settings.regenPreviewOk') },
+  ))) return
+  regenPv.value = true
+  try {
+    await regenAllPreviews()
+    toast(t('settings.regenPreviewStart'), 'ok')
+  } catch (e) { toast(e.message, 'err') }
+  finally { regenPv.value = false }
+}
+
+const newPath = ref('')
+async function addPath() {
+  const v = newPath.value.trim()
+  if (!v) return
+  if ((cfg.library.paths || []).includes(v)) { toast(t('settings.dirExists'), 'err'); return }
+  cfg.library.paths.push(v)
+  newPath.value = ''
+  await saveLibrary()
+}
+async function delPath(i) {
+  const p = cfg.library.paths[i]
+  if (!(await confirmDialog(t('settings.removeDirTitle'), t('settings.removeDirDesc') + '\n' + p, { danger: true, okText: t('settings.remove') }))) return
+  cfg.library.paths.splice(i, 1)
+  await saveLibrary()
+}
+
+/* 目录浏览器 */
+const browser = reactive({ open: false, path: '', dirs: [] })
+async function browse(p) {
+  try {
+    const d = await fsList(p || '')
+    browser.path = d.path || ''
+    browser.dirs = d.dirs || []
+    browser.open = true
+  } catch (e) { toast(e.message, 'err') }
+}
+function pickDir() {
+  if (!browser.path) return
+  newPath.value = browser.path
+  browser.open = false
+}
+
+async function doSniff() {
+  try {
+    const r = await sniffCovers()
+    toast(t('settings.coverCheck', { n: r.checked || 0, m: r.found || 0 }), 'ok')
+  } catch (e) { toast(e.message, 'err') }
+}
+
+// 批量：为所有没有封面的影片从视频抽一帧作为封面
+const extractingAll = ref(false)
+async function doExtractAll() {
+  if (!(await confirmDialog(
+    t('settings.extractAllTitle'),
+    t('settings.extractAllDesc'),
+  ))) return
+  extractingAll.value = true
+  try {
+    const r = await extractAllCovers()
+    toast(t('settings.extractAllDone', { n: r.extracted || 0, f: r.failed || 0 }), 'ok')
+  } catch (e) { toast(e.message, 'err') }
+  finally { extractingAll.value = false }
+}
+
+// 重新运行首次启动引导：重置 setup_done 并弹出遮罩
+async function rerunOnboarding() {
+  const ok = await confirmDialog(
+    t('settings.rerunOnboardingTitle'),
+    t('settings.rerunOnboardingDesc'),
+  )
+  if (!ok) return
+  try {
+    await putConfig({ server: { setup_done: false } })
+    state.config = state.config || {}
+    state.config.server = Object.assign({}, state.config.server, { setup_done: false })
+    state.onboarded = false   // 触发 App.vue 遮罩重新出现
+    toast(t('settings.rerunOnboardingDone'), 'ok')
+  } catch (e) { toast(e.message, 'err') }
+}
+
+// 把仍是远程 URL 的女优头像批量下载落盘到自定义 avatar_dir
+const cachingAvatars = ref(false)
+async function doCacheAvatars() {
+  if (!cfg.media.avatar_download) {
+    toast(t('settings.avatarWarn'), 'warn')
+    return
+  }
+  const ok = await confirmDialog(
+    t('settings.avatarConfirmTitle'),
+    t('settings.avatarConfirmDesc'),
+    { danger: true, okText: t('settings.fill') },
+  )
+  if (!ok) return
+  cachingAvatars.value = true
+  try {
+    const r = await cacheAvatars()
+    toast(t('settings.avatarCached', { n: r.downloaded || 0, bad: r.failed || 0 }), 'ok')
+  } catch (e) { toast(e.message, 'err') } finally { cachingAvatars.value = false }
+}
+
+// 通过重新抓取已刮削影片的元数据，补全女优头像（落盘到本地），需联网+代理
+const fillingAvatars = ref(false)
+async function doFillActressAvatars() {
+  const ok = await confirmDialog(
+    t('settings.avatarFillConfirmTitle'),
+    t('settings.avatarFillConfirmDesc'),
+    { danger: true, okText: t('settings.fill') },
+  )
+  if (!ok) return
+  fillingAvatars.value = true
+  try {
+    await fillActressAvatars()
+    toast('已加入任务中心：女优头像抓取中…', 'ok')
+  } catch (e) { toast(e.message, 'err') } finally { fillingAvatars.value = false }
+}
+
+// 用已启用的资料插件（如 JavBus 女优资料）补全女优文字档案（身高/三围/生日/出生地等）
+const fetchingProfile = ref(false)
+async function doFetchProfile() {
+  const ok = await confirmDialog(
+    t('settings.profileFetchConfirmTitle'),
+    t('settings.profileFetchConfirmMsg'),
+  )
+  if (!ok) return
+  fetchingProfile.value = true
+  try {
+    await fetchActressProfile(0)
+    toast('已加入任务中心：女优资料抓取中…', 'ok')
+  } catch (e) { toast(e.message, 'err') } finally { fetchingProfile.value = false }
+}
+
+// 重新嗅探本地已有的封面图片，命中则落盘写回（无需全量重扫）
+const rescanningCovers = ref(false)
+async function doRescanLocalCovers() {
+  rescanningCovers.value = true
+  try {
+    const r = await rescanLocalCovers()
+    toast(t('settings.coverFillDesc', { n: r.movies_scanned || 0, m: r.filled || 0, k: r.covers_after_empty || 0 }), 'ok')
+  } catch (e) { toast(e.message, 'err') } finally { rescanningCovers.value = false }
+}
+
+/* ---------------- 刮削 ---------------- */
+async function saveScraper() {
+  let hj, hh
+  try { hj = JSON.parse(jsonText.value || '{}') } catch (e) { toast(t('settings.jsonInvalid') + e.message, 'err'); return }
+  try { hh = JSON.parse(htmlText.value || '{}') } catch (e) { toast(t('settings.htmlInvalid') + e.message, 'err'); return }
+
+  const order = providers.available.filter((p) => provOn[p.id]).map((p) => p.id)
+  if (!order.length) { toast(t('settings.atLeastOneSource'), 'err'); return }
+
+  saving.value = true
+  try {
+    await putConfig({
+      scraper: {
+        order,
+        timeout: Number(cfg.scraper.timeout) || 20,
+        delay_ms: Number(cfg.scraper.delay_ms) || 0,
+        workers: Math.max(1, Number(cfg.scraper.workers) || 1),
+        proxy: cfg.scraper.proxy || '',
+        overwrite: !!cfg.scraper.overwrite,
+        chrome_debug_port: Number(cfg.scraper.chrome_debug_port) || 9222,
+        http_json: hj,
+        http_html: hh,
+        avwiki: cfg.scraper.avwiki,
+        javbus: cfg.scraper.javbus,
+        javdb: cfg.scraper.javdb,
+      },
+    })
+    toast(t('settings.sourceSaved'), 'ok')
+    await load()
+  } catch (e) { toast(e.message, 'err') } finally { saving.value = false }
+}
+
+/* ---------------- AI 增强 ---------------- */
+// 此前该面板只画了 UI：模板里的 @click="save" 与 aiOk 在脚本中都未定义，
+// 点保存没有任何反应（刷新后依旧显示关闭）。这里补齐真正的保存逻辑。
+const aiOk = ref(null)
+async function save() {
+  saving.value = true
+  aiOk.value = null
+  try {
+    await putConfig({
+      ai: {
+        enabled: !!cfg.ai.enabled,
+        base_url: (cfg.ai.base_url || '').trim(),
+        api_key: cfg.ai.api_key || '',
+        model: (cfg.ai.model || '').trim(),
+        temperature: Number(cfg.ai.temperature) || 0,
+      },
+    })
+    aiOk.value = true
+    toast(t('settings.aiSaved'), 'ok')
+    await load()
+  } catch (e) {
+    aiOk.value = false
+    toast(e.message, 'err')
+  } finally {
+    saving.value = false
+  }
+}
+
+function moveProvider(id, dir) {
+  const arr = providers.available
+  const i = arr.findIndex((p) => p.id === id)
+  const j = i + dir
+  if (i < 0 || j < 0 || j >= arr.length) return
+  arr.splice(j, 0, arr.splice(i, 1)[0])
+}
+
+const testCode = ref('')
+const testing = ref(false)
+const testOut = reactive({ lines: [], cls: '' })
+
+async function runTest() {
+  testing.value = true
+  testOut.lines = [t('settings.testing')]
+  testOut.cls = ''
+  try {
+  const order = providers.available.filter((p) => provOn[p.id]).map((p) => p.id)
+  const override = { scraper: { order, proxy: cfg.scraper.proxy || '', chrome_debug_port: Number(cfg.scraper.chrome_debug_port) || 9222 } }
+  const aw = cfg.scraper.avwiki || {}
+  if (aw.base_url || aw.cookie) override.scraper.avwiki = { ...aw }
+  if (cfg.scraper.javbus.base_url || cfg.scraper.javbus.cookie) override.scraper.javbus = { ...cfg.scraper.javbus }
+  if (cfg.scraper.javdb.base_url || cfg.scraper.javdb.cookie) override.scraper.javdb = { ...cfg.scraper.javdb }
+
+  const r = await apiTest({ code: testCode.value.trim() || undefined, override })
+  const lines = [t('settings.testCode') + (r.code || t('settings.firstInLib'))]
+  let hit = false
+  ;(r.results || []).forEach((res) => {
+    if (res.ok) {
+      hit = true
+      const f = res.fields || {}
+      const bits = []
+      if (f.title) bits.push(t('settings.tTitle') + f.title)
+      if (f.actresses && f.actresses.length) bits.push(t('settings.tActress') + f.actresses.join('、'))
+      if (f.genres && f.genres.length) bits.push(t('settings.tGenre') + f.genres.join('、'))
+      if (f.studio) bits.push(t('settings.tStudio') + f.studio)
+      lines.push(`✓ [${res.provider}] ${bits.join('；') || t('settings.connectedOK', { p: res.provider })}`)
+    } else {
+      lines.push(`✗ [${res.provider}] ${res.reason || t('settings.connectedFail', { p: res.provider })}`)
+    }
+  })
+  if (r.cover_ok) lines.push(t('settings.coverOK'))
+  else if (r.cover_url) lines.push(t('settings.coverFail'))
+  testOut.lines = lines
+  testOut.cls = hit ? 'ok' : 'err'
+  } catch (e) {
+  testOut.lines = [t('settings.reqFail') + (e.message || e)]
+  testOut.cls = 'err'
+  } finally { testing.value = false }
+}
+
+/* ---------------- 解析预览 ---------------- */
+const parseInput = ref('')
+const parseRows = ref([])
+async function runParse() {
+  const names = parseInput.value.split('\n').map((s) => s.trim()).filter(Boolean)
+  if (!names.length) { toast(t('settings.filenameRequired'), 'err'); return }
+  try {
+    const r = await apiParse(names)
+    parseRows.value = r.items || []
+  } catch (e) { toast(e.message, 'err') }
+}
+
+const parseStats = computed(() => {
+  const n = parseRows.value.length
+  const ok = parseRows.value.filter((r) => r.matched).length
+  return { n, ok, rate: n ? Math.round((ok / n) * 100) : 0 }
+})
+
+/* ---------------- 访问与远程 ---------------- */
+const serverInfo = reactive({ host: '127.0.0.1', port: 8770, access_token: '', require_token_remote: true })
+const showTok = ref(false)
+const tokInput = ref('')
+const savingTok = ref(false)
+function maskToken(tok) {
+  if (!tok) return '—'
+  if (tok.length <= 8) return tok
+  return tok.slice(0, 4) + '•'.repeat(Math.min(24, tok.length - 8)) + tok.slice(-4)
+}
+async function copyTok() {
+  try { await navigator.clipboard.writeText(serverInfo.access_token); toast(t('settings.copied'), 'ok') }
+  catch (e) { toast(t('settings.copyFailed'), 'err') }
+}
+async function doResetToken() {
+  try { const r = await resetToken(); serverInfo.access_token = r.access_token; tokInput.value = r.access_token; await loadServerInfo(); toast(t('settings.tokenReset'), 'ok') }
+  catch (e) { toast(e.message, 'err') }
+}
+async function saveToken() {
+  const v = (tokInput.value || '').trim()
+  if (v && (v.length < 8 || /\s/.test(v))) { toast(t('settings.tokenInvalid'), 'err'); return }
+  savingTok.value = true
+  try {
+    await putConfig({ server: { access_token: v } })
+    serverInfo.access_token = v || serverInfo.access_token
+    await loadServerInfo()
+    toast(t('settings.tokenSaved'), 'ok')
+  } catch (e) { toast(e.message, 'err') }
+  finally { savingTok.value = false }
+}
+const qrAddr = ref('')
+const qrUrl = computed(() => `/api/server/qr?addr=${encodeURIComponent(qrAddr.value || '')}&_=${Date.now()}`)
+const isLocal = (u) => /(^|[/:])(127\.0\.0\.1|localhost|0\.0\.0\.0)(:|\/|$)/i.test(u)
+const lanUrls = computed(() => (serverInfo.access_urls || []).filter((u) => !isLocal(u)))
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); toast(t('settings.copied'), 'ok') }
+  catch (e) { toast(t('settings.copyFailed'), 'err') }
+}
+
+async function loadServerInfo() {
+  try {
+    const r = await getServerInfo()
+    Object.assign(serverInfo, r)
+    const urls = (r.access_urls || []).filter((u) => !/(^|[/:])(127\.0\.0\.1|localhost|0\.0\.0\.0)(:|\/|$)/i.test(u))
+    if (urls.length) qrAddr.value = urls[0]
+    if (r.access_token) tokInput.value = r.access_token
+    if (r.app_version) appVersion.value = r.app_version
+    if (r.build_date) buildDate.value = r.build_date
+  } catch (e) { /* 非致命 */ }
+}
+
+/* ---------------- 版本与下载 ---------------- */
+const repoUrl = computed(() => serverInfo.update_repo || 'https://github.com/qy4747/abplayer-monorepo')
+const appVersion = ref('')
+const buildDate = ref('')
+
+/* 品牌图标：public 目录资源（Vite 不处理，直接以根路径相对部署） */
+const logoUrl = `${import.meta.env.BASE_URL}logo.svg`
+
+/* 女优资料插件管理 */
+const pluginList = ref([])
+async function loadPlugins() {
+  try {
+    const r = await listPlugins()
+    pluginList.value = (r && r.plugins) || []
+  } catch (e) { /* 忽略 */ }
+}
+async function togglePluginOn(p) {
+  try {
+    const r = await togglePlugin(p.id)
+    p.enabled = !!r.enabled
+    toast(`已${p.enabled ? '启用' : '停用'}「${p.name}」`, 'ok')
+  } catch (e) { toast(e.message, 'err') }
+}
+
+/* 保存女优资料插件设置（语言偏好） */
+const savingWiki = ref(false)
+async function saveWiki() {
+  savingWiki.value = true
+  try {
+    await putConfig({ wiki: { ...cfg.wiki } })
+    toast(t('settings.wikiSaved'), 'ok')
+  } catch (e) { toast(e.message, 'err') }
+  finally { savingWiki.value = false }
+}
+
+/* ---------------- 常用在线站点 ---------------- */
+const savingSites = ref(false)
+const editingSite = ref(null) // 正在编辑的站点（null=关闭弹窗）
+const draftSite = reactive({ id: '', name: '', url: '', enabled: true })
+
+function openAddSite() {
+  Object.assign(draftSite, { id: '', name: '', url: '', enabled: true })
+  editingSite.value = 'new'
+}
+function openEditSite(s) {
+  Object.assign(draftSite, { id: s.id, name: s.name, url: s.url, enabled: !!s.enabled })
+  editingSite.value = s.id
+}
+function closeSiteEditor() { editingSite.value = null }
+function saveSiteEditor() {
+  const name = draftSite.name.trim()
+  const url = draftSite.url.trim()
+  if (!url || !url.includes('{code}')) {
+    toast(t('settings.sitesInvalid'), 'err')
+    return
+  }
+  if (editingSite.value === 'new') {
+    cfg.online_sites.push({ id: 's_' + Date.now(), name: name || url, url, enabled: draftSite.enabled })
+  } else {
+    const i = cfg.online_sites.findIndex((s) => s.id === editingSite.value)
+    if (i >= 0) Object.assign(cfg.online_sites[i], { name: name || url, url, enabled: draftSite.enabled })
+  }
+  closeSiteEditor()
+}
+async function deleteSite(s) {
+  if (!(await confirmDialog(t('settings.sitesDeleteTitle'), t('settings.sitesDeleteDesc', { name: s.name }), { danger: true }))) return
+  cfg.online_sites = cfg.online_sites.filter((x) => x.id !== s.id)
+}
+function moveSite(i, dir) {
+  const j = i + dir
+  if (j < 0 || j >= cfg.online_sites.length) return
+  const arr = cfg.online_sites
+  ;[arr[i], arr[j]] = [arr[j], arr[i]]
+}
+async function saveSites() {
+  savingSites.value = true
+  try {
+    await putConfig({ online_sites: cfg.online_sites.map((s) => ({ ...s })) })
+    toast(t('settings.sitesSaved'), 'ok')
+  } catch (e) { toast(e.message, 'err') }
+  finally { savingSites.value = false }
+}
+// 把预设里尚未添加的站点一键补入（已存在的按 id 去重）
+function addCommonSites() {
+  const have = new Set(cfg.online_sites.map((s) => s.id))
+  let added = 0
+  for (const p of PRESET_SITES) {
+    if (!have.has(p.id)) { cfg.online_sites.push({ ...p }); added++ }
+  }
+  if (added) toast(t('settings.sitesAddCommon') + ` (+${added})`, 'ok')
+  else toast(t('settings.sitesAddCommon'), 'ok')
+}
+// 用番号渲染模板，用于预览（不实际跳转）
+function renderUrl(site, code) {
+  const codeVal = site.lower ? String(code || 'ABC-123').toLowerCase() : (code || 'ABC-123')
+  return site.url.replace(/\{code\}/g, codeVal)
+}
+const sitesPreviewCode = ref('ABC-123')
+
+onMounted(async () => { await load(); await loadServerInfo(); loadPlugins() })
+</script>
+
+<template>
+  <section class="view">
+    <div class="toolbar">
+      <h1 class="tb-title">{{ $t('view.settings') }}</h1>
+      <span v-if="loading || saving" class="spinner"></span>
+      <div class="spacer"></div>
+      <div class="tabs st-tabs">
+        <button v-for="t in TABS" :key="t[0]" class="tab" :class="{ on: tab === t[0] }" @click="tab = t[0]">{{ $t(t[1]) }}</button>
+      </div>
+    </div>
+
+    <div class="view-body block-scroll">
+      <!-- ============ 媒体库 ============ -->
+      <template v-if="tab === 'library'">
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.scanDir') }} <span class="sub">{{ $t('settings.scanDirSub') }}</span></div>
+          <div class="panel-body">
+            <ul v-if="(cfg.library.paths || []).length" class="path-list">
+              <li v-for="(p, i) in cfg.library.paths" :key="i">
+                <span class="pi">📁</span>
+                <span class="pp ellipsis" :title="p">{{ p }}</span>
+                <button class="btn tiny ghost" @click="delPath(i)">{{ $t('settings.remove') }}</button>
+              </li>
+            </ul>
+            <p v-else class="muted">{{ $t('settings.noDirYet') }}</p>
+
+            <div class="hstack">
+              <input v-model="newPath" :placeholder="$t('settings.scanDirPh')" @keydown.enter="addPath" />
+              <button class="btn" @click="browse('')">{{ $t('settings.browseDir') }}</button>
+              <button class="btn primary" @click="addPath">{{ $t('common.add') }}</button>
+            </div>
+          </div>
+          <div class="panel-foot">
+            <button class="btn primary" @click="runScan({})">{{ $t('settings.scanNow') }}</button>
+            <button class="btn" @click="runScrape({ missing_only: true })">{{ $t('settings.scrapeMissing') }}</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.scanRule') }}</div>
+          <div class="panel-body">
+            <div v-if="cfg.scraper.enabled !== false" class="field">
+              <label class="toggle">
+                <input type="checkbox" :aria-label="$t('settings.autoScrape')" :checked="cfg.library.auto_scrape === true"
+                       :disabled="saving || loading" @change="toggleAutoScrape" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.autoScrape') }}</span>
+              <span class="hint">{{ $t('settings.autoScrapeHint') }}</span>
+            </div>
+            <div class="field-row">
+              <label>{{ $t('settings.minSize') }}</label>
+              <div class="hstack">
+                <input type="number" v-model="cfg.library.min_size_mb" min="0" style="width:120px" />
+                <span class="muted">{{ $t('settings.minSizeSub') }}</span>
+              </div>
+            </div>
+            <div class="field">
+              <label>{{ $t('settings.ignoreKw') }}</label>
+              <input v-model="ignoreText" :placeholder="$t('settings.ignoreKwPh')" />
+              <span class="hint">{{ $t('settings.ignoreKwHint') }}</span>
+            </div>
+            <div class="field">
+              <label>{{ $t('settings.videoExt') }}</label>
+              <input v-model="extText" :placeholder="$t('settings.videoExtPh')" />
+              <span class="hint">{{ $t('settings.videoExtHint') }}</span>
+            </div>
+            <div class="field">
+              <label>{{ $t('settings.ffmpegPath') }}</label>
+              <input v-model="cfg.ffmpeg_path" :placeholder="$t('settings.ffmpegPh')" />
+              <span class="hint">{{ $t('settings.ffmpegHint') }}</span>
+            </div>
+            <div class="field">
+              <label>{{ $t('settings.previewQuality') }}</label>
+              <select v-model="cfg.previews_quality" class="sel" @change="saveLibrary">
+                <option value="low">{{ $t('settings.pvLow') }}</option>
+                <option value="smart">{{ $t('settings.pvSmart') }}</option>
+                <option value="high">{{ $t('settings.pvHigh') }}</option>
+              </select>
+              <span class="hint">{{ $t('settings.previewQualityHint') }}</span>
+            </div>
+            <div class="field">
+              <button class="btn" :disabled="regenPv" @click="regeneratePreviews">{{ $t('settings.regenPreviewBtn') }}</button>
+              <span class="hint">{{ $t('settings.regenPreviewHint') }}</span>
+            </div>
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" v-model="autoScan" @change="saveLibrary" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.autoScan') }}</span>
+              <span class="hint">{{ $t('settings.autoScanHint') }}</span>
+            </div>
+            <div class="field-row" v-if="autoScan">
+              <label>{{ $t('settings.autoScanInterval') }}</label>
+              <div class="hstack">
+                <input type="number" v-model="autoScanInterval" min="1" style="width:120px" @change="saveLibrary" />
+                <span class="muted">{{ $t('settings.minutes') }}</span>
+              </div>
+            </div>
+            <div class="field-row">
+              <label>{{ $t('settings.missingGrace') }}</label>
+              <div class="hstack">
+                <input type="number" v-model="cfg.library.missing_grace_days" min="0" style="width:120px" @change="saveLibrary" />
+                <span class="muted">{{ $t('settings.missingGraceSub') }}</span>
+              </div>
+              <span class="hint">{{ $t('settings.missingGraceHint') }}</span>
+            </div>
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.library.delete_to_recycle_bin" @change="saveLibrary" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.delToTrashDefault') }}</span>
+              <span class="hint">{{ $t('settings.delToTrashHint') }}</span>
+            </div>
+          </div>
+          <div class="panel-foot">
+            <button class="btn primary" :disabled="saving" @click="saveLibrary">{{ $t('common.save') }}</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.playTitle') }}</div>
+          <div class="panel-body">
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.stream.auto_remux" @change="saveLibrary" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.playAutoRemux') }}</span>
+              <span class="hint">{{ $t('settings.playAutoRemuxHint') }}</span>
+            </div>
+            <div class="field-row">
+              <label>{{ $t('settings.playCache') }}</label>
+              <div class="hstack">
+                <span class="muted">{{ cacheMb }} MB</span>
+                <button class="btn tiny" :disabled="clearingCache" @click="clearCacheNow">{{ $t('settings.playClear') }}</button>
+              </div>
+              <span class="hint">{{ $t('settings.playCacheHint') }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.cover') }}</div>
+          <div class="panel-body">
+            <div class="field-row checkbox">
+              <label>{{ $t('settings.autoLocalCover') }}</label>
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.cover.auto_local" /><span class="track"></span>
+              </label>
+            </div>
+            <div class="field-row checkbox">
+              <label>{{ $t('settings.downloadCover') }}</label>
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.cover.download" /><span class="track"></span>
+              </label>
+            </div>
+          </div>
+          <div class="panel-foot">
+            <button class="btn primary" :disabled="saving" @click="saveLibrary">{{ $t('common.save') }}</button>
+            <button class="btn" @click="doSniff">{{ $t('settings.sniffNow') }}</button>
+            <button class="btn" :disabled="extractingAll" @click="doExtractAll">{{ $t('settings.extractAll') }}</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.onboarding') }}</div>
+          <div class="panel-body">
+            <p class="muted">{{ $t('settings.onboardingHint') }}</p>
+          </div>
+          <div class="panel-foot">
+            <button class="btn" @click="rerunOnboarding">{{ $t('settings.rerunOnboarding') }}</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.mediaResPath') }} <span class="sub">{{ $t('settings.mediaResSub') }}</span></div>
+          <div class="panel-body">
+            <div class="field">
+              <label>{{ $t('settings.avatarDir') }}</label>
+              <input v-model="cfg.media.avatar_dir" :placeholder="$t('settings.avatarDirPh')" />
+              <span class="hint">{{ $t('settings.avatarDirHint') }}</span>
+            </div>
+            <div class="field-row checkbox">
+              <label>{{ $t('settings.dlAvatar') }}</label>
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.media.avatar_download" /><span class="track"></span>
+              </label>
+            </div>
+            <div class="field">
+              <label>{{ $t('settings.fanartDir') }}</label>
+              <input v-model="cfg.media.fanart_dir" :placeholder="$t('settings.fanartDirPh')" />
+              <span class="hint">{{ $t('settings.fanartHint') }}</span>
+            </div>
+            <div class="field-row checkbox">
+              <label>{{ $t('settings.dlFanart') }}</label>
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.media.fanart_download" /><span class="track"></span>
+              </label>
+            </div>
+          </div>
+          <div class="panel-foot">
+            <button class="btn primary" :disabled="saving" @click="saveLibrary">{{ $t('common.save') }}</button>
+            <button class="btn" :disabled="cachingAvatars" @click="doCacheAvatars">
+              {{ cachingAvatars ? $t('settings.caching') : $t('settings.cacheNowBtn') }}
+            </button>
+            <button class="btn" :disabled="fillingAvatars" @click="doFillActressAvatars">
+              {{ fillingAvatars ? $t('settings.filling') : $t('settings.fillAvatarsBtn') }}
+            </button>
+            <button class="btn" :disabled="fetchingProfile" @click="doFetchProfile">
+              {{ fetchingProfile ? $t('settings.fetching') : $t('settings.fetchProfileBtn') }}
+            </button>
+            <button class="btn" :disabled="rescanningCovers" @click="doRescanLocalCovers">
+              {{ rescanningCovers ? $t('settings.sniffing') : $t('settings.rescanCoverBtn') }}
+            </button>
+          </div>
+        </div>
+      </template>
+
+      <!-- ============ 刮削 ============ -->
+      <template v-else-if="tab === 'scraper'">
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.dataSource') }} <span class="sub">{{ $t('settings.dataSourceSub') }}</span></div>
+          <div class="panel-body">
+            <div v-for="(p, i) in providers.available" :key="p.id" class="prov">
+              <label class="toggle">
+                <input type="checkbox" v-model="provOn[p.id]" /><span class="track"></span>
+              </label>
+              <div class="prov-main">
+                <div class="prov-name">
+                  {{ p.label }}
+                  <code>{{ p.id }}</code>
+                  <span v-if="providers.active.includes(p.id)" class="badge ok">{{ $t('settings.active') }}</span>
+                </div>
+                <div class="prov-desc">{{ p.desc }}</div>
+              </div>
+              <div class="prov-ord">
+                <button class="btn tiny ghost" :disabled="i === 0" @click="moveProvider(p.id, -1)" :data-tip="$t('settings.moveUp')">↑</button>
+                <button class="btn tiny ghost" :disabled="i === providers.available.length - 1" @click="moveProvider(p.id, 1)" :data-tip="$t('settings.moveDown')">↓</button>
+              </div>
+            </div>
+            <p v-if="!providers.available.length" class="muted">{{ $t('settings.noSource') }}</p>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.reqSettings') }}</div>
+          <div class="panel-body">
+            <div class="field-row">
+              <label>{{ $t('settings.timeout') }}</label>
+              <div class="hstack"><input type="number" v-model="cfg.scraper.timeout" style="width:100px" /><span class="muted">{{ $t('settings.timeoutSub') }}</span></div>
+            </div>
+            <div class="field-row">
+              <label>{{ $t('settings.delay') }}</label>
+              <div class="hstack"><input type="number" v-model="cfg.scraper.delay_ms" style="width:100px" /><span class="muted">{{ $t('settings.delaySub') }}</span></div>
+            </div>
+            <div class="field-row">
+              <label>{{ $t('settings.workers') }}</label>
+              <div class="hstack"><input type="number" min="1" max="16" v-model="cfg.scraper.workers" style="width:100px" /><span class="muted">{{ $t('settings.workersSub') }}</span></div>
+            </div>
+            <div class="field-row">
+              <label>{{ $t('settings.proxy') }}</label>
+              <input v-model="cfg.scraper.proxy" placeholder="http://127.0.0.1:7890" />
+            </div>
+            <div class="field-row checkbox">
+              <label>{{ $t('settings.overwrite') }}</label>
+              <label class="toggle"><input type="checkbox" v-model="cfg.scraper.overwrite" /><span class="track"></span></label>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.siteParams') }}</div>
+          <div class="panel-body">
+            <div class="site">
+              <b>AV-Wiki</b>
+              <div class="field"><label>Base URL</label><input v-model="cfg.scraper.avwiki.base_url" placeholder="https://av-wiki.net" /></div>
+              <div class="field"><label>Cookie</label><input v-model="cfg.scraper.avwiki.cookie" :placeholder="$t('settings.cookieLoader')" /></div>
+              <div class="field"><label>Chrome {{ $t('settings.debugPort') }}</label><input v-model="cfg.scraper.chrome_debug_port" type="number" style="width:120px" /><span class="muted">{{ $t('settings.chromePortHint') }}</span></div>
+            </div>
+            <div class="site">
+              <b>JavBus</b>
+              <div class="field"><label>Base URL</label><input v-model="cfg.scraper.javbus.base_url" placeholder="https://www.javbus.com" /></div>
+              <div class="field"><label>Cookie</label><input v-model="cfg.scraper.javbus.cookie" :placeholder="$t('settings.cookieOpt')" /></div>
+            </div>
+            <div class="site">
+              <b>JavDB</b>
+              <div class="field"><label>Base URL</label><input v-model="cfg.scraper.javdb.base_url" placeholder="https://javdb.com" /></div>
+              <div class="field"><label>Cookie</label><input v-model="cfg.scraper.javdb.cookie" :placeholder="$t('settings.cookieOpt2')" /></div>
+            </div>
+
+            <details class="adv">
+              <summary>{{ $t('settings.advJson') }}</summary>
+              <textarea v-model="jsonText" rows="7" spellcheck="false"></textarea>
+            </details>
+            <details class="adv">
+              <summary>{{ $t('settings.advHtml') }}</summary>
+              <textarea v-model="htmlText" rows="7" spellcheck="false"></textarea>
+            </details>
+          </div>
+          <div class="panel-foot">
+            <button class="btn primary" :disabled="saving" @click="saveScraper">{{ $t('settings.srcSave') }}</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.connTest') }}</div>
+          <div class="panel-body">
+            <div class="hstack">
+              <input v-model="testCode" :placeholder="$t('settings.testPh')" style="max-width:280px" />
+              <button class="btn" :disabled="testing" @click="runTest">{{ testing ? $t('settings.testing') : $t('settings.startTest') }}</button>
+            </div>
+            <pre v-if="testOut.lines.length" class="test-out" :class="testOut.cls">{{ testOut.lines.join('\n') }}</pre>
+          </div>
+        </div>
+
+        <!-- ============ 女优资料插件（数据源） ============ -->
+        <div class="panel">
+          <div class="panel-head">
+            {{ $t('settings.wikiTitle') }}
+            <span class="sub">{{ $t('settings.wikiSub') }}</span>
+          </div>
+          <div class="panel-body">
+            <div class="field-row">
+              <label>{{ $t('settings.wikiLang') }}</label>
+              <div class="hstack">
+                <input v-model="cfg.wiki.languages" placeholder="ja,zh" style="width:140px" />
+                <span class="muted sm">{{ $t('settings.wikiLangHint') }}</span>
+              </div>
+            </div>
+            <div class="prov" v-for="p in pluginList" :key="p.id">
+              <label class="toggle">
+                <input type="checkbox" :checked="p.enabled" @change="togglePluginOn(p)" />
+                <span class="track"></span>
+              </label>
+              <div class="prov-main">
+                <div class="prov-name">
+                  {{ p.name }}
+                  <code>{{ p.id }}</code>
+                  <span v-if="p.enabled" class="badge ok">{{ $t('settings.active') }}</span>
+                </div>
+                <div class="prov-desc">{{ p.description }}</div>
+              </div>
+            </div>
+            <p v-if="!pluginList.length" class="muted">{{ $t('settings.noPlugin') }}</p>
+          </div>
+          <div class="panel-foot">
+            <button class="btn primary" :disabled="savingWiki" @click="saveWiki">{{ $t('settings.wikiSave') }}</button>
+          </div>
+        </div>
+      </template>
+
+      <!-- ============ AI 增强 ============ -->
+      <template v-else-if="tab === 'ai'">
+        <div class="panel">
+          <div class="panel-head">
+            {{ $t('settings.aiTitle') }}
+            <span class="sub">{{ $t('settings.aiSub') }}</span>
+          </div>
+          <div class="panel-body">
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" v-model="cfg.ai.enabled" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.aiEnable') }}</span>
+            </div>
+            <div class="field">
+              <label>Base URL</label>
+              <input v-model="cfg.ai.base_url" :placeholder="$t('settings.aiBasePh')" />
+              <span class="hint">{{ $t('settings.aiBaseHint') }}</span>
+            </div>
+            <div class="field">
+              <label>API Key</label>
+              <input v-model="cfg.ai.api_key" type="password" :placeholder="$t('settings.aiKeyPh')" />
+            </div>
+            <div class="field">
+              <label>{{ $t('settings.aiModel') }}</label>
+              <input v-model="cfg.ai.model" :placeholder="$t('settings.aiModelPh')" />
+            </div>
+            <div class="field">
+              <label>{{ $t('settings.aiTemp') }}</label>
+              <input type="number" step="0.1" min="0" max="1" v-model.number="cfg.ai.temperature" style="width:100px" />
+              <span class="muted">{{ $t('settings.aiTempSub') }}</span>
+            </div>
+          </div>
+          <div class="panel-foot">
+            <button class="btn primary" :disabled="saving" @click="save">{{ $t('settings.aiSave') }}</button>
+            <span v-if="aiOk===true" class="ok">{{ $t('settings.aiSaved') }}</span>
+            <span v-else-if="aiOk===false" class="err">{{ $t('settings.aiSaveFail') }}</span>
+          </div>
+        </div>
+      </template>
+
+      <!-- ============ 解析预览 ============ -->
+      <template v-else-if="tab === 'parser'">
+        <div class="panel">
+          <div class="panel-head">
+            {{ $t('settings.parseTitle') }}
+            <span class="sub">{{ $t('settings.parseSub') }}</span>
+          </div>
+          <div class="panel-body">
+            <textarea v-model="parseInput" rows="7" :placeholder="$t('settings.parsePh') + '\nABP-123 中文字幕.mp4\n[JAVBUS]SSIS-456-CD1.mkv'" spellcheck="false"></textarea>
+            <div class="hstack">
+              <button class="btn primary" @click="runParse">{{ $t('settings.parseBtn') }}</button>
+              <span v-if="parseRows.length" class="muted">
+                {{ $t('settings.parseStat', { ok: parseStats.ok, n: parseStats.n, rate: parseStats.rate }) }}
+              </span>
+            </div>
+
+            <table v-if="parseRows.length" class="ptable">
+              <thead><tr><th>{{ $t('settings.code') }}</th><th>{{ $t('settings.rule') }}</th><th>{{ $t('settings.origName') }}</th></tr></thead>
+              <tbody>
+                <tr v-for="(r, i) in parseRows" :key="i">
+                  <td><span class="badge" :class="r.matched ? 'ok' : 'err'">{{ r.matched ? r.code : $t('settings.unmatched') }}</span></td>
+                  <td class="muted">
+                    {{ r.rule || '—' }}
+                    <span v-if="r.part > 1"> · CD{{ r.part }}</span>
+                    <span v-if="r.subtitle"> · {{ $t('detail.subtitle') }}</span>
+                    <span v-if="r.uncensored"> · {{ $t('detail.uncensored') }}</span>
+                  </td>
+                  <td class="pin ellipsis" :title="r.input">{{ r.input }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </template>
+
+      <!-- ============ 常用在线站点 ============ -->
+      <template v-else-if="tab === 'sites'">
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.sites') }}</div>
+          <div class="panel-sub">{{ $t('settings.sitesSub') }}</div>
+          <div class="panel-body">
+            <div class="sites-toolbar">
+              <button class="btn btn-primary" @click="openAddSite">
+                <span class="i">＋</span> {{ $t('settings.sitesAdd') }}
+              </button>
+              <button class="btn" @click="addCommonSites">
+                <span class="i">⚡</span> {{ $t('settings.sitesAddCommon') }}
+              </button>
+            </div>
+
+            <div v-if="!cfg.online_sites.length" class="empty-hint">{{ $t('settings.sitesEmpty') }}</div>
+
+            <ul v-else class="sites-list">
+              <li v-for="(s, i) in cfg.online_sites" :key="s.id" class="sites-item">
+                <label class="switch sm">
+                  <input type="checkbox" v-model="s.enabled" />
+                  <span class="track"></span>
+                </label>
+                <div class="sites-info">
+                  <div class="sites-name">{{ s.name }}</div>
+                  <div class="sites-url">{{ s.url }}</div>
+                </div>
+                <div class="sites-actions">
+                  <button class="btn btn-ghost sm" :title="$t('settings.sitesUp')" @click="moveSite(i, -1)">↑</button>
+                  <button class="btn btn-ghost sm" :title="$t('settings.sitesDown')" @click="moveSite(i, 1)">↓</button>
+                  <button class="btn btn-ghost sm" @click="openEditSite(s)">{{ $t('settings.sitesEdit') }}</button>
+                  <button class="btn btn-ghost sm danger" @click="deleteSite(s)">{{ $t('settings.sitesDelete') }}</button>
+                </div>
+              </li>
+            </ul>
+
+            <div class="form-actions">
+              <button class="btn btn-primary" :disabled="savingSites" @click="saveSites">
+                {{ savingSites ? '…' : $t('settings.sitesSave') }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 新增/编辑弹窗 -->
+        <div v-if="editingSite" class="modal-mask" @click.self="closeSiteEditor">
+          <div class="modal">
+            <div class="modal-head">{{ editingSite === 'new' ? $t('settings.sitesAddTitle') : $t('settings.sitesEditTitle') }}</div>
+            <div class="modal-body">
+              <div class="form-row">
+                <label>{{ $t('settings.sitesName') }}</label>
+                <input v-model="draftSite.name" :placeholder="$t('settings.sitesUrlPh')" />
+              </div>
+              <div class="form-row">
+                <label>{{ $t('settings.sitesUrl') }}</label>
+                <input v-model="draftSite.url" :placeholder="$t('settings.sitesUrlPh')" />
+              </div>
+              <div class="form-hint">{{ $t('settings.sitesUrlHint') }}</div>
+              <div class="form-row inline">
+                <label class="switch sm">
+                  <input type="checkbox" v-model="draftSite.enabled" />
+                  <span class="track"></span>
+                </label>
+                <span>{{ $t('settings.sitesEnabled') }}</span>
+              </div>
+              <div class="preview-box" v-if="draftSite.url.includes('{code}')">
+                <div class="preview-title">{{ $t('settings.sitesPreview') }}</div>
+                <div class="form-row inline">
+                  <label>{{ $t('settings.sitesPreviewDesc', { code: sitesPreviewCode }) }}</label>
+                </div>
+                <a class="preview-link" :href="renderUrl(draftSite, sitesPreviewCode)" target="_blank" rel="noopener">{{ renderUrl(draftSite, sitesPreviewCode) }}</a>
+              </div>
+            </div>
+            <div class="modal-foot">
+              <button class="btn btn-ghost" @click="closeSiteEditor">{{ $t('common.cancel') }}</button>
+              <button class="btn btn-primary" @click="saveSiteEditor">{{ $t('common.save') }}</button>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <!-- ============ 外观 ============ -->
+      <template v-else-if="tab === 'appearance'">
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.themeDisplay') }}</div>
+          <div class="panel-body">
+            <div class="field-row">
+              <label>{{ $t('settings.language') }}</label>
+              <select :value="i18nState.lang" @change="setLang($event.target.value)" style="width:160px">
+                <option v-for="l in LANGUAGES" :key="l.code" :value="l.code">{{ l.label }}</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label>{{ $t('settings.theme') }}</label>
+              <div class="btn-group">
+                <button class="btn tiny" :class="{ active: state.theme === 'dark' }" @click="state.theme = 'dark'">{{ $t('settings.themeDark') }}</button>
+                <button class="btn tiny" :class="{ active: state.theme === 'light' }" @click="state.theme = 'light'">{{ $t('settings.themeLight') }}</button>
+              </div>
+            </div>
+            <div class="field-row">
+              <label>{{ $t('settings.density') }}</label>
+              <div class="btn-group">
+                <button class="btn tiny" :class="{ active: state.density === 'cozy' }" @click="state.density = 'cozy'">{{ $t('settings.densityCozy') }}</button>
+                <button class="btn tiny" :class="{ active: state.density === 'compact' }" @click="state.density = 'compact'">{{ $t('settings.densityCompact') }}</button>
+              </div>
+            </div>
+            <div class="field-row">
+              <label>{{ $t('settings.cardSize') }}</label>
+              <div class="btn-group">
+                <button class="btn tiny" :class="{ active: state.cardSize === 'dense' }" @click="state.cardSize = 'dense'">{{ $t('settings.cardSizeSmall') }}</button>
+                <button class="btn tiny" :class="{ active: state.cardSize === 'normal' }" @click="state.cardSize = 'normal'">{{ $t('settings.cardSizeNormal') }}</button>
+                <button class="btn tiny" :class="{ active: state.cardSize === 'large' }" @click="state.cardSize = 'large'">{{ $t('settings.cardSizeLarge') }}</button>
+              </div>
+            </div>
+            <div class="field-row">
+              <label>{{ $t('settings.pageSize') }}</label>
+              <select v-model.number="state.page_size" style="width:120px">
+                <option :value="30">30</option>
+                <option :value="60">60</option>
+                <option :value="120">120</option>
+                <option :value="240">240</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label>{{ $t('settings.playerMode') }}</label>
+              <div class="btn-group">
+                <button class="btn tiny" :class="{ active: state.playerMode === 'auto' }" @click="state.playerMode = 'auto'" :title="$t('settings.playerModeAutoHint')">{{ $t('settings.playerModeAuto') }}</button>
+                <button class="btn tiny" :class="{ active: state.playerMode === 'web' }" @click="state.playerMode = 'web'">{{ $t('settings.playerModeWeb') }}</button>
+                <button class="btn tiny" :class="{ active: state.playerMode === 'external' }" @click="state.playerMode = 'external'">{{ $t('settings.playerModeExternal') }}</button>
+              </div>
+            </div>
+            <span class="hint">{{ $t('settings.playerModeHint') }}</span>
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" v-model="state.recentOpenPlaylist" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.recentOpenPlaylist') }}</span>
+              <span class="hint">{{ $t('settings.recentOpenPlaylistHint') }}</span>
+            </div>
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" v-model="state.recentAutoPlay" :disabled="!state.recentOpenPlaylist" /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.recentAutoPlay') }}</span>
+              <span class="hint">{{ $t('settings.recentAutoPlayHint') }}</span>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <!-- ============ 远程（访问与远程） ============ -->
+      <template v-else-if="tab === 'remote'">
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.access') }}</div>
+          <div class="panel-body">
+            <div class="field">
+              <label>{{ $t('settings.listenAddr') }}</label>
+              <span class="mono">{{ serverInfo.host }}:{{ serverInfo.port }}</span>
+              <span class="muted">{{ serverInfo.host === '0.0.0.0' ? $t('settings.lanOn') : $t('settings.lanOff') }}</span>
+            </div>
+            <div class="field col">
+              <label>{{ $t('settings.accessToken') }}</label>
+              <div class="tok-row">
+                <input class="inp mono" v-model="tokInput" :type="showTok ? 'text' : 'password'" :placeholder="$t('settings.tokenPh')" @keyup.enter="saveToken" />
+                <button class="btn tiny ghost" @click="showTok = !showTok">{{ showTok ? '🙈' : '👁' }}</button>
+                <button class="btn tiny ghost" @click="copyTok" :disabled="!serverInfo.access_token">{{ $t('settings.copy') }}</button>
+                <button class="btn tiny" :disabled="savingTok" @click="saveToken">{{ savingTok ? $t('settings.saving') : $t('settings.saveFeed') }}</button>
+                <button class="btn tiny ghost" @click="doResetToken" :title="$t('settings.resetToken')">🔄</button>
+              </div>
+              <span class="muted">{{ $t('settings.tokenHint') }}</span>
+            </div>
+            <div class="fw-tip" v-if="lanUrls.length">
+              <div class="fw-tip-title">⚠️ {{ $t('settings.fwTitle') }}</div>
+              <div class="fw-tip-body">{{ $t('settings.fwBody') }}</div>
+              <code class="fw-cmd mono">netsh advfirewall firewall add rule name="AVM" dir=in action=allow protocol=TCP localport={{ serverInfo.port }} profile=any edge=yes</code>
+            </div>
+            <div class="field col lan-share" v-if="lanUrls.length">
+              <label>{{ $t('settings.lanAccess') }}</label>
+              <div class="lan-share-body">
+                <div class="qr-wrap">
+                  <img class="qr-img" :src="qrUrl" alt="QR" />
+                  <div class="muted sm center">{{ $t('settings.scanHint') }}</div>
+                </div>
+                <div class="lan-urls">
+                  <div
+                    v-for="u in lanUrls"
+                    :key="u"
+                    class="url-row"
+                    :class="{ active: qrAddr === u }"
+                    @click="qrAddr = u"
+                  >
+                    <code class="mono url">{{ u }}</code>
+                    <button class="btn tiny ghost" @click.stop="copyText(u)">{{ $t('settings.copy') }}</button>
+                  </div>
+                  <span class="muted sm">{{ $t('settings.tapToQr') }}</span>
+                </div>
+              </div>
+            </div>
+            <div class="field">
+              <label class="toggle">
+                <input type="checkbox" checked disabled /><span class="track"></span>
+              </label>
+              <span>{{ $t('settings.requireToken') }}</span>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <!-- ============ 关于 ============ -->
+      <template v-else>
+        <!-- 主视觉：品牌 + 版本 + 操作 -->
+        <div class="about-hero">
+          <img class="about-logo" :src="logoUrl" :alt="$t('settings.brand')" />
+          <div class="about-brand">{{ $t('settings.brand') }}</div>
+          <div class="about-sub">{{ $t('settings.aboutSub') }}</div>
+          <div class="about-ver">
+            <span class="about-ver-tag">{{ $t('settings.curVersion') }}</span>
+            <span class="about-ver-num mono">{{ appVersion || '—' }}</span>
+            <span class="about-build muted">{{ buildDate || '' }}</span>
+          </div>
+          <div class="about-actions">
+            <a class="btn ghost" :href="repoUrl" target="_blank" rel="noopener">{{ $t('settings.homepage') }}</a>
+          </div>
+          <p class="about-local muted">{{ $t('settings.aboutLocal') }}</p>
+        </div>
+
+        <!-- 次：数据管理 -->
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.dataMgmt') }}</div>
+          <div class="panel-body">
+            <div class="sub-block">
+              <div class="sub-title">{{ $t('settings.exportData') }}</div>
+              <p class="muted">{{ $t('settings.exportCsvDesc') }}</p>
+              <a class="btn tiny" :href="csvUrl()" target="_blank">{{ $t('settings.exportCsv') }}</a>
+            </div>
+            <div class="sub-block">
+              <div class="sub-title">{{ $t('settings.backupMig') }}</div>
+              <p class="muted">{{ $t('settings.backupMigDesc') }}</p>
+              <ul class="tips">
+                <li><b>{{ $t('settings.tipUpgrade').split('：')[0] }}</b>：{{ $t('settings.tipUpgrade').split('：').slice(1).join('：') }}</li>
+                <li><b>{{ $t('settings.tipMove').split('：')[0] }}</b>：{{ $t('settings.tipMove').split('：').slice(1).join('：') }}</li>
+                <li><b>{{ $t('settings.tipCustom').split('：')[0] }}</b>：{{ $t('settings.tipCustom').split('：').slice(1).join('：') }}</li>
+                <li><b>{{ $t('settings.tipCsv').split('：')[0] }}</b>：{{ $t('settings.tipCsv').split('：').slice(1).join('：') }}</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <!-- 次：快捷键 -->
+        <div class="panel">
+          <div class="panel-head">{{ $t('settings.shortcuts') }}</div>
+          <div class="panel-body">
+            <div class="kbd-list">
+              <div class="kb"><kbd>Ctrl</kbd>+<kbd>K</kbd> 或 <kbd>/</kbd><span>{{ $t('settings.focusSearch') }}</span></div>
+              <div class="kb"><kbd>Esc</kbd><span>{{ $t('settings.closeModal') }}</span></div>
+              <div class="kb"><kbd>←</kbd> <kbd>→</kbd><span>{{ $t('settings.swipeSkip') }}</span></div>
+              <div class="kb"><kbd>1</kbd>–<kbd>5</kbd><span>{{ $t('settings.swipeRate') }}</span></div>
+              <div class="kb"><kbd>F</kbd> / <kbd>Z</kbd><span>{{ $t('settings.swipeFav') }}</span></div>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
+
+    <!-- 目录浏览器 -->
+    <Teleport to="body">
+      <div v-if="browser.open" class="modal-mask" @click.self="browser.open = false">
+        <div class="modal">
+          <div class="modal-head">{{ $t('settings.selectDir') }}</div>
+          <div class="modal-body">
+            <div class="bc">
+              <button class="btn tiny ghost" @click="browse('')">{{ $t('settings.rootDir') }}</button>
+              <code class="bc-path">{{ browser.path || '/' }}</code>
+            </div>
+            <ul class="dir-list">
+              <li v-for="d in browser.dirs" :key="d.path" @click="browse(d.path)">
+                <span>📁</span><span class="ellipsis">{{ d.name }}</span>
+              </li>
+              <li v-if="!browser.dirs.length" class="muted nohover">{{ $t('settings.noSubDir') }}</li>
+            </ul>
+          </div>
+          <div class="modal-foot">
+            <button class="btn" @click="browser.open = false">{{ $t('common.cancel') }}</button>
+            <button class="btn primary" :disabled="!browser.path" @click="pickDir">{{ $t('settings.chooseCurrentDir') }}</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+  </section>
+</template>
+
+<style scoped>
+.st-tabs { border-bottom: none; }
+/* 居中 + 舒适最大宽度 + 充足底部留白 */
+.view-body {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: var(--sp-5) var(--sp-6) var(--sp-10);
+  display: block;
+}
+.view-body .panel { margin-bottom: var(--sp-5); }
+.view-body .panel:last-child { margin-bottom: 0; }
+
+.path-list { display: flex; flex-direction: column; gap: var(--sp-1); }
+.path-list li {
+  display: flex; align-items: center; gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  background: var(--c-surface-2);
+}
+.pp { flex: 1; min-width: 0; font-family: 'JetBrains Mono', monospace; font-size: var(--fs-sm); }
+
+.prov {
+  display: flex; align-items: center; gap: var(--sp-3);
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--c-surface-2);
+}
+.prov-main { flex: 1; min-width: 0; }
+.prov-name { display: flex; align-items: center; gap: var(--sp-2); font-weight: 500; }
+.prov-name code { font-size: var(--fs-xs); color: var(--c-text-3); }
+.prov-desc { font-size: var(--fs-sm); color: var(--c-text-3); margin-top: 2px; }
+.prov-ord { display: flex; gap: 2px; }
+
+.site {
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--c-surface-2);
+  display: flex; flex-direction: column; gap: var(--sp-2);
+}
+.site > b { font-size: var(--fs-md); }
+
+.adv summary { cursor: pointer; font-size: var(--fs-md); color: var(--c-text-2); padding: var(--sp-1) 0; }
+.adv summary:hover { color: var(--c-text); }
+.adv textarea { margin-top: var(--sp-2); font-family: 'JetBrains Mono', monospace; font-size: var(--fs-sm); }
+
+.ver-check { margin-top: var(--sp-4); padding-top: var(--sp-4); border-top: 1px dashed var(--c-border, #2a2a2a); }
+.ver-row { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
+.ver-now { font-size: var(--fs-sm); color: var(--c-text-2); }
+.ver-now b { color: var(--c-text); }
+.ver-msg { margin-top: var(--sp-2); font-size: var(--fs-sm); }
+.ver-msg.upd { color: var(--c-warn, #ffb454); }
+.ver-msg.ok { color: var(--c-ok, #4caf50); }
+.ver-dl { margin-left: var(--sp-2); color: var(--c-accent, #5b9dff); text-decoration: underline; }
+.ver-notes { margin-top: var(--sp-1); color: var(--c-text-3); white-space: pre-wrap; line-height: 1.5; }
+
+.test-out {
+  margin: 0;
+  padding: var(--sp-3);
+  border-radius: var(--r-md);
+  background: var(--c-bg-sunken);
+  border: 1px solid var(--c-line);
+  font-size: var(--fs-sm);
+  line-height: 1.7;
+  white-space: pre-wrap;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.test-out.ok  { border-color: var(--c-ok); }
+.test-out.err { border-color: var(--c-err); }
+
+.ptable { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
+.ptable th, .ptable td { text-align: left; padding: var(--sp-2); border-bottom: 1px solid var(--c-line); }
+.ptable th { color: var(--c-text-3); font-weight: 500; }
+.ptable .pin { max-width: 340px; font-family: 'JetBrains Mono', monospace; font-size: var(--fs-xs); }
+
+.bc { display: flex; align-items: center; gap: var(--sp-2); }
+.bc-path { font-size: var(--fs-sm); color: var(--c-text-2); overflow: hidden; text-overflow: ellipsis; }
+.dir-list { max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+.dir-list li {
+  display: flex; align-items: center; gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  font-size: var(--fs-md);
+}
+.dir-list li:hover:not(.nohover) { background: var(--c-surface-3); }
+.dir-list li.nohover { cursor: default; }
+
+.kbd-list { margin-top: var(--sp-3); }
+.kb { display: flex; align-items: center; gap: var(--sp-2); padding: 3px 0; font-size: var(--fs-sm); }
+.kb span { color: var(--c-text-3); margin-left: var(--sp-2); }
+.tips { margin: 0; padding-left: 1.2em; line-height: 1.7; }
+.tips li { margin: 4px 0; font-size: var(--fs-sm); color: var(--c-text-2); }
+.tips b { color: var(--c-text); }
+kbd {
+  padding: 1px 6px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--c-line-strong);
+  background: var(--c-surface-2);
+  font-size: var(--fs-xs);
+}
+
+/* ---- 关于页：主视觉（与 .panel 卡片风格一致） ---- */
+.about-hero {
+  padding: var(--sp-5);
+  border-radius: var(--r-lg);
+  background: var(--c-surface);
+  border: 1px solid var(--c-line);
+  margin-bottom: var(--sp-4);
+}
+.about-logo {
+  width: 112px; height: 112px;   /* 正方形 logo */
+  display: block;
+  margin-bottom: var(--sp-3);
+  border-radius: var(--r-lg);
+  box-shadow: 0 8px 22px rgba(224, 53, 90, .28);
+}
+.about-brand { font-size: 1.9rem; font-weight: 700; letter-spacing: .02em; }
+.about-sub { margin-top: var(--sp-1); color: var(--c-text-2); font-size: var(--fs-md); }
+.about-ver { margin-top: var(--sp-4); display: flex; align-items: baseline; gap: var(--sp-2); flex-wrap: wrap; }
+.about-build { font-size: var(--fs-sm); color: var(--c-text-3); }
+.about-ver-tag { font-size: var(--fs-sm); color: var(--c-text-3); }
+.about-ver-num { font-size: 1.4rem; font-weight: 700; color: var(--c-accent, #5b9dff); }
+.about-actions { margin-top: var(--sp-4); display: flex; gap: var(--sp-2); flex-wrap: wrap; }
+.about-local { margin-top: var(--sp-4); font-size: var(--fs-sm); }
+
+/* ---- 关于页：次区块 ---- */
+.sub-block { padding: var(--sp-3) 0; border-bottom: 1px solid var(--c-line); }
+.sub-block:first-child { padding-top: 0; }
+.sub-block:last-child { padding-bottom: 0; border-bottom: none; }
+.sub-title { font-weight: 600; margin-bottom: var(--sp-1); }
+.sub-block .btn.tiny { margin-top: var(--sp-1); }
+
+/* ---- 远程：防火墙提示 ---- */
+.fw-tip {
+  margin-bottom: var(--sp-4);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--c-warn-line, #6b5320);
+  background: var(--c-warn-soft, rgba(255,180,84,.10));
+  border-radius: var(--r-md);
+}
+.fw-tip-title { font-weight: 700; color: var(--c-warn, #ffb454); margin-bottom: var(--sp-1); }
+.fw-tip-body { font-size: var(--fs-sm); color: var(--c-text-2); line-height: 1.6; }
+.fw-cmd {
+  display: block;
+  margin-top: var(--sp-2);
+  padding: var(--sp-2);
+  background: var(--c-surface-2);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-xs);
+  color: var(--c-text);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* ---- 常用在线站点 ---- */
+.sites-toolbar { margin-bottom: var(--sp-3); }
+.sites-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
+.sites-item {
+  display: flex; align-items: center; gap: var(--sp-3);
+  padding: var(--sp-3); border: 1px solid var(--c-line); border-radius: var(--r-lg);
+  background: var(--c-surface);
+}
+.sites-item .sites-info { flex: 1; min-width: 0; }
+.sites-name { font-weight: 600; }
+.sites-url { font-size: var(--fs-sm); color: var(--c-text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sites-actions { display: flex; gap: var(--sp-2); flex-shrink: 0; }
+.btn.sm { padding: 4px 10px; font-size: var(--fs-sm); }
+.btn.ghost { background: transparent; border-color: var(--c-line); color: var(--c-text-2); }
+.btn.ghost:hover { color: var(--c-text-1); border-color: var(--c-text-3); }
+.btn.ghost.danger:hover { color: #e6355a; border-color: #e6355a; }
+.empty-hint { color: var(--c-text-3); padding: var(--sp-4) 0; }
+.form-actions { margin-top: var(--sp-4); }
+/* switch 开关（小号） */
+.switch { position: relative; display: inline-flex; align-items: center; cursor: pointer; }
+.switch.sm { --w: 34px; --h: 18px; }
+.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.switch .track {
+  width: var(--w); height: var(--h); border-radius: 999px; background: var(--c-line);
+  transition: background .15s; position: relative; flex: none;
+}
+.switch .track::after {
+  content: ''; position: absolute; top: 2px; left: 2px; width: calc(var(--h) - 4px); height: calc(var(--h) - 4px);
+  border-radius: 50%; background: #fff; transition: transform .15s;
+}
+.switch input:checked + .track { background: var(--c-primary); }
+.switch input:checked + .track::after { transform: translateX(calc(var(--w) - var(--h))); }
+/* modal 弹窗 */
+.modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 200; }
+.modal { width: min(460px, 92vw); background: var(--c-bg-pop); border: 1px solid var(--c-line); border-radius: var(--r-lg); box-shadow: 0 18px 50px rgba(0,0,0,.35); overflow: hidden; }
+.modal-head { padding: var(--sp-4) var(--sp-4) 0; font-size: 1.05rem; font-weight: 700; }
+.modal-body { padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+.modal-foot { padding: var(--sp-3) var(--sp-4); display: flex; justify-content: flex-end; gap: var(--sp-2); border-top: 1px solid var(--c-line); }
+.form-row { display: flex; flex-direction: column; gap: 6px; }
+.form-row > label { font-size: var(--fs-sm); color: var(--c-text-2); }
+.form-row input { padding: 8px 10px; border-radius: var(--r-md); border: 1px solid var(--c-line); background: var(--c-bg-input); color: var(--c-text-1); }
+.form-row.inline { flex-direction: row; align-items: center; gap: 8px; }
+.form-hint { font-size: var(--fs-sm); color: var(--c-text-3); }
+.preview-box { padding: var(--sp-3); border: 1px dashed var(--c-line); border-radius: var(--r-md); background: var(--c-surface); }
+.preview-title { font-size: var(--fs-sm); color: var(--c-text-2); margin-bottom: 6px; }
+.preview-link { color: var(--c-primary); word-break: break-all; font-size: var(--fs-sm); }
+</style>

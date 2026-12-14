@@ -1,0 +1,1175 @@
+using System;
+using System.Collections.Generic;
+using Oculus.Interaction;
+using Oculus.Interaction.Surfaces;
+using UnityEngine;
+using UnityEngine.UI;
+using UnityEngine.Events;
+using TMPro;
+using static ABPlayer.CatalogWidgets;
+
+namespace ABPlayer
+{
+    public class PanoModeController : UnityEngine.MonoBehaviour
+    {
+        public UnityEngine.GameObject leftControllerVisual;
+        public UnityEngine.GameObject rightControllerVisual;
+        public UnityEngine.GameObject panoModeParentUI;
+        public UnityEngine.GameObject flatModeParentUI;
+        public UnityEngine.GameObject loadingParentUI;
+        public UnityEngine.Transform centerEyeAnchor;
+        public UnityEngine.UI.Button backButton;
+        public UnityEngine.UI.Button playButton;
+        public UnityEngine.UI.Slider videoProgressSlider;
+        public TMPro.TextMeshProUGUI videoTitle;
+        public TMPro.TextMeshProUGUI currentTimeText;
+        public TMPro.TextMeshProUGUI totalDurationText;
+        public UnityEngine.UI.Image playButtonImage;
+        public UnityEngine.Sprite play_fill;
+        public UnityEngine.Sprite pause_fill;
+        public UnityEngine.Transform panoModeButtonTransform;
+        public UnityEngine.UI.Button enterPanoModeButton;
+        public TMPro.TextMeshProUGUI usernameText;
+        public ABPlayer.TopBarPanelView topBarPanelView;
+        public TMPro.TMP_Dropdown bitrateDropdown;
+        public UnityEngine.GameObject loadingicon;
+        public bool enableDebugAdjustment;
+        public float rotationAdjustSpeed;
+        public float positionAdjustSpeed;
+        public long totalDurationOfCurrentVideo;
+
+        [System.NonSerialized] public bool isDraggingSlider;
+        private MyVulkanSurfacePlugin _vulkanPlugin;
+        private ABPlayer.VideoPlayerManager _playerManager;
+        readonly Tween panelFade = new();
+        readonly ABPlayer.LoadingIconDelay loading = new();
+        CanvasGroup group;
+        RayInteractable surface;
+        ABPlayer.Interaction.InputDetector detector;
+        bool inPano, shown, pressedOnUI, savedLeft, savedRight;
+        float flatDistance, progressTarget, velocity;
+        Vector3 flatScale;
+        bool preserveFreePose;
+        string lastFeedUuid;
+        IDisposable playing, feedSub;
+
+        // Synchronized roll-free UI anchor frame locked 1:1 to the 180/360 dome.
+        Vector3 chromeAnchorPosition;
+        Quaternion chromeOrientation = Quaternion.identity;
+        Quaternion lastSyncedDomeRotation = Quaternion.identity;
+
+        // Unified Format, Tone, Subtitle, Danmaku & Multi-part segment controls on panoModeParentUI.
+        Button panoFormatButton, panoToneButton, panoSubtitleButton, panoDanmakuButton;
+        TMP_Text panoFormatLabel;
+        RectTransform partSwitcherRoot;
+        Button partPrevButton, partNextButton, partPopupButton;
+        TMP_Text partLabelText;
+        float baseVideoTitleRightOffset = float.NaN;
+        float lastPanoCapFeedbackAt = -10f;
+
+        // Lightweight Pano Toast strip (Underlay -4, captureLayer 16) visible even when controls are hidden.
+        GameObject panoToastRoot;
+        TMP_Text panoToastText;
+        CanvasGroup panoToastGroup;
+        readonly Tween panoToastFade = new();
+        float panoToastUntil;
+
+        // Translucent bottom rotation grab bar (Quest-safe Underlay -4, captureLayer 12).
+        GameObject panoGrabBarRoot;
+        CanvasGroup grabBarCanvasGroup;
+        RayInteractable grabBarInteractable;
+        Image grabBarPillImage;
+        TMP_Text grabBarCaption;
+        RayInteractor grabBarInteractor;
+        bool grabBarHovered, grabBarDragging;
+        Vector3 lastGrabRay;
+
+        // Empty-space Grip drag (left or right HandTrigger).
+        int activeGripHand; // 0 = none, 1 = left, 2 = right
+        Vector3 lastGripRay;
+
+        const float ChromeDistance = 1.70f;
+        const float ChromeDrop = 0.56f;
+        const float GrabBarDropBelowPanel = 0.222f;
+        const float LoadingDistance = 1.75f;
+        const float LoadingDrop = 0.16f;
+
+        public bool ControlsVisible => inPano && shown;
+        public bool IsDraggingPanorama => inPano && (grabBarDragging || activeGripHand != 0);
+
+        void Update()
+        {
+            if (!inPano) return;
+            if (loadingicon && _vulkanPlugin)
+            {
+                bool showLoad = _playerManager ? _playerManager.IsLoadingVisual : (_vulkanPlugin.IsLoading || _vulkanPlugin.resumeTransitionActive);
+                loading.SetLoading(loadingicon, showLoad);
+            }
+            if (!isDraggingSlider && videoProgressSlider)
+                videoProgressSlider.SetValueWithoutNotify(Mathf.SmoothDamp(videoProgressSlider.value, progressTarget, ref velocity, .2f));
+            UpdateGrabBarDrag();
+            UpdateGripDrag();
+            SyncPanoButtonStates();
+            UpdatePanoToast();
+        }
+
+        void OnDisable() => CancelSliderInteraction();
+
+        void OnDestroy()
+        {
+            playing?.Dispose();
+            feedSub?.Dispose();
+            if (_vulkanPlugin)
+            {
+                _vulkanPlugin.FormatChanged -= RefreshPanoFormatLabel;
+                _vulkanPlugin.PanoramaOrientationChanged -= OnPanoramaOrientationChanged;
+            }
+            if (_playerManager) _playerManager.PartsChanged -= RefreshPartSwitcher;
+            if (OVRManager.display != null) OVRManager.display.RecenteredPose -= Realign;
+            if (grabBarInteractable) grabBarInteractable.WhenStateChanged -= OnGrabBarStateChanged;
+            if (panoGrabBarRoot) Destroy(panoGrabBarRoot);
+            if (panoToastRoot) Destroy(panoToastRoot);
+            if (!detector) return;
+            detector.OnPinchClick.RemoveListener(OnClickOutside);
+            detector.OnControllerAButtonPressed.RemoveListener(TogglePanoControls);
+            detector.OnPinchStart.RemoveListener(RememberTarget);
+        }
+
+        private void Awake()
+        {
+            _vulkanPlugin = UnityEngine.Object.FindFirstObjectByType<MyVulkanSurfacePlugin>(FindObjectsInactive.Include);
+            if (leftControllerVisual) leftControllerVisual.SetActive(false);
+            if (rightControllerVisual) rightControllerVisual.SetActive(false);
+        }
+
+        private void Start()
+        {
+            detector = ABPlayer.Interaction.CommonData.GetInputDetector();
+            _playerManager = ABPlayer.PlayerApp.GetVideoPlayerManager();
+            if (!topBarPanelView) topBarPanelView = FindFirstObjectByType<ABPlayer.TopBarPanelView>(FindObjectsInactive.Include);
+            var appModel = ABPlayer.PlayerApp.GetAppModel();
+            if (appModel != null) feedSub = appModel.CurrentFeed.Subscribe(UpdateFeedInfo);
+            if (detector)
+            {
+                detector.OnPinchStart.AddListener(RememberTarget);
+                detector.OnPinchClick.AddListener(OnClickOutside);
+                detector.OnControllerAButtonPressed.AddListener(TogglePanoControls);
+            }
+            if (OVRManager.display != null) OVRManager.display.RecenteredPose += Realign;
+            if (panoModeParentUI)
+            {
+                ApplyUnifiedPanoFrostedGlass();
+                group = panoModeParentUI.GetComponent<CanvasGroup>();
+                surface = panoModeParentUI.GetComponent<RayInteractable>();
+            }
+            if (_vulkanPlugin)
+            {
+                playing = _vulkanPlugin.IsPlaying.Subscribe(active =>
+                {
+                    if (playButtonImage) playButtonImage.sprite = active ? pause_fill : play_fill;
+                });
+                _vulkanPlugin.FormatChanged += RefreshPanoFormatLabel;
+                _vulkanPlugin.PanoramaOrientationChanged += OnPanoramaOrientationChanged;
+            }
+            if (_playerManager) _playerManager.PartsChanged += RefreshPartSwitcher;
+            if (videoProgressSlider) videoProgressSlider.onValueChanged.AddListener(value =>
+            {
+                if (_vulkanPlugin && _vulkanPlugin.HasPartialSeekCap && value > _vulkanPlugin.MaxSeekProgress)
+                {
+                    value = _vulkanPlugin.MaxSeekProgress;
+                    videoProgressSlider.SetValueWithoutNotify(value);
+                    if (Time.unscaledTime - lastPanoCapFeedbackAt > 1.8f)
+                    {
+                        lastPanoCapFeedbackAt = Time.unscaledTime;
+                        ShowToast("3D 转换中，仅支持回拖已转进度（切 2D 可快进）", 2.0f);
+                    }
+                }
+                progressTarget = value;
+                if (isDraggingSlider && currentTimeText) currentTimeText.text = VideoProgressController.FormatTimeMs((long)(value * totalDurationOfCurrentVideo));
+            });
+            if (bitrateDropdown)
+            {
+                InstallUnifiedPanoFormatButton();
+            }
+            EnsurePanoGrabBar();
+            LocalizeEnterPanoButton();
+            if (enterPanoModeButton != null)
+                enterPanoModeButton.onClick.AddListener(EnterPanoMode);
+            if (backButton != null)
+                backButton.onClick.AddListener(() =>
+                {
+                    var top = ResolveTopBar();
+                    if (top && top.CloseAdjustment()) return;
+                    var vm = ABPlayer.PlayerApp.GetViewModel();
+                    if (vm != null && vm.NavigateBack()) return;
+                    ExitPanoMode();
+                });
+            if (playButton != null)
+                playButton.onClick.AddListener(OnPlayButtonClick);
+            RefreshPartSwitcher();
+        }
+
+        void ApplyUnifiedPanoFrostedGlass()
+        {
+            if (!panoModeParentUI || panoModeParentUI.GetComponent<PassthroughFrostedPanel>()) return;
+            var sharedUi = FloatingOverlayHost.ResolveSharedUiParent(CatalogHomeView.Instance, ResolveTopBar());
+            var sharedBg = sharedUi ? sharedUi.Find("SharedBackgroundPanel") : null;
+            var original = sharedBg ? sharedBg.GetComponent<PassthroughFrostedPanel>() : null;
+            if (!original || !original.frostedMaterialTemplate) return;
+
+            var canvas = panoModeParentUI.GetComponentInChildren<Canvas>(true);
+            if (!canvas || canvas.transform.childCount == 0) return;
+            if (!canvas.transform.GetChild(0).TryGetComponent<Image>(out var bgImage)) return;
+
+            var style = ABPlayer.CatalogAppearance.Active;
+            var baseImage = original.GetComponentInChildren<Image>(true);
+            bool wasActive = panoModeParentUI.activeSelf;
+            if (wasActive) panoModeParentUI.SetActive(false);
+
+            // MetaPassthroughFrostedUI computes procedural SDF rounded corners, glass rim, and passthrough
+            // sampling directly from linear 0..1 UVs: Unity UI requires a non-null sprite with Simple
+            // (non-9-sliced) type so Image.GenerateSimpleSprite emits full 0..1 UVs instead of Vector4.zero.
+            var glassSprite = baseImage && baseImage.sprite ? baseImage.sprite : (style ? style.panelSprite : null);
+            if (glassSprite) bgImage.sprite = glassSprite;
+            bgImage.type = Image.Type.Simple;
+            bgImage.color = baseImage ? baseImage.color : new Color(0.96f, 0.96f, 0.96f, 1f);
+
+            var glass = panoModeParentUI.AddComponent<PassthroughFrostedPanel>();
+            glass.frostedMaterialTemplate = original.frostedMaterialTemplate;
+            glass.gaussianBlurMaterialTemplate = original.gaussianBlurMaterialTemplate;
+            glass.windowHistoryMaterialTemplate = original.windowHistoryMaterialTemplate;
+            glass.gaussianBlurSigmaPixels = original.gaussianBlurSigmaPixels;
+
+            if (wasActive) panoModeParentUI.SetActive(true);
+        }
+
+        ABPlayer.TopBarPanelView ResolveTopBar() =>
+            topBarPanelView ? topBarPanelView : (topBarPanelView = FindFirstObjectByType<ABPlayer.TopBarPanelView>(FindObjectsInactive.Include));
+
+        void InstallUnifiedPanoFormatButton()
+        {
+            if (panoFormatButton || !bitrateDropdown) return;
+            var style = ABPlayer.CatalogAppearance.Active;
+            if (!style) return;
+            var slot = (RectTransform)bitrateDropdown.transform;
+            var parent = slot.parent as RectTransform;
+            if (!parent) return;
+            bitrateDropdown.gameObject.SetActive(false);
+
+            panoFormatButton = PillButton(parent, "格式 · VR180", () =>
+            {
+                ResolveTopBar()?.ToggleFormatPopup(panoModeParentUI ? panoModeParentUI.transform : null, placeAbove: true);
+            }, style, false, false, 18f);
+            panoFormatButton.name = "全景格式";
+            var rect = (RectTransform)panoFormatButton.transform;
+            rect.anchorMin = new Vector2(1f, 0.5f);
+            rect.anchorMax = new Vector2(1f, 0.5f);
+            rect.pivot = new Vector2(0.5f, 0.5f);
+            rect.anchoredPosition = new Vector2(-128f, slot.anchoredPosition.y);
+            rect.sizeDelta = new Vector2(172f, Mathf.Max(46f, slot.sizeDelta.y));
+            panoFormatLabel = panoFormatButton.GetComponentInChildren<TMP_Text>(true);
+
+            panoSubtitleButton = PillButton(parent, "字幕", () =>
+            {
+                ResolveTopBar()?.ToggleSubtitlePopup(panoModeParentUI ? panoModeParentUI.transform : null, placeAbove: true);
+            }, style, false, false, 17f);
+            panoSubtitleButton.name = "全景字幕";
+            var subRect = (RectTransform)panoSubtitleButton.transform;
+            subRect.anchorMin = new Vector2(1f, 0.5f);
+            subRect.anchorMax = new Vector2(1f, 0.5f);
+            subRect.pivot = new Vector2(0.5f, 0.5f);
+            subRect.anchoredPosition = new Vector2(-264f, slot.anchoredPosition.y);
+            subRect.sizeDelta = new Vector2(84f, Mathf.Max(46f, slot.sizeDelta.y));
+
+            panoToneButton = PillButton(parent, "画质·色调", () =>
+            {
+                ResolveTopBar()?.ToggleTonePopup(panoModeParentUI ? panoModeParentUI.transform : null, placeAbove: true);
+            }, style, false, false, 16.5f);
+            panoToneButton.name = "全景色调";
+            var toneRect = (RectTransform)panoToneButton.transform;
+            toneRect.anchorMin = new Vector2(1f, 0.5f);
+            toneRect.anchorMax = new Vector2(1f, 0.5f);
+            toneRect.pivot = new Vector2(0.5f, 0.5f);
+            toneRect.anchoredPosition = new Vector2(-368f, slot.anchoredPosition.y);
+            toneRect.sizeDelta = new Vector2(108f, Mathf.Max(46f, slot.sizeDelta.y));
+
+            panoDanmakuButton = PillButton(parent, "弹幕", () =>
+            {
+                ResolveTopBar()?.ToggleDanmakuPopup(panoModeParentUI ? panoModeParentUI.transform : null, placeAbove: true);
+            }, style, false, false, 17f);
+            panoDanmakuButton.name = "全景弹幕";
+            var dmRect = (RectTransform)panoDanmakuButton.transform;
+            dmRect.anchorMin = new Vector2(1f, 0.5f);
+            dmRect.anchorMax = new Vector2(1f, 0.5f);
+            dmRect.pivot = new Vector2(0.5f, 0.5f);
+            dmRect.anchoredPosition = new Vector2(-472f, slot.anchoredPosition.y);
+            dmRect.sizeDelta = new Vector2(84f, Mathf.Max(46f, slot.sizeDelta.y));
+
+            // Multi-part segment switcher placed cleanly to the left of the danmaku pill (active only when PartCount > 1).
+            partSwitcherRoot = Rect(parent, "全景分段切换");
+            partSwitcherRoot.anchorMin = new Vector2(1f, 0.5f);
+            partSwitcherRoot.anchorMax = new Vector2(1f, 0.5f);
+            partSwitcherRoot.pivot = new Vector2(0.5f, 0.5f);
+            partSwitcherRoot.anchoredPosition = new Vector2(-658f, slot.anchoredPosition.y);
+            partSwitcherRoot.sizeDelta = new Vector2(264f, 46f);
+
+            partPrevButton = PillButton(partSwitcherRoot, "◀", () => StepPart(-1), style, false, false, 16f);
+            partPrevButton.name = "上一段";
+            var prevRect = (RectTransform)partPrevButton.transform;
+            prevRect.anchorMin = prevRect.anchorMax = prevRect.pivot = new Vector2(0f, 0.5f);
+            prevRect.anchoredPosition = new Vector2(0f, 0f);
+            prevRect.sizeDelta = new Vector2(44f, 44f);
+
+            partPopupButton = PillButton(partSwitcherRoot, "分段 1/1", () =>
+            {
+                ABPlayer.Haptics.Click();
+                ResolveTopBar()?.TogglePartsPopup(panoModeParentUI ? panoModeParentUI.transform : null, placeAbove: true);
+            }, style, false, false, 15.5f);
+            partPopupButton.name = "分段标签";
+            var labelBox = (RectTransform)partPopupButton.transform;
+            labelBox.anchorMin = labelBox.anchorMax = labelBox.pivot = new Vector2(0.5f, 0.5f);
+            labelBox.anchoredPosition = Vector2.zero;
+            labelBox.sizeDelta = new Vector2(164f, 44f);
+            partLabelText = partPopupButton.GetComponentInChildren<TMP_Text>(true);
+            if (partLabelText) partLabelText.fontStyle = FontStyles.Bold;
+
+            partNextButton = PillButton(partSwitcherRoot, "▶", () => StepPart(1), style, false, false, 16f);
+            partNextButton.name = "下一段";
+            var nextRect = (RectTransform)partNextButton.transform;
+            nextRect.anchorMin = nextRect.anchorMax = nextRect.pivot = new Vector2(1f, 0.5f);
+            nextRect.anchoredPosition = new Vector2(0f, 0f);
+            nextRect.sizeDelta = new Vector2(44f, 44f);
+
+            partSwitcherRoot.gameObject.SetActive(false);
+            RefreshPanoFormatLabel();
+            RefreshPartSwitcher();
+        }
+
+        void StepPart(int delta)
+        {
+            var mgr = _playerManager ? _playerManager : ABPlayer.PlayerApp.GetVideoPlayerManager();
+            if (!mgr || mgr.PartCount <= 1) return;
+            int cur = Mathf.Max(0, mgr.SelectedPartIndex);
+            int next = Mathf.Clamp(cur + delta, 0, mgr.PartCount - 1);
+            if (next == cur) return;
+            ABPlayer.Haptics.Click();
+            mgr.SwitchPart(next);
+            RefreshPartSwitcher();
+        }
+
+        void RefreshPartSwitcher()
+        {
+            if (!partSwitcherRoot) return;
+            var mgr = _playerManager ? _playerManager : ABPlayer.PlayerApp.GetVideoPlayerManager();
+            int count = mgr ? mgr.PartCount : 0;
+            bool multiPart = count > 1;
+            if (partSwitcherRoot.gameObject.activeSelf != multiPart)
+                partSwitcherRoot.gameObject.SetActive(multiPart);
+            if (videoTitle)
+            {
+                var tr = videoTitle.rectTransform;
+                if (float.IsNaN(baseVideoTitleRightOffset)) baseVideoTitleRightOffset = tr.offsetMax.x;
+                tr.offsetMax = new Vector2(multiPart ? Mathf.Min(baseVideoTitleRightOffset, -780f) : Mathf.Min(baseVideoTitleRightOffset, -505f), tr.offsetMax.y);
+            }
+            if (!multiPart) return;
+            int idx = Mathf.Clamp(mgr.SelectedPartIndex, 0, count - 1);
+            if (partLabelText)
+            {
+                string label = mgr.SelectedPartLabel;
+                string caption = !string.IsNullOrEmpty(label) && label.Length <= 8
+                    ? $"{idx + 1}/{count} · {label}"
+                    : $"分段 {idx + 1}/{count}";
+                if (partLabelText.text != caption) partLabelText.text = caption;
+            }
+            if (partPrevButton) partPrevButton.interactable = idx > 0;
+            if (partNextButton) partNextButton.interactable = idx < count - 1;
+        }
+
+        void EnsurePanoGrabBar()
+        {
+            if (panoGrabBarRoot || !panoModeParentUI) return;
+            var style = ABPlayer.CatalogAppearance.Active;
+            if (!style) return;
+
+            const float widthPx = 360f, heightPx = 58f;
+            panoGrabBarRoot = new GameObject("PanoGrabBarRoot");
+            panoGrabBarRoot.layer = 0;
+            panoGrabBarRoot.transform.SetParent(panoModeParentUI.transform.parent, false);
+            panoGrabBarRoot.transform.localScale = Vector3.one;
+            panoGrabBarRoot.SetActive(false);
+
+            var colliderGo = new GameObject("Collider");
+            colliderGo.layer = 0;
+            colliderGo.transform.SetParent(panoGrabBarRoot.transform, false);
+            colliderGo.transform.localScale = Vector3.one;
+            var box = colliderGo.AddComponent<BoxCollider>();
+            box.size = new Vector3(0.42f, 0.078f, 0.00001f);
+            box.center = Vector3.zero;
+            var colliderSurface = colliderGo.AddComponent<ColliderSurface>();
+            colliderSurface.InjectAllColliderSurface(box);
+            var selectPlane = colliderGo.AddComponent<PlaneSurface>();
+            selectPlane.Facing = PlaneSurface.NormalFacing.Backward;
+            selectPlane.DoubleSided = true;
+
+            var canvasRect = Rect(panoGrabBarRoot.transform, "GrabBarCanvas");
+            canvasRect.gameObject.layer = 0;
+            canvasRect.sizeDelta = new Vector2(widthPx, heightPx);
+            canvasRect.localScale = Vector3.one * 0.001f;
+            canvasRect.localPosition = Vector3.zero;
+            canvasRect.localRotation = Quaternion.identity;
+
+            var canvas = canvasRect.gameObject.AddComponent<Canvas>();
+            canvas.renderMode = RenderMode.WorldSpace;
+            canvas.worldCamera = null;
+            canvas.sortingOrder = 15;
+            canvasRect.gameObject.AddComponent<CanvasScaler>();
+            canvasRect.gameObject.AddComponent<GraphicRaycaster>();
+            grabBarCanvasGroup = canvasRect.gameObject.AddComponent<CanvasGroup>();
+            grabBarCanvasGroup.alpha = 0f;
+
+            var pointable = panoGrabBarRoot.AddComponent<PointableCanvas>();
+            pointable.InjectAllPointableCanvas(canvas);
+            grabBarInteractable = panoGrabBarRoot.AddComponent<RayInteractable>();
+            grabBarInteractable.InjectAllRayInteractable(colliderSurface);
+            grabBarInteractable.InjectOptionalSelectSurface(selectPlane);
+            grabBarInteractable.InjectOptionalPointableElement(pointable);
+            grabBarInteractable.WhenStateChanged += OnGrabBarStateChanged;
+
+            // Underlay -4 sits cleanly in front of PanoOverlay (-1) and PanoModeUI (-2), behind FormatPopup (-5) and Cursor (-10).
+            var overlay = canvasRect.gameObject.AddComponent<PlayerOverlayCanvas>();
+            overlay._overlayEnabled = true;
+            overlay.maxTextureSize = 512;
+            overlay.renderInterval = 1;
+            overlay.layer = 5;
+            overlay.captureLayerOverride = OverlayCaptureLayers.PanoGrabBar;
+            overlay.SetComposition(OVROverlay.OverlayType.Underlay, -4);
+
+            var pillRect = Rect(canvasRect, "GrabPill");
+            pillRect.anchorMin = pillRect.anchorMax = pillRect.pivot = new Vector2(0.5f, 0.5f);
+            pillRect.anchoredPosition = new Vector2(0f, 10f);
+            pillRect.sizeDelta = new Vector2(272f, 18f);
+            grabBarPillImage = RoundedSurface(pillRect, new Color(1f, 1f, 1f, 0.36f), 9f, true);
+
+            grabBarCaption = Text(canvasRect, "GrabHint", "拖住旋转全景视角", 13.5f, new Color(1f, 1f, 1f, 0.62f), true);
+            var capRect = grabBarCaption.rectTransform;
+            capRect.anchorMin = capRect.anchorMax = capRect.pivot = new Vector2(0.5f, 0.5f);
+            capRect.anchoredPosition = new Vector2(0f, -15f);
+            capRect.sizeDelta = new Vector2(320f, 22f);
+        }
+
+        void OnGrabBarStateChanged(InteractableStateChangeArgs args)
+        {
+            grabBarHovered = args.NewState == InteractableState.Hover || args.NewState == InteractableState.Select;
+            if (args.NewState == InteractableState.Select && inPano)
+            {
+                grabBarInteractor = null;
+                if (grabBarInteractable)
+                {
+                    foreach (var interactor in grabBarInteractable.SelectingInteractors)
+                    {
+                        grabBarInteractor = interactor;
+                        break;
+                    }
+                }
+                grabBarDragging = grabBarInteractor != null;
+                lastGrabRay = GetInteractorDirection(grabBarInteractor);
+                if (grabBarDragging) ABPlayer.Haptics.Tick();
+            }
+            else if (grabBarDragging)
+            {
+                grabBarDragging = false;
+                grabBarInteractor = null;
+            }
+            UpdateGrabBarVisual();
+        }
+
+        void UpdateGrabBarVisual()
+        {
+            if (grabBarPillImage)
+            {
+                grabBarPillImage.color = grabBarDragging
+                    ? new Color(1f, 1f, 1f, 0.98f)
+                    : grabBarHovered
+                        ? new Color(1f, 1f, 1f, 0.76f)
+                        : new Color(1f, 1f, 1f, 0.36f);
+            }
+            if (grabBarCaption)
+            {
+                grabBarCaption.color = (grabBarDragging || grabBarHovered)
+                    ? new Color(1f, 1f, 1f, 0.96f)
+                    : new Color(1f, 1f, 1f, 0.60f);
+            }
+        }
+
+        void UpdateGrabBarDrag()
+        {
+            if (!grabBarDragging) return;
+            if (!inPano || !_vulkanPlugin || !grabBarInteractable || grabBarInteractor == null ||
+                !grabBarInteractable.HasSelectingInteractor(grabBarInteractor))
+            {
+                grabBarDragging = false;
+                grabBarInteractor = null;
+                UpdateGrabBarVisual();
+                return;
+            }
+            Vector3 current = GetInteractorDirection(grabBarInteractor);
+            if (current.sqrMagnitude > 1e-6f)
+            {
+                if (lastGrabRay.sqrMagnitude > 1e-6f)
+                    _vulkanPlugin.RotatePanorama(lastGrabRay, current);
+                lastGrabRay = current;
+            }
+        }
+
+        static Vector3 GetInteractorDirection(RayInteractor interactor)
+        {
+            if (!interactor) return Vector3.zero;
+            if (interactor.isActiveAndEnabled && interactor.Ray.direction.sqrMagnitude > 1e-6f)
+                return interactor.Ray.direction.normalized;
+            return interactor.transform.forward.sqrMagnitude > 1e-6f
+                ? interactor.transform.forward.normalized
+                : Vector3.zero;
+        }
+
+        static bool IsLeftGripHeld(ABPlayer.Interaction.CommonData common)
+        {
+            try
+            {
+                if (OVRInput.Get(OVRInput.Axis1D.PrimaryHandTrigger, OVRInput.Controller.LTouch) > 0.55f ||
+                    OVRInput.Get(OVRInput.Button.PrimaryHandTrigger, OVRInput.Controller.Touch))
+                    return true;
+            }
+            catch { }
+            try
+            {
+                if (common && common.leftController && common.leftController.isActiveAndEnabled &&
+                    common.leftController.IsConnected &&
+                    common.leftController.IsButtonUsageAnyActive(Oculus.Interaction.Input.ControllerButtonUsage.GripButton))
+                    return true;
+            }
+            catch { }
+            return false;
+        }
+
+        static bool IsRightGripHeld(ABPlayer.Interaction.CommonData common)
+        {
+            try
+            {
+                if (OVRInput.Get(OVRInput.Axis1D.PrimaryHandTrigger, OVRInput.Controller.RTouch) > 0.55f ||
+                    OVRInput.Get(OVRInput.Button.SecondaryHandTrigger, OVRInput.Controller.Touch))
+                    return true;
+            }
+            catch { }
+            try
+            {
+                if (common && common.rightController && common.rightController.isActiveAndEnabled &&
+                    common.rightController.IsConnected &&
+                    common.rightController.IsButtonUsageAnyActive(Oculus.Interaction.Input.ControllerButtonUsage.GripButton))
+                    return true;
+            }
+            catch { }
+            return false;
+        }
+
+        static Vector3 GetGripRayDirection(ABPlayer.Interaction.CommonData common, bool left)
+        {
+            if (common)
+            {
+                var interactor = left ? common.leftControllerRayInteractor : common.rightControllerRayInteractor;
+                Vector3 dir = GetInteractorDirection(interactor);
+                if (dir.sqrMagnitude > 1e-6f) return dir;
+            }
+            var rig = ABPlayer.Interaction.CommonData.GetOVRCameraRig();
+            if (rig)
+            {
+                Transform anchor = left ? rig.leftHandAnchor : rig.rightHandAnchor;
+                if (anchor && anchor.forward.sqrMagnitude > 1e-6f) return anchor.forward.normalized;
+            }
+            return Vector3.zero;
+        }
+
+        void UpdateGripDrag()
+        {
+            if (!inPano || !_vulkanPlugin || grabBarDragging || isDraggingSlider)
+            {
+                activeGripHand = 0;
+                return;
+            }
+            var common = ABPlayer.Interaction.CommonData.Instance;
+            bool leftHeld = IsLeftGripHeld(common);
+            bool rightHeld = IsRightGripHeld(common);
+            if (activeGripHand == 1 && !leftHeld) activeGripHand = 0;
+            else if (activeGripHand == 2 && !rightHeld) activeGripHand = 0;
+
+            if (activeGripHand == 0)
+            {
+                if (PointingAtPanel || FormatPopupOpenOrHovered) return;
+                if (rightHeld)
+                {
+                    activeGripHand = 2;
+                    lastGripRay = GetGripRayDirection(common, false);
+                }
+                else if (leftHeld)
+                {
+                    activeGripHand = 1;
+                    lastGripRay = GetGripRayDirection(common, true);
+                }
+                return;
+            }
+
+            Vector3 current = GetGripRayDirection(common, activeGripHand == 1);
+            if (current.sqrMagnitude < 1e-6f) return;
+            // Pause grip-rotation while user holds Grip + Thumbstick for smooth VR Zoom.
+            if (common && common.ThumbstickAxis.sqrMagnitude > 0.04f)
+            {
+                lastGripRay = current;
+                return;
+            }
+            if (lastGripRay.sqrMagnitude > 1e-6f)
+                _vulkanPlugin.RotatePanorama(lastGripRay, current);
+            lastGripRay = current;
+        }
+
+        void RefreshPanoFormatLabel()
+        {
+            if (!panoFormatLabel) return;
+            var mgr = _playerManager ? _playerManager : ABPlayer.PlayerApp.GetVideoPlayerManager();
+            string text = "格式 · " + (mgr ? mgr.FormatShortLabel() : "VR180");
+            if (panoFormatLabel.text != text) panoFormatLabel.text = text;
+        }
+
+        void LocalizeEnterPanoButton()
+        {
+            Transform root = enterPanoModeButton ? enterPanoModeButton.transform : panoModeButtonTransform;
+            if (!root) return;
+            var label = root.GetComponentInChildren<TMP_Text>(true);
+            if (!label) return;
+            var style = ABPlayer.CatalogAppearance.Active;
+            if (style && style.textFont)
+                label.font = style.textFont;
+            label.text = "进入 3D 世界";
+            label.textWrappingMode = TextWrappingModes.NoWrap;
+            label.enableAutoSizing = true;
+            label.fontSizeMin = 36f;
+            label.fontSizeMax = Mathf.Min(82f, Mathf.Max(54f, label.fontSize));
+        }
+
+        public void SyncProjectionUI(MyVulkanSurfacePlugin.VideoProjection projection)
+        {
+            LocalizeEnterPanoButton();
+            if (panoModeButtonTransform != null)
+                panoModeButtonTransform.gameObject.SetActive(!inPano && projection != MyVulkanSurfacePlugin.VideoProjection.Flat);
+            RefreshPanoFormatLabel();
+        }
+
+        public void RecenterPanorama()
+        {
+            if (!inPano || !centerEyeAnchor || !_vulkanPlugin) return;
+            _vulkanPlugin.AlignPanoToGaze(centerEyeAnchor);
+            chromeOrientation = _vulkanPlugin.PanoramaRotation;
+            lastSyncedDomeRotation = _vulkanPlugin.PanoramaRotation;
+            var top = ResolveTopBar();
+            top?.SubtitleController?.ResetPanoAnchor();
+            top?.DanmakuController?.ResetPanoAnchor();
+            ApplyChromeTransform();
+        }
+
+        void SyncPanoButtonStates()
+        {
+            var top = ResolveTopBar();
+            if (panoFormatButton) SetPillSelected(panoFormatButton, top && top.FormatPopup && top.FormatPopup.IsOpen);
+            if (panoToneButton) SetPillSelected(panoToneButton, top && top.TonePopup && top.TonePopup.IsOpen);
+            if (panoSubtitleButton) SetPillSelected(panoSubtitleButton, top && top.SubtitlePopup && top.SubtitlePopup.IsOpen);
+            if (panoDanmakuButton) SetPillSelected(panoDanmakuButton, top && top.DanmakuPopup && top.DanmakuPopup.IsOpen);
+            if (partPopupButton) SetPillSelected(partPopupButton, top && top.PartsPopup && top.PartsPopup.IsOpen);
+        }
+
+        void EnsurePanoToast()
+        {
+            if (panoToastRoot || !panoModeParentUI) return;
+            var style = ABPlayer.CatalogAppearance.Active;
+            panoToastRoot = new GameObject("PanoToastRoot");
+            panoToastRoot.layer = 0;
+            panoToastRoot.transform.SetParent(panoModeParentUI.transform.parent, false);
+            panoToastRoot.transform.localScale = Vector3.one;
+            panoToastRoot.SetActive(false);
+
+            var canvasRect = Rect(panoToastRoot.transform, "ToastCanvas");
+            canvasRect.sizeDelta = new Vector2(540f, 56f);
+            canvasRect.localScale = Vector3.one * 0.001f;
+            canvasRect.localPosition = Vector3.zero;
+            canvasRect.localRotation = Quaternion.identity;
+            var c = canvasRect.gameObject.AddComponent<Canvas>();
+            c.renderMode = RenderMode.WorldSpace;
+            c.sortingOrder = 25;
+            canvasRect.gameObject.AddComponent<CanvasScaler>();
+            panoToastGroup = canvasRect.gameObject.AddComponent<CanvasGroup>();
+            panoToastGroup.blocksRaycasts = panoToastGroup.interactable = false;
+
+            var overlay = canvasRect.gameObject.AddComponent<PlayerOverlayCanvas>();
+            overlay._overlayEnabled = true;
+            overlay.maxTextureSize = 512;
+            overlay.renderInterval = 1;
+            overlay.layer = 5;
+            overlay.captureLayerOverride = OverlayCaptureLayers.PanoToast;
+            overlay.SetFixedTextureBounds(canvasRect.sizeDelta);
+            overlay.SetComposition(OVROverlay.OverlayType.Underlay, -4);
+
+            var sharedUi = FloatingOverlayHost.ResolveSharedUiParent(CatalogHomeView.Instance, ResolveTopBar());
+            var sharedBg = sharedUi ? sharedUi.Find("SharedBackgroundPanel") : null;
+            var originalGlass = sharedBg ? sharedBg.GetComponent<PassthroughFrostedPanel>() : null;
+            var baseGlassImg = originalGlass ? originalGlass.GetComponentInChildren<Image>(true) : null;
+            if (originalGlass && originalGlass.frostedMaterialTemplate)
+            {
+                var bgRect = Rect(canvasRect, "ToastBackground");
+                Stretch(bgRect);
+                var toastSprite = baseGlassImg && baseGlassImg.sprite ? baseGlassImg.sprite : (style ? style.panelSprite : null);
+                var bgImg = Surface(bgRect, baseGlassImg ? baseGlassImg.color : new Color(0.96f, 0.96f, 0.96f, 1f), false, toastSprite);
+                bgImg.type = Image.Type.Simple;
+                var toastGlass = canvasRect.gameObject.AddComponent<PassthroughFrostedPanel>();
+                toastGlass.frostedMaterialTemplate = originalGlass.frostedMaterialTemplate;
+                toastGlass.gaussianBlurMaterialTemplate = originalGlass.gaussianBlurMaterialTemplate;
+                toastGlass.windowHistoryMaterialTemplate = originalGlass.windowHistoryMaterialTemplate;
+                toastGlass.gaussianBlurSigmaPixels = originalGlass.gaussianBlurSigmaPixels;
+            }
+            else
+            {
+                RoundedSurface(canvasRect, style ? style.surface : new Color(0.08f, 0.09f, 0.12f, 0.88f), 28f, false);
+            }
+            panoToastText = Text(canvasRect, "Text", "", 19f, Color.white, true);
+            Stretch(panoToastText.rectTransform);
+        }
+
+        public void ShowToast(string message, float seconds = 2.2f)
+        {
+            if (!inPano || string.IsNullOrEmpty(message)) return;
+            EnsurePanoToast();
+            if (!panoToastRoot || !panoToastText) return;
+            panoToastText.text = message;
+            panoToastUntil = Time.unscaledTime + Mathf.Max(0.8f, seconds);
+            bool wasActive = panoToastRoot.activeSelf;
+            panoToastRoot.SetActive(true);
+            PositionPanoToast();
+            if (!wasActive && panoToastGroup)
+            {
+                panoToastGroup.alpha = 0f;
+                panoToastFade.PlaySmooth(this, 0.12f, t => { if (panoToastGroup) panoToastGroup.alpha = t; });
+            }
+            else if (panoToastGroup)
+            {
+                panoToastFade.Stop(this);
+                panoToastGroup.alpha = 1f;
+            }
+        }
+
+        void UpdatePanoToast()
+        {
+            if (!panoToastRoot || !panoToastRoot.activeSelf) return;
+            PositionPanoToast();
+            if (Time.unscaledTime >= panoToastUntil)
+            {
+                panoToastFade.Stop(this);
+                panoToastRoot.SetActive(false);
+            }
+        }
+
+        void PositionPanoToast()
+        {
+            if (!panoToastRoot || !centerEyeAnchor) return;
+            Vector3 anchorPos = chromeAnchorPosition.sqrMagnitude > 1e-6f ? chromeAnchorPosition : centerEyeAnchor.position;
+            Vector3 fwd = chromeOrientation * Vector3.forward;
+            Vector3 up = chromeOrientation * Vector3.up;
+            var top = ResolveTopBar();
+            // Place Pano Toast in the upper-center notification band so it never collides with
+            // Pano controls, open popups, or bilingual subtitles.
+            float drop = (top && top.Adjusting) ? -0.54f : -0.26f;
+            Vector3 pos = anchorPos + fwd * (ChromeDistance - 0.05f) - up * drop;
+            Vector3 toToast = pos - anchorPos;
+            panoToastRoot.transform.SetPositionAndRotation(pos, toToast.sqrMagnitude > 1e-6f ? Quaternion.LookRotation(toToast, up) : chromeOrientation);
+        }
+
+        public void NudgeView(float yawDeg, float pitchDeg)
+        {
+            if (!inPano || !_vulkanPlugin) return;
+            _vulkanPlugin.NudgePanorama(yawDeg, pitchDeg);
+        }
+
+        public void ResetViewDirection()
+        {
+            if (!inPano || !_vulkanPlugin) return;
+            _vulkanPlugin.ResetPanoramaDirection();
+            chromeOrientation = _vulkanPlugin.PanoramaRotation;
+            lastSyncedDomeRotation = _vulkanPlugin.PanoramaRotation;
+            ApplyChromeTransform();
+        }
+
+        public void AdjustZoom(float deltaZoom)
+        {
+            if (!_vulkanPlugin || !float.IsFinite(deltaZoom)) return;
+            _vulkanPlugin.SetPanoZoom(_vulkanPlugin.PanoZoom + deltaZoom);
+        }
+
+        public void ResetZoom() => _vulkanPlugin?.SetPanoZoom(1f);
+
+        public void AdjustDisparity(float deltaDisparity)
+        {
+            if (!_vulkanPlugin || !float.IsFinite(deltaDisparity)) return;
+            _vulkanPlugin.SetPanoDisparity(_vulkanPlugin.PanoDisparity + deltaDisparity);
+        }
+
+        public void ResetDisparity() => _vulkanPlugin?.SetPanoDisparity(0f);
+
+        public void UpdateFeedInfo(ABPlayer.Models.Feed feed)
+        {
+            if (feed == null) return;
+            if (!string.Equals(lastFeedUuid, feed.uuid, StringComparison.Ordinal))
+            {
+                lastFeedUuid = feed.uuid;
+                if (_vulkanPlugin)
+                {
+                    _vulkanPlugin.SetPanoZoom(1f);
+                    _vulkanPlugin.SetPanoDisparity(0f);
+                }
+            }
+            if (videoTitle != null) videoTitle.text = feed.title ?? string.Empty;
+            if (usernameText != null) usernameText.text = !string.IsNullOrEmpty(feed.user_name) ? feed.user_name : (feed.author ?? string.Empty);
+            long durMs = (long)(feed.GetEffectiveDurationSeconds() * 1000f);
+            if (durMs > 0)
+            {
+                totalDurationOfCurrentVideo = durMs;
+                if (totalDurationText != null)
+                    totalDurationText.text = VideoProgressController.FormatTimeMs(durMs);
+            }
+            bool panorama = ABPlayer.VideoPlayerManager.ProjectionOf(feed) != MyVulkanSurfacePlugin.VideoProjection.Flat;
+            if (panoModeButtonTransform != null)
+                panoModeButtonTransform.gameObject.SetActive(!inPano && panorama);
+            RefreshPartSwitcher();
+        }
+
+        public void EnterPanoMode()
+        {
+            if (inPano || !centerEyeAnchor || !flatModeParentUI || !_vulkanPlugin) return;
+            ResolveTopBar()?.CloseFlatOnlyAdjustments();
+            preserveFreePose = FixedVenueAdapter.IsSeated;
+            if (preserveFreePose) FixedVenueAdapter.Current.OnEnvironmentPausedForPano(true);
+            var flat = flatModeParentUI.transform;
+            flatDistance = Vector3.Distance(centerEyeAnchor.position, flat.position);
+            flatScale = flat.localScale;
+            savedLeft = leftControllerVisual && leftControllerVisual.activeSelf;
+            savedRight = rightControllerVisual && rightControllerVisual.activeSelf;
+            inPano = true;
+            var ovrMgr = OVRManager.instance ? OVRManager.instance : FindFirstObjectByType<OVRManager>();
+            if (ovrMgr) ovrMgr.shouldBoundaryVisibilityBeSuppressed = false;
+            activeGripHand = 0;
+            grabBarDragging = false;
+            grabBarInteractor = null;
+            var mgr = _playerManager ? _playerManager : ABPlayer.PlayerApp.GetVideoPlayerManager();
+            if (mgr) mgr.PreferFlatPreviewForCurrentFeed = false;
+            flatModeParentUI.SetActive(false);
+            if (panoModeParentUI) panoModeParentUI.SetActive(true);
+            if (loadingParentUI) loadingParentUI.SetActive(true);
+            if (group) group.alpha = 0f;
+            EnsurePanoGrabBar();
+            SyncPlayButtonIcon();
+            RefreshPanoFormatLabel();
+            RefreshPartSwitcher();
+            _vulkanPlugin.EnablePanoMode();
+            _vulkanPlugin.AlignPanoToGaze(centerEyeAnchor);
+            chromeOrientation = _vulkanPlugin.PanoramaRotation;
+            lastSyncedDomeRotation = _vulkanPlugin.PanoramaRotation;
+            var top = ResolveTopBar();
+            top?.SubtitleController?.ResetPanoAnchor();
+            top?.DanmakuController?.ResetPanoAnchor();
+            shown = true;
+            ApplyChromeTransform();
+            SetPanelVisible(true, .5f, keepCurrentChromeAnchor: true);
+            StartCoroutine(AlignOnEntry());
+        }
+
+        System.Collections.IEnumerator AlignOnEntry()
+        {
+            yield return null;
+            if (!inPano || !centerEyeAnchor || !_vulkanPlugin) yield break;
+            // App-level roll-free gaze alignment only — NEVER call OVRManager.display.RecenterPose().
+            if (!IsDraggingPanorama)
+            {
+                _vulkanPlugin.AlignPanoToGaze(centerEyeAnchor);
+                chromeOrientation = _vulkanPlugin.PanoramaRotation;
+                lastSyncedDomeRotation = _vulkanPlugin.PanoramaRotation;
+                ApplyChromeTransform();
+            }
+        }
+
+        void Realign()
+        {
+            if (!inPano || !centerEyeAnchor || !_vulkanPlugin) return;
+            _vulkanPlugin.AlignPanoToGaze(centerEyeAnchor);
+            chromeOrientation = _vulkanPlugin.PanoramaRotation;
+            lastSyncedDomeRotation = _vulkanPlugin.PanoramaRotation;
+            var top = ResolveTopBar();
+            top?.SubtitleController?.ResetPanoAnchor();
+            top?.DanmakuController?.ResetPanoAnchor();
+            ApplyChromeTransform();
+        }
+
+        void OnPanoramaOrientationChanged()
+        {
+            if (!inPano || !centerEyeAnchor || !_vulkanPlugin) return;
+            Quaternion currentDome = _vulkanPlugin.PanoramaRotation;
+            Vector3 oldFwd = lastSyncedDomeRotation * Vector3.forward;
+            Vector3 newFwd = currentDome * Vector3.forward;
+            if (oldFwd.sqrMagnitude > 1e-6f && newFwd.sqrMagnitude > 1e-6f)
+            {
+                Quaternion arc = Quaternion.FromToRotation(oldFwd.normalized, newFwd.normalized);
+                chromeOrientation = MyVulkanSurfacePlugin.RollFreeRotation(arc * (chromeOrientation * Vector3.forward), chromeOrientation, 80f);
+            }
+            lastSyncedDomeRotation = currentDome;
+            ApplyChromeTransform();
+        }
+
+        void ApplyChromeTransform()
+        {
+            if (!centerEyeAnchor) return;
+            Vector3 eyePos = centerEyeAnchor.position;
+            chromeAnchorPosition = eyePos;
+            Vector3 fwd = chromeOrientation * Vector3.forward;
+            Vector3 up = chromeOrientation * Vector3.up;
+            Vector3 uiPos = eyePos + fwd * ChromeDistance - up * ChromeDrop;
+            Vector3 toUi = uiPos - eyePos;
+            Quaternion uiRot = toUi.sqrMagnitude > 1e-6f ? Quaternion.LookRotation(toUi, up) : chromeOrientation;
+            if (panoModeParentUI) panoModeParentUI.transform.SetPositionAndRotation(uiPos, uiRot);
+            if (panoGrabBarRoot)
+            {
+                Vector3 grabPos = uiPos - (uiRot * Vector3.up) * GrabBarDropBelowPanel - (uiRot * Vector3.forward) * 0.01f;
+                panoGrabBarRoot.transform.SetPositionAndRotation(grabPos, uiRot);
+            }
+            if (loadingParentUI)
+            {
+                Vector3 loadPos = eyePos + fwd * LoadingDistance - up * LoadingDrop;
+                Vector3 toLoad = loadPos - eyePos;
+                loadingParentUI.transform.SetPositionAndRotation(loadPos, toLoad.sqrMagnitude > 1e-6f ? Quaternion.LookRotation(toLoad, up) : chromeOrientation);
+            }
+        }
+
+        bool FormatPopupOpenOrHovered
+        {
+            get
+            {
+                var top = ResolveTopBar();
+                return top && (
+                    (top.FormatPopup && (top.FormatPopup.IsOpen || top.FormatPopup.IsHovered)) ||
+                    (top.TonePopup && (top.TonePopup.IsOpen || top.TonePopup.IsHovered)) ||
+                    (top.SubtitlePopup && (top.SubtitlePopup.IsOpen || top.SubtitlePopup.IsHovered)) ||
+                    (top.DanmakuPopup && (top.DanmakuPopup.IsOpen || top.DanmakuPopup.IsHovered)) ||
+                    (top.PartsPopup && (top.PartsPopup.IsOpen || top.PartsPopup.IsHovered)));
+            }
+        }
+        bool PointingAtPanel
+        {
+            get
+            {
+                var top = ResolveTopBar();
+                return (surface && (surface.State == InteractableState.Hover || surface.State == InteractableState.Select))
+                    || grabBarHovered || grabBarDragging
+                    || (top && ((top.FormatPopup && top.FormatPopup.IsHovered) ||
+                                (top.TonePopup && top.TonePopup.IsHovered) ||
+                                (top.SubtitlePopup && top.SubtitlePopup.IsHovered) ||
+                                (top.DanmakuPopup && top.DanmakuPopup.IsHovered) ||
+                                (top.PartsPopup && top.PartsPopup.IsHovered)));
+            }
+        }
+
+        void RememberTarget()
+        {
+            pressedOnUI = inPano && PointingAtPanel;
+        }
+
+        void OnClickOutside()
+        {
+            if (!inPano || pressedOnUI || PointingAtPanel) return;
+            var top = ResolveTopBar();
+            if (top && top.CloseAdjustment())
+                return;
+            TogglePanoControls();
+        }
+
+        void TogglePanoControls()
+        {
+            if (!inPano || isDraggingSlider || PointingAtPanel) return;
+            var top = ResolveTopBar();
+            if (top && top.CloseAdjustment()) return;
+            SetPanelVisible(!shown, .3f);
+        }
+
+        void SyncPlayButtonIcon()
+        {
+            if (!playButtonImage || !_vulkanPlugin) return;
+            Sprite sp = _vulkanPlugin.IsPlaying.Value ? pause_fill : play_fill;
+            if (sp) playButtonImage.sprite = sp;
+        }
+
+        internal void SetPanelVisible(bool visible, float duration, bool keepCurrentChromeAnchor = false)
+        {
+            bool wasShown = shown;
+            shown = visible;
+            if (!visible)
+            {
+                CancelSliderInteraction();
+                ResolveTopBar()?.CloseAllAdjustments();
+                grabBarDragging = false;
+                grabBarInteractor = null;
+                grabBarHovered = false;
+                UpdateGrabBarVisual();
+            }
+            if (visible)
+            {
+                if (!keepCurrentChromeAnchor && !wasShown && centerEyeAnchor && _vulkanPlugin)
+                {
+                    chromeOrientation = MyVulkanSurfacePlugin.RollFreeRotation(centerEyeAnchor.forward, _vulkanPlugin.PanoramaRotation, 75f);
+                    lastSyncedDomeRotation = _vulkanPlugin.PanoramaRotation;
+                }
+                ApplyChromeTransform();
+                SyncPlayButtonIcon();
+                RefreshPanoFormatLabel();
+                RefreshPartSwitcher();
+                if (panoGrabBarRoot) panoGrabBarRoot.SetActive(true);
+            }
+            if (surface) surface.enabled = visible;
+            if (grabBarInteractable) grabBarInteractable.enabled = visible;
+            if (leftControllerVisual) leftControllerVisual.SetActive(visible && savedLeft);
+            if (rightControllerVisual) rightControllerVisual.SetActive(visible && savedRight);
+            if (!group)
+            {
+                if (panoGrabBarRoot) panoGrabBarRoot.SetActive(inPano && visible);
+                return;
+            }
+            group.interactable = group.blocksRaycasts = visible;
+            if (grabBarCanvasGroup) grabBarCanvasGroup.interactable = grabBarCanvasGroup.blocksRaycasts = visible;
+            float from = group.alpha;
+            float grabFrom = grabBarCanvasGroup ? grabBarCanvasGroup.alpha : 0f;
+            panelFade.Play(this, duration, t =>
+            {
+                float target = visible ? 1f : 0f;
+                if (group) group.alpha = Mathf.Lerp(from, target, t);
+                if (grabBarCanvasGroup) grabBarCanvasGroup.alpha = Mathf.Lerp(grabFrom, target, t);
+                if (t >= 1f && !visible && panoGrabBarRoot) panoGrabBarRoot.SetActive(false);
+            });
+        }
+
+        public bool TryExitPanoMode(bool preferFlatPreview = false)
+        {
+            if (!inPano) return false;
+            ExitPanoMode(preferFlatPreview);
+            return true;
+        }
+
+        public void ExitPanoMode() => ExitPanoMode(preferFlatPreview: false);
+
+        public void ExitPanoMode(bool preferFlatPreview)
+        {
+            if (!inPano) return;
+            inPano = false;
+            chromeAnchorPosition = Vector3.zero;
+            activeGripHand = 0;
+            grabBarDragging = false;
+            grabBarInteractor = null;
+            grabBarHovered = false;
+            UpdateGrabBarVisual();
+            CancelSliderInteraction();
+            panelFade.Stop(this);
+            panoToastFade.Stop(this);
+            if (panoToastRoot) panoToastRoot.SetActive(false);
+            var vm = ABPlayer.PlayerApp.GetViewModel();
+            var mgr = _playerManager ? _playerManager : ABPlayer.PlayerApp.GetVideoPlayerManager();
+            if (preferFlatPreview && mgr && vm != null && vm.CurrentView.Value != null && vm.CurrentView.Value.IsFeedStream)
+                mgr.PreferFlatPreviewForCurrentFeed = true;
+            if (panoModeParentUI) panoModeParentUI.SetActive(false);
+            if (panoGrabBarRoot) panoGrabBarRoot.SetActive(false);
+            if (loadingParentUI) loadingParentUI.SetActive(false);
+            if (leftControllerVisual) leftControllerVisual.SetActive(savedLeft);
+            if (rightControllerVisual) rightControllerVisual.SetActive(savedRight);
+            if (flatModeParentUI && centerEyeAnchor && !preserveFreePose)
+            {
+                var flat = flatModeParentUI.transform;
+                float dist = flatDistance >= ABPlayer.Interaction.ScreenSpatialLimits.MinDistance &&
+                             flatDistance <= ABPlayer.Interaction.ScreenSpatialLimits.MaxDistance
+                    ? flatDistance
+                    : ABPlayer.Interaction.ScreenSpatialLimits.DefaultDistance;
+                var pos = ABPlayer.Interaction.ScreenSpatialLimits.ComputePlacementPosition(centerEyeAnchor, dist);
+                flat.SetPositionAndRotation(pos, PlaceOnStart.FacingRotation(centerEyeAnchor, pos));
+                if (flatScale.sqrMagnitude > 1e-4f) flat.localScale = flatScale;
+            }
+            if (flatModeParentUI) flatModeParentUI.SetActive(true);
+            if (panoModeButtonTransform && _vulkanPlugin)
+                panoModeButtonTransform.gameObject.SetActive(_vulkanPlugin.Projection != MyVulkanSurfacePlugin.VideoProjection.Flat);
+            _vulkanPlugin.DisablePanoMode();
+            if (preserveFreePose && FixedVenueAdapter.Current)
+                FixedVenueAdapter.Current.OnEnvironmentPausedForPano(false);
+            preserveFreePose = false;
+            var ovrMgr = OVRManager.instance ? OVRManager.instance : FindFirstObjectByType<OVRManager>();
+            if (ovrMgr) ovrMgr.shouldBoundaryVisibilityBeSuppressed = true;
+        }
+
+        public void OnPlayButtonClick()
+        {
+            var vpm = _playerManager ? _playerManager : ABPlayer.PlayerApp.GetVideoPlayerManager();
+            if (vpm != null) vpm.TogglePlayPause();
+        }
+
+        public void OnSliderBeginInteract()
+        {
+            if (isDraggingSlider || _vulkanPlugin?.CanSeek != true) return;
+            isDraggingSlider = true;
+            velocity = 0f;
+            _vulkanPlugin?.StopSendingProgress(); _vulkanPlugin?.StopSendingTimeUpdate();
+        }
+
+        public void OnSliderEndInteract()
+        {
+            if (!isDraggingSlider) return;
+            isDraggingSlider = false;
+            if (videoProgressSlider != null && _vulkanPlugin != null)
+            {
+                float val = videoProgressSlider.value;
+                if (_vulkanPlugin.HasPartialSeekCap && val > _vulkanPlugin.MaxSeekProgress)
+                {
+                    val = _vulkanPlugin.MaxSeekProgress;
+                    videoProgressSlider.SetValueWithoutNotify(val);
+                }
+                progressTarget = val;
+                _vulkanPlugin.SeekToPosition(progressTarget);
+                _vulkanPlugin.StartSendingProgress(); _vulkanPlugin.StartSendingTimeUpdate();
+            }
+        }
+
+        public void CancelSliderInteraction()
+        {
+            if (!isDraggingSlider) return;
+            isDraggingSlider = false;
+            _vulkanPlugin?.StartSendingProgress();
+            _vulkanPlugin?.StartSendingTimeUpdate();
+        }
+
+        public void SetSeekAvailable(bool available)
+        {
+            if (!available) CancelSliderInteraction();
+            if (videoProgressSlider) videoProgressSlider.interactable = available;
+        }
+
+        public void UpdateProgressFromNative(float normalizedProgress)
+        {
+            if (isDraggingSlider) return;
+            progressTarget = Mathf.Clamp01(normalizedProgress);
+            if (progressTarget == 0f && videoProgressSlider) { velocity = 0f; videoProgressSlider.SetValueWithoutNotify(0f); }
+        }
+
+        public void UpdateTimeDisplay(long currentMs, long durationMs)
+        {
+            if (durationMs > 0) totalDurationOfCurrentVideo = durationMs;
+            if (!isDraggingSlider && currentTimeText != null)
+                currentTimeText.text = VideoProgressController.FormatTimeMs(currentMs);
+            if (totalDurationText != null)
+                totalDurationText.text = VideoProgressController.FormatTimeMs(totalDurationOfCurrentVideo);
+        }
+    }
+}

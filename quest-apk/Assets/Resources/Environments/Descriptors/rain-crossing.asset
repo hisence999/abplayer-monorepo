@@ -1,0 +1,34 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 4ffe28ed022d3fe409646de633871e09, type: 3}
+  m_Name: rain-crossing
+  m_EditorClassIdentifier: 
+  id: rain-crossing
+  displayName: "\u5BF9\u8857\u5DE8\u5E55"
+  subtitle: "\u96E8\u591C\u5546\u5708 \xB7 \u56FA\u5B9A\u94F6\u5E55"
+  isPassthrough: 0
+  sortOrder: 90
+  accentColor: {r: 0.39, g: 0.77, b: 1, a: 1}
+  transitionVeilColor: {r: 0.046, g: 0.087, b: 0.12, a: 1}
+  thumbnail: {fileID: 21300000, guid: f5cb1ebfb8dc9c84f88ca8bced203418, type: 3}
+  resourcesPrefabPath: Environments/RainCrossing/RainCrossing
+  supportsFilmLink: 1
+  requiresFilmMirrorTexture: 0
+  filmMirrorSize: {x: 256, y: 144}
+  usesAmbientFilmTint: 1
+  glassExposure: 1
+  hasReverb: 1
+  reverbName: "\u4E34\u7A97\u9910\u5EA7"
+  reverbRoomDb: -25
+  reverbDecay: 0.54
+  reverbDampHz: 5100
+  reverbSize: 0.64

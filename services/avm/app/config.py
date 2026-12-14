@@ -1,0 +1,436 @@
+# -*- coding: utf-8 -*-
+"""配置读写。
+
+默认数据位于 ABPlayer 数据根目录的 avm/ 下，容器可显式指定挂载目录。
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sys
+import threading
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, List
+
+if getattr(sys, "frozen", False):
+    # PyInstaller 的前端静态资源在解包目录（_MEIPASS）里。
+    BASE_DIR = Path(sys.executable).resolve().parent
+    _MEIPASS = Path(getattr(sys, "_MEIPASS", str(BASE_DIR)))
+    WEB_DIR = _MEIPASS / "web_dist"
+else:
+    BASE_DIR = Path(__file__).resolve().parent.parent
+    WEB_DIR = BASE_DIR / "web_dist"
+
+
+def _env_path(name: str, default: Path) -> Path:
+    value = os.getenv(name, "").strip()
+    return Path(value).expanduser() if value else default
+
+
+_local = _env_path("LOCALAPPDATA", Path.home() / ".local" / "share")
+_root = _env_path("ABPLAYER_DATA_DIR", _local / "ABPlayer")
+DATA_DIR = _env_path("AVM_DATA_DIR", _root / "avm")
+COVER_DIR = DATA_DIR / "covers"
+AVATAR_DIR = DATA_DIR / "avatars"
+FANART_DIR = DATA_DIR / "fanarts"
+# 浏览器播放兼容层的重封装产物（-c:v copy 快速转封装为 MP4），可安全删除
+REMUX_DIR = DATA_DIR / "remux"
+DB_PATH = _env_path("AVM_DB_PATH", DATA_DIR / "library.db")
+CONFIG_PATH = DATA_DIR / "config.json"
+# Only the isolated snapshot creator writes this marker. Keep the protection
+# even when the desktop restarts AVM without a verification environment.
+STAGING = (DB_PATH.parent / ".tier4a").is_file()
+
+
+def read_only() -> bool:
+    return os.getenv("AVM_READ_ONLY", "").lower() in {"1", "true", "yes"}
+
+
+def _resolve_dir(cfg_value: str | None, default: Path) -> Path:
+    """解析目录配置：相对路径基于 DATA_DIR，绝对路径直接使用（便于迁移/独立磁盘）。"""
+    if not cfg_value:
+        return default
+    p = Path(str(cfg_value))
+    if not p.is_absolute():
+        p = DATA_DIR / p
+    return p
+
+
+def avatar_dir(cfg: Dict[str, Any] | None = None) -> Path:
+    cfg = cfg or load_config()
+    return _resolve_dir(cfg.get("media", {}).get("avatar_dir"), AVATAR_DIR)
+
+
+def fanart_dir(cfg: Dict[str, Any] | None = None) -> Path:
+    cfg = cfg or load_config()
+    return _resolve_dir(cfg.get("media", {}).get("fanart_dir"), FANART_DIR)
+
+
+_LOCK = threading.RLock()
+_CACHE: Dict[str, Any] | None = None
+
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+
+# 预置的常用在线站点。详情页「打开在线页面」直接用它，
+# 用户不必先去设置页添加并保存一次才有得点；可在设置页自由增删改。
+# lower=true 表示跳转前把 {code} 转为小写（JavBus / 123av 等路径用小写番号）。
+# 与前端 SettingsView 的 PRESET_SITES 保持一致。
+DEFAULT_ONLINE_SITES: List[Dict[str, Any]] = [
+    {"id": "preset_javbus", "name": "JavBus", "url": "https://javbus.com/{code}", "lower": True, "enabled": True},
+    {"id": "preset_javwiki", "name": "AV-Wiki", "url": "https://av-wiki.net/{code}/", "lower": False, "enabled": True},
+    {"id": "preset_javdb", "name": "JavDB", "url": "https://javdb.com/search?q={code}", "lower": True, "enabled": True},
+    {"id": "preset_javlibrary", "name": "JavLibrary",
+     "url": "https://www.javlibrary.com/cn/vl_searchbyid.php?keyword={code}", "lower": False, "enabled": True},
+    {"id": "preset_missav", "name": "123av", "url": "https://123av.com/cn/v/{code}", "lower": True, "enabled": True},
+    {"id": "preset_jable", "name": "Jable", "url": "https://jable.tv/videos/{code}/", "lower": True, "enabled": True},
+]
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    # 预览图密度：smart=按时长自适应 / low=稀疏省空间 / high=精细（影响抽帧张数）
+    "previews_quality": "smart",
+    # 常用在线站点：详情页一键打开该影片在各站的页面
+    "online_sites": copy.deepcopy(DEFAULT_ONLINE_SITES),
+    "library": {
+        # 需要扫描的根目录，例如 "D:/Media/Movies"
+        "paths": [],
+        "video_extensions": [
+            ".mp4", ".mkv", ".avi", ".wmv", ".mov", ".ts", ".m2ts", ".m4v",
+            ".flv", ".rmvb", ".rm", ".mpg", ".mpeg", ".webm", ".vob", ".iso", ".strm",
+        ],
+        # 小于该体积的文件视为预览片/样片，直接跳过
+        "min_size_mb": 100,
+        # 扫描完成后自动清理失效记录（磁盘已删的文件 / 空影片 / 孤儿元数据）
+        "auto_cleanup": True,
+        # 「文件在磁盘上消失」后的宽限天数：先标记缺失并保留记录，超过这个天数才在
+        # 清理时真正删除。避免外置盘/网络盘临时掉线、下载器临时移走文件导致误删数据。
+        # 0 = 不保留（扫描发现即清理，即旧行为）。
+        "missing_grace_days": 30,
+        # 删除影片文件时是否移入系统回收站（可恢复）。false = 永久删除，不可恢复。
+        "delete_to_recycle_bin": True,
+        # 扫描时忽略的临时/未完成文件后缀（下载器边下边写，避免把半成品入库）
+        "ignore_suffixes": [".part", ".tmp", ".!qb", ".aria2", ".crdownload", ".downloading", ".partial"],
+        # 自动扫描间隔（分钟）。0=关闭，后台会按间隔增量扫描媒体库。
+        "auto_scan_interval": 0,
+        # Default to auto-scraping missing metadata after scan (online sources usually require proxy).
+        "auto_scrape": True,
+        "ignore_keywords": ["sample", "trailer", "预告", "花絮", "特典"],
+        "ignore_dirs": [
+            "@eaDir", "#recycle", "$RECYCLE.BIN", "System Volume Information",
+            ".git", ".svn", "extrafanart", "extrathumbs", "BDMV", "CERTIFICATE",
+        ],
+        "follow_symlinks": False,
+    },
+    "cover": {
+        # 扫描时自动嗅探同目录下的本地封面图
+        "auto_local": True,
+        # 刮削任务结束后，自动为仍无封面的影片从视频抽帧兜底（临时占位，刮削到正式海报会覆盖）
+        "auto_extract": True,
+        # 允许从元数据源返回的 URL 下载封面
+        "download": True,
+        "timeout": 20,
+        # 没有封面时用番号生成占位图
+        "placeholder": True,
+    },
+    "stream": {
+        # 浏览器播放失败时，自动用 ffmpeg 重封装为 MP4 再试：
+        # 视频流直接复制（-c:v copy，零重编码、几乎不耗 CPU），仅音轨转 AAC。
+        # 仅当视频编码本身可被浏览器解码（H.264）时才重封装；HEVC 等直接走系统播放器。
+        "auto_remux": True,
+        # 重封装缓存目录（data/remux）大小上限 MB；超出后按最久未访问清理，0=不限制
+        "remux_cache_mb": 4096,
+    },
+    "scraper": {
+        "enabled": True,
+        # 抓取顺序，先命中的先用；可选 javbus / javdb / avwiki / local_nfo / http_json / http_html
+        # local_nfo 置前：本地 nfo/json 是用户自己整理的权威数据，且完全离线、零延迟；
+        # 影片没有 nfo 时它直接未命中，自动落到在线源，无额外成本。缺失字段由后续源补齐。
+        # avwiki 固定沉底（见 providers.ALWAYS_LAST）：它只收录素人片且抓取开销大，
+        # 作为补充源在最后补查女优真名，避免普通番号为它空转拖慢整体速度。
+        "order": ["local_nfo", "javbus", "javdb", "avwiki"],
+        "timeout": 20,
+        # 并发抓取线程数；网络 IO 密集型，适度提高可显著加速（建议 2-8）
+        "workers": 4,
+        # 每条请求之间的间隔（毫秒），避免把数据源打挂
+        "delay_ms": 800,
+        "proxy": "",
+        "user_agent": DEFAULT_UA,
+        "overwrite": False,  # 是否覆盖已有的人工编辑结果
+        "javbus": {
+            "enabled": True,
+            "name": "JavBus",
+            "base_url": "https://www.javbus.com",
+            # 从浏览器复制的 Cloudflare clearance Cookie，格式：cf_clearance=xxxx; 其他=yyy
+            # 仅在被 Cloudflare 拦截时填写，留空则尝试直连
+            "cookie": "",
+        },
+        "javdb": {
+            "enabled": True,
+            "name": "JavDB",
+            "base_url": "https://javdb.com",
+            "cookie": "",
+        },
+        "avwiki": {
+            "enabled": True,
+            "name": "AV-Wiki (素人)",
+            "base_url": "https://av-wiki.net",
+        },
+        "http_json": {
+            "enabled": False,
+            "name": "自定义 JSON 接口",
+            # {code} 会被替换成番号，例如 http://127.0.0.1:8080/api/movie/{code}
+            "url": "",
+            "headers": {},
+            # JSON 中数据对象的位置，支持点号与数组下标，如 "data.0"，留空表示根节点
+            "root": "",
+            # 左边是本工具字段，右边是数据源 JSON 里的取值路径
+            "fields": {
+                "title": "title",
+                "original_title": "original_title",
+                "release_date": "release_date",
+                "runtime": "runtime",
+                "studio": "studio",
+                "publisher": "publisher",
+                "series": "series",
+                "director": "director",
+                "plot": "plot",
+                "rating": "rating",
+                "cover": "cover",
+                "actresses": "actresses",
+                "genres": "genres",
+            },
+        },
+        "http_html": {
+            "enabled": False,
+            "name": "自定义网页规则",
+            # 详情页地址模板，{code} 会被替换成番号
+            "detail_url": "",
+            # 若需要先搜索再进详情页，填搜索地址模板 + 结果链接选择器
+            "search_url": "",
+            "result_link_selector": "",
+            "headers": {},
+            # 每个字段: {"css": "选择器", "attr": "text|src|href|...", "multi": false, "regex": ""}
+            "selectors": {
+                "title": {"css": "", "attr": "text"},
+                "cover": {"css": "", "attr": "src"},
+                "release_date": {"css": "", "attr": "text", "regex": "(\\d{4}-\\d{2}-\\d{2})"},
+                "runtime": {"css": "", "attr": "text", "regex": "(\\d+)"},
+                "studio": {"css": "", "attr": "text"},
+                "publisher": {"css": "", "attr": "text"},
+                "series": {"css": "", "attr": "text"},
+                "director": {"css": "", "attr": "text"},
+                "plot": {"css": "", "attr": "text"},
+                "rating": {"css": "", "attr": "text", "regex": "([\\d.]+)"},
+                "actresses": {"css": "", "attr": "text", "multi": True},
+                "genres": {"css": "", "attr": "text", "multi": True},
+            },
+        },
+    },
+    "server": {
+        "host": "127.0.0.1",
+        "port": 8770,
+        "open_browser": True,
+        # 访问令牌：为空时自动生成（仅本机 127.0.0.1 豁免；远程访问必须携带）
+        "access_token": "",
+        # 是否启用远程访问控制（关闭则任何能连上的设备都可访问，仅供纯本机调试）
+        "require_token_remote": True,
+        # 首次启动引导是否已完成（引导结束后置为 True，换浏览器也不会重复弹）
+        "setup_done": False,
+    },
+    "ui": {
+        "page_size": 60,
+        "default_sort": "added_desc",
+    },
+    "media": {
+        # 媒体资源本地落盘目录（相对于 data/，或填绝对路径以支持独立磁盘/迁移）
+        "avatar_dir": "avatars",
+        "fanart_dir": "fanarts",
+        # 是否从刮削源下载并落盘；关闭则仅保留远程 URL，不占本地空间
+        "avatar_download": False,
+        "fanart_download": True,
+    },
+    "plugins": {
+        # 女优资料插件开关：{插件id: true/false}。
+        # 留空 = 全部启用（详见 plugins/base.enabled_plugins），这样新增插件也开箱可用。
+        # 只有用户显式关掉的插件才会被写到这里（值为 false）。
+        "enabled": {},
+    },
+    # 女优资料插件（维基百科）配置
+    "wiki": {
+        # 抓取时尝试的语言版优先级（日文维基 {{AV女優}} 模板最全，回退中文维基）
+        "languages": ["ja", "zh"],
+    },
+    "ai": {
+        # AI 增强（可选）。兼容 OpenAI 协议的任意端点：
+        #  - 云端：https://api.openai.com/v1
+        #  - 国产/中转：硅基流动、DeepSeek、通义等（同协议）
+        #  - 本地 Ollama：http://127.0.0.1:11434/v1 （需先 ollama pull qwen2.5，免 key）
+        "enabled": False,
+        "base_url": "https://api.openai.com/v1",
+        "api_key": "",
+        "model": "gpt-4o-mini",
+        "temperature": 0.4,
+    },
+}
+
+
+def ensure_dirs() -> None:
+    # 注意：不能调用 load_config()（否则会再次触发 ensure_dirs 造成递归）。
+    # 仅创建固定默认目录；自定义 media 目录在运行时由 avatar_dir()/fanart_dir() 按需创建。
+    for d in (DATA_DIR, DB_PATH.parent, COVER_DIR, AVATAR_DIR, FANART_DIR, REMUX_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def _migrate_online_sites(sites: Any) -> List[Dict[str, Any]]:
+    """补齐早期保存的预设站点缺失的 lower（番号大小写）字段。
+
+    最早一批预设没有 lower 字段，导致 JavBus / 123av / Jable 这类要求小写番号的
+    站点被拼成大写番号、打开即 404。这里按 id 比对预设表只补缺失字段，
+    不覆盖用户自定义的名称/链接/排序；非预设站点原样保留。
+    """
+    if not isinstance(sites, list):
+        return []
+    preset_lower = {s["id"]: bool(s.get("lower")) for s in DEFAULT_ONLINE_SITES}
+    out: List[Dict[str, Any]] = []
+    for s in sites:
+        if not isinstance(s, dict):
+            continue
+        item = dict(s)
+        pid = item.get("id")
+        if pid in preset_lower and "lower" not in item:
+            item["lower"] = preset_lower[pid]
+        out.append(item)
+    return out
+
+
+def _deep_merge(base: Any, patch: Any) -> Any:
+    """把 patch 合并进 base（不修改入参），dict 递归合并，其余直接覆盖。"""
+    if isinstance(base, dict) and isinstance(patch, dict):
+        out = dict(base)
+        for k, v in patch.items():
+            out[k] = _deep_merge(base.get(k), v) if k in base else copy.deepcopy(v)
+        return out
+    return copy.deepcopy(patch)
+
+
+def ffmpeg_path(cfg: Dict[str, Any]) -> str:
+    if bundled := os.getenv("ABPLAYER_FFMPEG_DIR"):
+        return str(Path(bundled) / "ffmpeg.exe")
+    return str(cfg.get("ffmpeg_path") or "").strip() or "ffmpeg"
+
+
+def load_config(refresh: bool = False) -> Dict[str, Any]:
+    global _CACHE
+    with _LOCK:
+        if _CACHE is not None and not refresh:
+            return copy.deepcopy(_CACHE)
+        if not read_only():
+            ensure_dirs()
+        data: Dict[str, Any] = {}
+        if CONFIG_PATH.exists():
+            try:
+                data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                if not read_only():
+                    backup = CONFIG_PATH.with_suffix(".bak.json")
+                    try:
+                        CONFIG_PATH.replace(backup)
+                    except Exception:
+                        pass
+                data = {}
+        merged = _deep_merge(DEFAULT_CONFIG, data)
+        # 常用站点：未配置过时由 DEFAULT_CONFIG 提供预设；已保存的走补齐逻辑。
+        # 用户若手动删空了站点列表（空数组），这里保持为空，不再填回预设。
+        merged["online_sites"] = _migrate_online_sites(merged.get("online_sites"))
+        _CACHE = merged
+        if not read_only() and not CONFIG_PATH.exists():
+            _write(merged)
+        return copy.deepcopy(merged)
+
+
+def _write(cfg: Dict[str, Any]) -> None:
+    ensure_dirs()
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(CONFIG_PATH)
+
+
+def save_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    global _CACHE
+    with _LOCK:
+        merged = _deep_merge(DEFAULT_CONFIG, cfg)
+        _write(merged)
+        _CACHE = merged
+        return copy.deepcopy(merged)
+
+
+def update_config(patch: Dict[str, Any]) -> Dict[str, Any]:
+    """局部更新配置并落盘，返回完整配置。"""
+    with _LOCK:
+        current = load_config()
+        return save_config(_deep_merge(current, patch))
+
+
+def replace_library_paths(previous, paths, previous_min_size_mb=None, min_size_mb=None,
+                          *, auto_scrape=None, previous_auto_scrape=None):
+    """Compare and patch only the settings edited by the desktop, under the web editor's lock."""
+    with _LOCK:
+        cfg = load_config()
+        lib = cfg["library"]
+        if roots_to_scan(cfg) != previous or (
+                previous_min_size_mb is not None and previous_min_size_mb != lib.get("min_size_mb")):
+            return None
+        if auto_scrape is not None:
+            if previous_auto_scrape is not (lib.get("auto_scrape") is True):
+                return None
+            lib["auto_scrape"] = auto_scrape
+        lib["paths"] = paths
+        lib.pop("roots", None)  # removing the last folder must not revive legacy paths
+        if min_size_mb is not None:
+            lib["min_size_mb"] = min_size_mb
+        return save_config(cfg)
+
+
+@lru_cache(maxsize=1)
+def _readonly_token() -> str:
+    import secrets
+    return secrets.token_urlsafe(24)
+
+
+def ensure_access_token() -> str:
+    """启动时确保存在一个访问令牌：若配置为空则生成一个随机令牌并落盘。
+
+    返回当前生效的令牌。本机豁免还需校验 Host 和 Origin。
+
+    容器 / NAS 部署可用环境变量 AVM_ACCESS_TOKEN 预设。
+    """
+    env_tok = os.environ.get("AVM_ACCESS_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    cfg = load_config()
+    tok = (cfg.get("server", {}).get("access_token") or "").strip()
+    if not tok:
+        if read_only():
+            return _readonly_token()
+        import secrets
+        tok = secrets.token_urlsafe(24)
+        update_config({"server": {"access_token": tok}})
+    return tok
+
+
+def roots_to_scan(cfg: Dict[str, Any] | None = None) -> list:
+    """返回需要扫描的根目录列表，兼容旧字段 roots / 新字段 paths。"""
+    cfg = cfg or load_config()
+    paths = cfg.get("library", {}).get("paths") or cfg.get("library", {}).get("roots") or []
+    return [str(p) for p in paths if p]
+
+
+def video_exts(cfg: Dict[str, Any] | None = None) -> list:
+    """返回视频扩展名列表，兼容 video_extensions / video_exts。"""
+    cfg = cfg or load_config()
+    exts = cfg.get("library", {}).get("video_extensions") or cfg.get("library", {}).get("video_exts") or []
+    return list(exts)

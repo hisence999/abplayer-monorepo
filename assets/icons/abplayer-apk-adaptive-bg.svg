@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 432 432" width="432" height="432">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="0.18" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="52%" stop-color="#F3F8FF"/>
+      <stop offset="100%" stop-color="#DCEBFF"/>
+    </linearGradient>
+    <radialGradient id="bg-aura" cx="0.5" cy="0.34" r="0.58">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bg-floor" cx="0.5" cy="0.74" r="0.42">
+      <stop offset="0%" stop-color="#0071E3" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0071E3" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="0" y="0" width="432" height="432" fill="url(#bg-grad)"/>
+  <rect x="0" y="0" width="432" height="432" fill="url(#bg-aura)"/>
+  <rect x="0" y="0" width="432" height="432" fill="url(#bg-floor)"/>
+</svg>

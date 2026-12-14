@@ -1,0 +1,554 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Security.Cryptography;
+using System.Text;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+
+namespace ABPlayer
+{
+    public enum ServiceAvailability
+    {
+        Unconfigured = 0,
+        Probing = 1,
+        Online = 2,
+        Offline = 3
+    }
+
+    public sealed class ServiceCapabilitySnapshot
+    {
+        public ServiceAvailability AvmStatus = ServiceAvailability.Unconfigured;
+        public ServiceAvailability SpatialStatus = ServiceAvailability.Unconfigured;
+        public bool IsAvmConfigured;
+        public bool AvmEnabled = true;
+        public bool IsSpatialConfigured;
+        public bool BilibiliLoggedIn;
+        public string BilibiliUserName = "";
+        public long BilibiliMid;
+
+        public bool BilingualTranslate;
+        public string TranslatorReason = "";
+        // Navigation describes configured pages. Network actions additionally require availability.
+        public bool CanBrowseAvm => IsAvmConfigured;
+        public bool CanBrowsePcFolders => IsAvmConfigured;
+        public bool CanShowAvmLibrary => IsAvmConfigured && AvmEnabled;
+        public bool IsAvmOnline => IsAvmConfigured && AvmStatus == ServiceAvailability.Online;
+        public string ConversionError = "";
+        public bool IsSpatialOnline => IsSpatialConfigured && SpatialStatus == ServiceAvailability.Online;
+        public bool CanUseRtx3D => IsSpatialOnline && string.IsNullOrEmpty(ConversionError);
+        public bool CanShowTasks => IsSpatialConfigured;
+        public bool CanTranslate => IsSpatialOnline && BilingualTranslate;
+    }
+
+    [Serializable]
+    public sealed class PlaybackPartInfo
+    {
+        public int Page = 1;
+        public long Cid;
+        public long EpisodeId;
+        public int AvmFileId;
+        public string Label = "";
+        public double DurationSeconds;
+        public string Url = "";
+    }
+
+    [Serializable]
+    public sealed class PlaybackSubtitleOption
+    {
+        public string Id = "";
+        public string Language = "";
+        public string Label = "";
+        public string Url = "";
+        public bool IsAi;
+    }
+
+    [Serializable]
+    public sealed class PlaybackQualityOption
+    {
+        public string Key = "";
+        public string Label = "";
+        public int Qn;
+        public int Width;
+        public int Height;
+        public float Fps;
+        public bool Available = true;
+        public bool RequiresLogin;
+    }
+
+    [Serializable]
+    public sealed class PlaybackTrackSpec
+    {
+        public List<string> Urls = new();
+        public Dictionary<string, string> Headers = new(StringComparer.OrdinalIgnoreCase);
+        public string MimeType = "";
+        public string Codec = "";
+        public int Width;
+        public int Height;
+        public float Fps;
+        public long Bandwidth;
+        public long DurationMs;
+        public string CacheKey = "";
+        public bool BypassCache = true;
+        public bool StrictOriginHeaders;
+        public string HeaderScopeOrigin = "";
+
+        public JObject ToJson()
+        {
+            return new JObject
+            {
+                ["urls"] = PlaybackSourceDescriptor.SanitizeUrlArray(Urls),
+                ["headers"] = PlaybackSourceDescriptor.SanitizeHeaderObject(Headers),
+                ["mimeType"] = MimeType ?? "",
+                ["codec"] = Codec ?? "",
+                ["width"] = Width,
+                ["height"] = Height,
+                ["fps"] = Fps,
+                ["bandwidth"] = Bandwidth,
+                ["durationMs"] = DurationMs,
+                ["cacheKey"] = CacheKey ?? "",
+                ["bypassCache"] = BypassCache,
+                ["strictOriginHeaders"] = StrictOriginHeaders,
+                ["headerScopeOrigin"] = HeaderScopeOrigin ?? ""
+            };
+        }
+    }
+
+    [Serializable]
+    public sealed class PlaybackDurlSegment
+    {
+        public List<string> Urls = new();
+        public Dictionary<string, string> Headers = new(StringComparer.OrdinalIgnoreCase);
+        public long DurationMs;
+        public long SizeBytes;
+        public bool BypassCache = true;
+        public bool StrictOriginHeaders;
+        public string HeaderScopeOrigin = "";
+
+        public JObject ToJson()
+        {
+            return new JObject
+            {
+                ["urls"] = PlaybackSourceDescriptor.SanitizeUrlArray(Urls),
+                ["headers"] = PlaybackSourceDescriptor.SanitizeHeaderObject(Headers),
+                ["durationMs"] = DurationMs,
+                ["sizeBytes"] = SizeBytes,
+                ["bypassCache"] = BypassCache,
+                ["strictOriginHeaders"] = StrictOriginHeaders,
+                ["headerScopeOrigin"] = HeaderScopeOrigin ?? ""
+            };
+        }
+    }
+
+    [Serializable]
+    public sealed class ExternalSubtitleSpec
+    {
+        public string Uri = "";
+        public string Label = "";
+        public string Language = "";
+        public string MimeType = "";
+        public Dictionary<string, string> Headers = new(StringComparer.OrdinalIgnoreCase);
+
+        public JObject ToJson()
+        {
+            return new JObject
+            {
+                ["uri"] = Uri ?? "",
+                ["label"] = Label ?? "",
+                ["language"] = Language ?? "",
+                ["mimeType"] = MimeType ?? "",
+                ["headers"] = PlaybackSourceDescriptor.SanitizeHeaderObject(Headers)
+            };
+        }
+    }
+
+    [Serializable]
+    public sealed class PlaybackSourceDescriptor
+    {
+        public string ContentKey = "";
+        public string Source = "";
+        public string Bvid = "";
+        public long Aid;
+        public long Cid;
+        public int PartPage = 1;
+        public string PartLabel = "";
+        public int AvmMovieId;
+        public int AvmFileId;
+        public string Title = "";
+        public string Author = "";
+        public string CoverUrl = "";
+        public string ViewType = "";
+        public string StereoMode = "";
+        public string MimeType = "";
+        public bool Seekable = true;
+        public bool BypassCache = true;
+        public bool IsExternalLaunch;
+        public bool AllowPcRtx3D = true;
+        public double DurationSeconds;
+        public long StartPositionMs;
+        public long BilibiliEpisodeId;
+        public long BilibiliSeasonId;
+        public bool IsPgc;
+        public int DeliveryId;
+        public int AuthVersion;
+        public string ActiveQuality = "";
+        public string Error = "";
+
+        public PlaybackTrackSpec VideoTrack;
+        public PlaybackTrackSpec AudioTrack;
+        public List<PlaybackDurlSegment> DurlSegments = new();
+        public List<PlaybackPartInfo> Parts = new();
+        public List<PlaybackQualityOption> Qualities = new();
+        public List<ExternalSubtitleSpec> ExternalSubtitles = new();
+        public List<PlaybackSubtitleOption> PlatformSubtitles = new();
+
+        public bool HasVideo =>
+            (VideoTrack != null && VideoTrack.Urls != null && VideoTrack.Urls.Count > 0 && !string.IsNullOrWhiteSpace(VideoTrack.Urls[0])) ||
+            (DurlSegments != null && DurlSegments.Count > 0 && DurlSegments[0]?.Urls != null && DurlSegments[0].Urls.Count > 0);
+
+        public bool IsDualTrack =>
+            VideoTrack != null && VideoTrack.Urls != null && VideoTrack.Urls.Count > 0 &&
+            AudioTrack != null && AudioTrack.Urls != null && AudioTrack.Urls.Count > 0;
+
+        public bool IsDurl =>
+            (VideoTrack == null || VideoTrack.Urls == null || VideoTrack.Urls.Count == 0) &&
+            DurlSegments != null && DurlSegments.Count > 0;
+
+        public string PrimaryVideoUrl
+        {
+            get
+            {
+                if (VideoTrack?.Urls != null)
+                {
+                    for (int i = 0; i < VideoTrack.Urls.Count; i++)
+                        if (!string.IsNullOrWhiteSpace(VideoTrack.Urls[i])) return VideoTrack.Urls[i];
+                }
+                if (DurlSegments != null && DurlSegments.Count > 0 && DurlSegments[0]?.Urls != null)
+                {
+                    for (int i = 0; i < DurlSegments[0].Urls.Count; i++)
+                        if (!string.IsNullOrWhiteSpace(DurlSegments[0].Urls[i])) return DurlSegments[0].Urls[i];
+                }
+                return "";
+            }
+        }
+
+        internal static bool IsForbiddenHeader(string key)
+        {
+            if (string.IsNullOrWhiteSpace(key)) return true;
+            string trimmed = key.Trim();
+            if (trimmed.Equals("Host", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("Range", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.Equals("Connection", StringComparison.OrdinalIgnoreCase))
+                return true;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char c = trimmed[i];
+                if (c <= 0x20 || c >= 0x7f || c == ':') return true;
+            }
+            return false;
+        }
+
+        internal static JArray SanitizeUrlArray(IReadOnlyList<string> urls)
+        {
+            var urlsArr = new JArray();
+            if (urls != null)
+            {
+                for (int i = 0; i < urls.Count; i++)
+                    if (!string.IsNullOrWhiteSpace(urls[i])) urlsArr.Add(urls[i]);
+            }
+            return urlsArr;
+        }
+
+        internal static JObject SanitizeHeaderObject(IReadOnlyDictionary<string, string> headers)
+        {
+            var headersObj = new JObject();
+            if (headers != null)
+            {
+                foreach (var kv in headers)
+                {
+                    if (kv.Value == null || IsForbiddenHeader(kv.Key)) continue;
+                    string key = kv.Key.Trim();
+                    string value = kv.Value.Replace("\r", "").Replace("\n", "").Replace("\0", "");
+                    headersObj[key] = value;
+                }
+            }
+            return headersObj;
+        }
+
+        public string ToNativeJson()
+        {
+            var root = new JObject
+            {
+                ["contentKey"] = ContentKey ?? "",
+                ["source"] = Source ?? "",
+                ["bvid"] = Bvid ?? "",
+                ["aid"] = Aid,
+                ["cid"] = Cid,
+                ["partPage"] = PartPage,
+                ["avmFileId"] = AvmFileId,
+                ["title"] = Title ?? "",
+                ["mimeType"] = MimeType ?? "",
+                ["seekable"] = Seekable,
+                ["bypassCache"] = BypassCache,
+                ["isExternalLaunch"] = IsExternalLaunch,
+                ["durationSeconds"] = DurationSeconds,
+                ["startPositionMs"] = Math.Max(0L, StartPositionMs),
+                ["deliveryId"] = DeliveryId,
+                ["authVersion"] = AuthVersion,
+                ["activeQuality"] = ActiveQuality ?? ""
+            };
+            if (VideoTrack != null) root["videoTrack"] = VideoTrack.ToJson();
+            if (AudioTrack != null && AudioTrack.Urls != null && AudioTrack.Urls.Count > 0)
+                root["audioTrack"] = AudioTrack.ToJson();
+            if (DurlSegments != null && DurlSegments.Count > 0)
+            {
+                var segs = new JArray();
+                for (int i = 0; i < DurlSegments.Count; i++)
+                    if (DurlSegments[i] != null) segs.Add(DurlSegments[i].ToJson());
+                root["durlSegments"] = segs;
+            }
+            if (ExternalSubtitles != null && ExternalSubtitles.Count > 0)
+            {
+                var subs = new JArray();
+                for (int i = 0; i < ExternalSubtitles.Count; i++)
+                    if (ExternalSubtitles[i] != null && !string.IsNullOrWhiteSpace(ExternalSubtitles[i].Uri))
+                        subs.Add(ExternalSubtitles[i].ToJson());
+                root["subtitles"] = subs;
+            }
+            return root.ToString(Formatting.None);
+        }
+
+        public static PlaybackSourceDescriptor FromSingleUrl(
+            string contentKey,
+            string source,
+            string url,
+            Dictionary<string, string> headers = null,
+            bool seekable = true,
+            bool bypassCache = false,
+            string cacheKey = "",
+            bool strictOriginHeaders = false,
+            string mimeType = "")
+        {
+            var track = new PlaybackTrackSpec
+            {
+                MimeType = mimeType ?? "",
+                CacheKey = cacheKey ?? "",
+                BypassCache = bypassCache,
+                StrictOriginHeaders = strictOriginHeaders
+            };
+            if (!string.IsNullOrWhiteSpace(url)) track.Urls.Add(url);
+            if (headers != null)
+            {
+                foreach (var kv in headers)
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null)
+                        track.Headers[kv.Key] = kv.Value;
+            }
+            return new PlaybackSourceDescriptor
+            {
+                ContentKey = string.IsNullOrWhiteSpace(contentKey) ? "url:" + ComputeShortHash(url ?? "") : contentKey,
+                Source = source ?? "",
+                MimeType = mimeType ?? "",
+                Seekable = seekable,
+                BypassCache = bypassCache,
+                VideoTrack = track
+            };
+        }
+
+        public static string ComputeShortHash(string input)
+        {
+            using var sha = SHA256.Create();
+            byte[] bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(input ?? ""));
+            var sb = new StringBuilder(16);
+            for (int i = 0; i < 8; i++) sb.Append(bytes[i].ToString("x2"));
+            return sb.ToString();
+        }
+    }
+
+    [Serializable]
+    public sealed class ExternalLaunchRequest
+    {
+        public int DeliveryId;
+        public string Action = "";
+        public string VideoUrl = "";
+        public string AudioUrl = "";
+        public string Title = "";
+        public string MimeType = "";
+        public bool Seekable = true;
+        public long StartPositionMs;
+        public bool HasExplicitAudioHeaders;
+        public Dictionary<string, string> Headers = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> AudioHeaders = new(StringComparer.OrdinalIgnoreCase);
+        public List<ExternalSubtitleSpec> Subtitles = new();
+
+        static bool IsSensitiveAuthHeader(string key)
+        {
+            if (string.IsNullOrWhiteSpace(key)) return false;
+            string trimmed = key.Trim();
+            return trimmed.Equals("Cookie", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("Authorization", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("X-Access-Token", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool IsSafeCrossOriginMediaHeader(string key)
+        {
+            if (string.IsNullOrWhiteSpace(key)) return false;
+            string trimmed = key.Trim();
+            return trimmed.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("Referer", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("Origin", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("Accept", StringComparison.OrdinalIgnoreCase)
+                || trimmed.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool HasSensitiveAuthHeader(Dictionary<string, string> map)
+        {
+            if (map == null) return false;
+            foreach (var key in map.Keys)
+                if (IsSensitiveAuthHeader(key)) return true;
+            return false;
+        }
+
+        static bool HasCustomNonSafeHeader(Dictionary<string, string> map)
+        {
+            if (map == null) return false;
+            foreach (var key in map.Keys)
+                if (!string.IsNullOrWhiteSpace(key) && !IsSafeCrossOriginMediaHeader(key)) return true;
+            return false;
+        }
+
+        static bool IsSameHttpOrigin(string urlA, string urlB)
+        {
+            if (string.IsNullOrWhiteSpace(urlA) || string.IsNullOrWhiteSpace(urlB)) return false;
+            if (!Uri.TryCreate(urlA.Trim(), UriKind.Absolute, out var a) || !Uri.TryCreate(urlB.Trim(), UriKind.Absolute, out var b))
+                return false;
+            return string.Equals(a.Scheme, b.Scheme, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(a.Host, b.Host, StringComparison.OrdinalIgnoreCase)
+                && a.Port == b.Port;
+        }
+
+        public PlaybackSourceDescriptor ToDescriptor()
+        {
+            bool isContentOrFile = !string.IsNullOrEmpty(VideoUrl) &&
+                (VideoUrl.StartsWith("content://", StringComparison.OrdinalIgnoreCase) ||
+                 VideoUrl.StartsWith("file://", StringComparison.OrdinalIgnoreCase));
+            bool hasDual = !string.IsNullOrWhiteSpace(AudioUrl);
+            bool sameOriginAudio = hasDual && IsSameHttpOrigin(VideoUrl, AudioUrl);
+            bool videoHasAuth = HasSensitiveAuthHeader(Headers) || HasCustomNonSafeHeader(Headers);
+            bool explicitAudioHeaders = HasExplicitAudioHeaders;
+            bool prePopulatedAudioHeaders = AudioHeaders != null && AudioHeaders.Count > 0;
+
+            var desc = new PlaybackSourceDescriptor
+            {
+                ContentKey = "ext:" + PlaybackSourceDescriptor.ComputeShortHash(VideoUrl + "|" + AudioUrl),
+                Source = "external",
+                Title = string.IsNullOrWhiteSpace(Title) ? "外部视频" : Title,
+                MimeType = MimeType ?? "",
+                Seekable = Seekable,
+                BypassCache = true,
+                IsExternalLaunch = true,
+                StartPositionMs = Math.Max(0L, StartPositionMs),
+                DeliveryId = DeliveryId,
+                VideoTrack = new PlaybackTrackSpec
+                {
+                    MimeType = MimeType ?? "",
+                    BypassCache = true,
+                    StrictOriginHeaders = true
+                }
+            };
+            if (!string.IsNullOrWhiteSpace(VideoUrl)) desc.VideoTrack.Urls.Add(VideoUrl);
+            if (Headers != null)
+            {
+                foreach (var kv in Headers)
+                    if (kv.Value != null && !PlaybackSourceDescriptor.IsForbiddenHeader(kv.Key))
+                        desc.VideoTrack.Headers[kv.Key.Trim()] = kv.Value;
+            }
+
+            bool audioHasAuth = false;
+            if (hasDual)
+            {
+                var audioTrack = new PlaybackTrackSpec
+                {
+                    BypassCache = true,
+                    HeaderScopeOrigin = explicitAudioHeaders ? "" : (VideoUrl ?? "")
+                };
+                audioTrack.Urls.Add(AudioUrl);
+                if (explicitAudioHeaders)
+                {
+                    if (AudioHeaders != null)
+                    {
+                        foreach (var kv in AudioHeaders)
+                            if (kv.Value != null && !PlaybackSourceDescriptor.IsForbiddenHeader(kv.Key))
+                                audioTrack.Headers[kv.Key.Trim()] = kv.Value;
+                    }
+                    audioHasAuth = HasSensitiveAuthHeader(audioTrack.Headers) || HasCustomNonSafeHeader(audioTrack.Headers);
+                }
+                else if (prePopulatedAudioHeaders)
+                {
+                    foreach (var kv in AudioHeaders)
+                    {
+                        if (kv.Value == null || PlaybackSourceDescriptor.IsForbiddenHeader(kv.Key)) continue;
+                        if (!sameOriginAudio && !IsSafeCrossOriginMediaHeader(kv.Key)) continue;
+                        audioTrack.Headers[kv.Key.Trim()] = kv.Value;
+                    }
+                    audioHasAuth = HasSensitiveAuthHeader(audioTrack.Headers) || HasCustomNonSafeHeader(audioTrack.Headers) || (videoHasAuth && sameOriginAudio);
+                }
+                else if (Headers != null)
+                {
+                    foreach (var kv in Headers)
+                    {
+                        if (kv.Value == null || PlaybackSourceDescriptor.IsForbiddenHeader(kv.Key)) continue;
+                        if (!sameOriginAudio && !IsSafeCrossOriginMediaHeader(kv.Key)) continue;
+                        audioTrack.Headers[kv.Key.Trim()] = kv.Value;
+                    }
+                    audioHasAuth = HasSensitiveAuthHeader(audioTrack.Headers) || HasCustomNonSafeHeader(audioTrack.Headers);
+                }
+                audioTrack.StrictOriginHeaders = true;
+                desc.AudioTrack = audioTrack;
+            }
+
+            bool hasAuth = videoHasAuth || audioHasAuth;
+            desc.AllowPcRtx3D = !isContentOrFile && !hasDual && !hasAuth;
+
+            if (Subtitles != null)
+            {
+                for (int i = 0; i < Subtitles.Count; i++)
+                    if (Subtitles[i] != null && !string.IsNullOrWhiteSpace(Subtitles[i].Uri))
+                        desc.ExternalSubtitles.Add(Subtitles[i]);
+            }
+            return desc;
+        }
+    }
+
+    public interface IPlaybackSourceResolver
+    {
+        ServiceCapabilitySnapshot Capabilities { get; }
+        event Action<ServiceCapabilitySnapshot> CapabilitiesChanged;
+        IEnumerator ResolveOnlineSource(CatalogMedia media, int partPage, string preferredQuality, Action<PlaybackSourceDescriptor> done, bool forceRefresh = false);
+        IEnumerator ResolveBilibiliParts(CatalogMedia media, Action<List<PlaybackPartInfo>, string> done);
+    }
+
+    public static class PlaybackSourceResolverRegistry
+    {
+        static IPlaybackSourceResolver current;
+
+        public static IPlaybackSourceResolver Current
+        {
+            get => current;
+            set
+            {
+                if (ReferenceEquals(current, value)) return;
+                current = value;
+                Changed?.Invoke(current);
+            }
+        }
+
+        public static event Action<IPlaybackSourceResolver> Changed;
+
+        public static ServiceCapabilitySnapshot GetCapabilitiesOrDefault() =>
+            current?.Capabilities ?? new ServiceCapabilitySnapshot();
+    }
+}

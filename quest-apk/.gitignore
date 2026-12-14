@@ -1,0 +1,3 @@
+# Shared Unity exclusions live at the repository root. Local device diagnostics stay private.
+/Build/FieldDebugReports/
+/Build/*_BackUpThisFolder_ButDontShipItWithYourGame/

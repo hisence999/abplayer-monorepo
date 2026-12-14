@@ -1,0 +1,71 @@
+using System.Collections;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
+
+namespace ABPlayer
+{
+    public class HoveImageToggle : MonoBehaviour, IPointerEnterHandler, IPointerExitHandler, IPointerClickHandler
+    {
+        CanvasGroup background;
+        readonly Tween fade = new();
+        Coroutine clickDelay;
+        bool hovering;
+
+        void Awake()
+        {
+            if (transform.childCount > 0) background = transform.GetChild(0).GetComponent<CanvasGroup>();
+        }
+
+        void OnEnable() => ResetBackground();
+        void OnDisable()
+        {
+            if (clickDelay != null) StopCoroutine(clickDelay);
+            clickDelay = null;
+            hovering = false;
+            ResetBackground();
+        }
+
+        void ResetBackground()
+        {
+            fade.Stop(this);
+            if (!background) return;
+            background.alpha = 0f;
+            background.gameObject.SetActive(false);
+        }
+
+        public void OnPointerEnter(PointerEventData _)
+        {
+            hovering = true;
+            if (clickDelay == null) Fade(true);
+            ABPlayer.Haptics.Hover();
+        }
+        public void OnPointerExit(PointerEventData _) { hovering = false; Fade(false); }
+        public void OnPointerClick(PointerEventData _)
+        {
+            if (!isActiveAndEnabled) return;
+            if (clickDelay != null) StopCoroutine(clickDelay);
+            ResetBackground();
+            clickDelay = StartCoroutine(ResumeHover());
+        }
+
+        IEnumerator ResumeHover()
+        {
+            yield return new WaitForSecondsRealtime(.2f);
+            clickDelay = null;
+            if (hovering) Fade(true);
+        }
+
+        void Fade(bool show)
+        {
+            if (!background) return;
+            if (show) background.gameObject.SetActive(true);
+            float from = background.alpha, to = show ? 1f : 0f;
+            fade.Play(this, .1f, t =>
+            {
+                background.alpha = Mathf.Lerp(from, to, t);
+                if (!show && t >= 1f) background.gameObject.SetActive(false);
+            });
+        }
+    }
+}

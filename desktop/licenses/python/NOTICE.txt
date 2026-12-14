@@ -1,0 +1,9 @@
+ABPlayer bundles the unmodified standalone Windows x64 CPython 3.11.15 runtime
+built by Astral's python-build-standalone project (release 20260510).
+
+CPython is distributed under the Python Software Foundation License Version 2 (PSF-2.0).
+python-build-standalone build scripts are distributed under the MPL-2.0 license.
+See LICENSE.txt inside the extracted runtime/bundled-python directory for full terms.
+
+Source: https://github.com/python/cpython
+Build distribution: https://github.com/astral-sh/python-build-standalone/releases/tag/20260510

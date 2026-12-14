@@ -1,0 +1,34 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 4ffe28ed022d3fe409646de633871e09, type: 3}
+  m_Name: mist-meadow-wheat
+  m_EditorClassIdentifier: 
+  id: mist-meadow-wheat
+  displayName: "\u96FE\u6C14\u9EA6\u6D6A\u8349\u539F"
+  subtitle: "\u6668\u98CE\u91D1\u6D6A \xB7 \u8FDC\u5C71\u8584\u96FE"
+  isPassthrough: 0
+  sortOrder: 40
+  accentColor: {r: 0.92, g: 0.82, b: 0.36, a: 1}
+  transitionVeilColor: {r: 0.11, g: 0.15, b: 0.14, a: 1}
+  thumbnail: {fileID: 21300000, guid: cbbe5adb31b7f4a47b34a582fa088413, type: 3}
+  resourcesPrefabPath: Environments/MistMeadowWheat/MistMeadowWheat
+  supportsFilmLink: 1
+  requiresFilmMirrorTexture: 0
+  filmMirrorSize: {x: 256, y: 144}
+  usesAmbientFilmTint: 1
+  glassExposure: 0.85
+  hasReverb: 1
+  reverbName: "\u96FE\u6C14\u9EA6\u6D6A\u8349\u539F"
+  reverbRoomDb: -19.5
+  reverbDecay: 0.95
+  reverbDampHz: 6800
+  reverbSize: 1.45

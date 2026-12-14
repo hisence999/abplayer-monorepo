@@ -1,0 +1,2 @@
+# Keep modular ABPlayer Field Debug screen recorder JNI entrypoints and Android components
+-keep class com.abplayer.xr.debugrec.** { *; }

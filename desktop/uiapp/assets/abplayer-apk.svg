@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="apk-bg" x1="0" y1="0" x2="0.18" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="50%" stop-color="#F2F8FF"/>
+      <stop offset="100%" stop-color="#DCEBFF"/>
+    </linearGradient>
+    <radialGradient id="apk-aura" cx="0.5" cy="0.32" r="0.58">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="apk-bottom-glow" cx="0.5" cy="0.72" r="0.44">
+      <stop offset="0%" stop-color="#0071E3" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#0071E3" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="apk-visor-fill" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.99"/>
+      <stop offset="68%" stop-color="#F4F9FF" stop-opacity="0.97"/>
+      <stop offset="100%" stop-color="#E7F2FF" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="apk-visor-rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#B9D9FC"/>
+      <stop offset="50%" stop-color="#6CB1FB"/>
+      <stop offset="100%" stop-color="#96C8FC"/>
+    </linearGradient>
+    <linearGradient id="apk-prism-back" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="52%" stop-color="#22C5F6"/>
+      <stop offset="100%" stop-color="#5AA7FA"/>
+    </linearGradient>
+    <linearGradient id="apk-prism-front" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#3BA0FF"/>
+      <stop offset="50%" stop-color="#0071E3"/>
+      <stop offset="100%" stop-color="#0050B5"/>
+    </linearGradient>
+    <linearGradient id="apk-prism-sheen" x1="0" y1="0" x2="1" y2="0.6">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.44"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Light luminous squircle base -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#apk-bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#apk-aura)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#apk-bottom-glow)"/>
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="none" stroke="#FFFFFF" stroke-opacity="0.94" stroke-width="4"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="none" stroke="#BBD6F7" stroke-opacity="0.88" stroke-width="3"/>
+
+  <!-- Soft layered vector shadow beneath spatial visor -->
+  <path d="M 152 162 C 214 152, 298 152, 360 162 C 402 169, 430 202, 430 246 L 430 282 C 430 330, 398 364, 350 368 L 315 368 C 296 368, 284 356, 275 346 C 266 336, 246 336, 237 346 C 228 356, 216 368, 197 368 L 162 368 C 114 364, 82 330, 82 282 L 82 246 C 82 202, 110 169, 152 162 Z"
+        transform="translate(0, 15)" fill="#0050B5" fill-opacity="0.06"/>
+  <path d="M 152 162 C 214 152, 298 152, 360 162 C 402 169, 430 202, 430 246 L 430 282 C 430 330, 398 364, 350 368 L 315 368 C 296 368, 284 356, 275 346 C 266 336, 246 336, 237 346 C 228 356, 216 368, 197 368 L 162 368 C 114 364, 82 330, 82 282 L 82 246 C 82 202, 110 169, 152 162 Z"
+        transform="translate(0, 7)" fill="#0050B5" fill-opacity="0.09"/>
+
+  <!-- Sculpted light-glass Quest spatial visor frame -->
+  <path d="M 152 154 C 214 144, 298 144, 360 154 C 402 161, 430 194, 430 238 L 430 274 C 430 322, 398 356, 350 360 L 315 360 C 296 360, 284 348, 275 338 C 266 328, 246 328, 237 338 C 228 348, 216 360, 197 360 L 162 360 C 114 356, 82 322, 82 274 L 82 238 C 82 194, 110 161, 152 154 Z"
+        fill="url(#apk-visor-fill)" stroke="url(#apk-visor-rim)" stroke-width="7"/>
+
+  <!-- Delicate top specular arc inside visor -->
+  <path d="M 146 168 C 212 158, 300 158, 366 168" fill="none" stroke="#FFFFFF" stroke-opacity="0.96" stroke-width="4.5" stroke-linecap="round"/>
+
+  <!-- Subtle curved FOV ambient wings inside visor -->
+  <path d="M 118 220 C 109 242, 109 270, 120 292" fill="none" stroke="#38BDF8" stroke-opacity="0.42" stroke-width="7" stroke-linecap="round"/>
+  <path d="M 394 220 C 403 242, 403 270, 392 292" fill="none" stroke="#38BDF8" stroke-opacity="0.42" stroke-width="7" stroke-linecap="round"/>
+
+  <!-- Back stereo parallax prism (left-eye cyan depth layer, shifted up-left for crisp dual-plane silhouette) -->
+  <path d="M 196 196 C 196 184, 209 177, 219 183 L 301 230 C 311 236, 311 251, 301 257 L 219 304 C 209 310, 196 303, 196 291 Z"
+        fill="url(#apk-prism-back)" fill-opacity="0.52"/>
+
+  <!-- Front hero stereo play prism (right-eye Apple blue) -->
+  <path d="M 228 206 C 228 194, 241 187, 251 193 L 333 240 C 343 246, 343 261, 333 267 L 251 314 C 241 320, 228 313, 228 301 Z"
+        fill="url(#apk-prism-front)" fill-opacity="0.96"/>
+
+  <!-- Crisp internal optical highlight along front prism leading edge -->
+  <path d="M 234 207 C 234 200, 241 196, 248 200 L 294 226 C 266 240, 246 261, 234 290 Z"
+        fill="url(#apk-prism-sheen)"/>
+</svg>

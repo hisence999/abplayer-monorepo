@@ -1,0 +1,4 @@
+# Desktop-only Go artifacts. Shared runtime exclusions live in ../.gitignore.
+/out/
+*.test
+coverage.out

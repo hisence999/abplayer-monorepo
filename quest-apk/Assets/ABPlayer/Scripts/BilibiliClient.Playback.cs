@@ -1,0 +1,1490 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using UnityEngine;
+using UnityEngine.Networking;
+
+namespace ABPlayer
+{
+    public sealed partial class BilibiliClient
+    {
+        // ---------------------------------------------------------------------
+        // Video View (Multi-P / PGC), DASH + durl PlayURL & On-Device Subtitles
+        // ---------------------------------------------------------------------
+
+        // Bitmask: 16(DASH) | 128(4K) | 256(FLAC) | 1024(8K) | 2048(AV1) = 3472.
+        // Intentionally excludes 64(HDR) and 512(Dolby Vision) so Quest 3 receives clean SDR streams.
+        const string DashFnvalSdrOnly = "3472";
+
+        public void InvalidateDashCache(string bvid, long cid = 0)
+        {
+            if (string.IsNullOrWhiteSpace(bvid) && cid <= 0)
+            {
+                dashCache.Clear();
+                return;
+            }
+            string bvNeedle = string.IsNullOrWhiteSpace(bvid) ? "" : "|" + bvid.Trim() + "|";
+            string cidSuffix = cid > 0 ? "|" + cid.ToString(CultureInfo.InvariantCulture) : "";
+            var toRemove = new List<string>();
+            foreach (string key in dashCache.Keys)
+            {
+                bool cidMatch = cid <= 0 || key.EndsWith(cidSuffix, StringComparison.Ordinal);
+                bool bvMatch = string.IsNullOrEmpty(bvNeedle) ||
+                               key.IndexOf(bvNeedle, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               (cid > 0 && key.IndexOf("|pgc|", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (cidMatch && bvMatch)
+                    toRemove.Add(key);
+            }
+            for (int i = 0; i < toRemove.Count; i++)
+                dashCache.Remove(toRemove[i]);
+        }
+
+        public IEnumerator ResolveBilibiliParts(CatalogMedia media, Action<List<PlaybackPartInfo>, string> done)
+        {
+            if (media == null || string.IsNullOrWhiteSpace(media.Uri))
+            {
+                done?.Invoke(null, "缺少 B站视频地址");
+                yield break;
+            }
+
+            yield return EnsureVisitorCookies();
+            string resolvedUri = media.Uri.Trim();
+            if (NeedsShortUrlResolution(resolvedUri))
+                yield return ResolveShortUrl(ExtractUrlOrSelf(resolvedUri), u => resolvedUri = u);
+
+            ViewInfo info = null;
+            string error = null;
+            if (TryExtractPgcId(resolvedUri, out long epId, out long seasonId))
+            {
+                yield return FetchPgcSeasonInfo(epId, seasonId, (v, e) => { info = v; error = e; });
+            }
+            else
+            {
+                yield return FetchViewInfo(resolvedUri, (v, e) => { info = v; error = e; });
+                if (info != null && info.RedirectEpId > 0)
+                {
+                    ViewInfo pgcInfo = null;
+                    string pgcErr = null;
+                    yield return FetchPgcSeasonInfo(info.RedirectEpId, 0L, (v, e) => { pgcInfo = v; pgcErr = e; });
+                    if (pgcInfo != null) info = pgcInfo;
+                    else if (!string.IsNullOrEmpty(pgcErr)) error = pgcErr;
+                }
+            }
+
+            if (info == null)
+            {
+                done?.Invoke(null, string.IsNullOrEmpty(error) ? "获取 B站分 P 列表失败" : error);
+                yield break;
+            }
+
+            var result = new List<PlaybackPartInfo>(info.Parts.Count);
+            for (int i = 0; i < info.Parts.Count; i++)
+            {
+                var p = info.Parts[i];
+                result.Add(new PlaybackPartInfo
+                {
+                    Page = p.Page,
+                    Cid = p.Cid,
+                    EpisodeId = p.EpisodeId,
+                    AvmFileId = 0,
+                    Label = p.Label,
+                    DurationSeconds = p.DurationSeconds,
+                    Url = p.Url
+                });
+            }
+            done?.Invoke(result, null);
+        }
+
+        public IEnumerator ResolveOnlineSource(
+            CatalogMedia media,
+            int partPage,
+            string preferredQuality,
+            Action<PlaybackSourceDescriptor> done,
+            bool forceRefresh = false)
+        {
+            if (media == null || string.IsNullOrWhiteSpace(media.Uri))
+            {
+                done?.Invoke(new PlaybackSourceDescriptor { Source = "bilibili", Error = "缺少视频地址" });
+                yield break;
+            }
+
+            yield return EnsureVisitorCookies();
+            string resolvedUri = media.Uri.Trim();
+            if (NeedsShortUrlResolution(resolvedUri))
+                yield return ResolveShortUrl(ExtractUrlOrSelf(resolvedUri), u => resolvedUri = u);
+
+            bool inputIsPgc = TryExtractPgcId(resolvedUri, out long requestedEpId, out long requestedSeasonId);
+            int urlPage = ExtractExplicitPageNumber(resolvedUri);
+            int requestedPage = partPage > 0 ? partPage : urlPage;
+
+            ViewInfo info = null;
+            string viewError = null;
+            if (inputIsPgc)
+            {
+                yield return FetchPgcSeasonInfo(requestedEpId, requestedSeasonId, (v, e) => { info = v; viewError = e; });
+            }
+            else
+            {
+                yield return FetchViewInfo(resolvedUri, (v, e) => { info = v; viewError = e; });
+                if (info != null && info.RedirectEpId > 0)
+                {
+                    requestedEpId = info.RedirectEpId;
+                    ViewInfo pgcInfo = null;
+                    string pgcErr = null;
+                    yield return FetchPgcSeasonInfo(info.RedirectEpId, 0L, (v, e) => { pgcInfo = v; pgcErr = e; });
+                    if (pgcInfo != null) info = pgcInfo;
+                    else if (!string.IsNullOrEmpty(pgcErr)) viewError = pgcErr;
+                }
+            }
+
+            if (info == null || (!info.IsPgc && string.IsNullOrEmpty(info.Bvid)))
+            {
+                done?.Invoke(new PlaybackSourceDescriptor
+                {
+                    Source = "bilibili",
+                    Title = media.Title ?? "",
+                    Error = string.IsNullOrEmpty(viewError) ? "B站视频信息获取失败" : viewError
+                });
+                yield break;
+            }
+
+            if (info.IsPgc)
+            {
+                yield return ResolvePgcSourceDescriptor(media, info, partPage, requestedEpId, preferredQuality, forceRefresh, done);
+                yield break;
+            }
+
+            if (requestedPage <= 0 && partPage <= 0 && media.BilibiliCid > 0 && info.Parts.Count > 1)
+            {
+                int cidIdx = info.Parts.FindIndex(p => p.Cid == media.BilibiliCid);
+                if (cidIdx >= 0)
+                    requestedPage = info.Parts[cidIdx].Page > 0 ? info.Parts[cidIdx].Page : (cidIdx + 1);
+            }
+            if (requestedPage <= 0) requestedPage = 1;
+
+            int clampedPage = info.Parts.Count > 0 ? Mathf.Clamp(requestedPage, 1, info.Parts.Count) : 1;
+            PlaybackPartInfo activePart = info.Parts.Count >= clampedPage
+                ? info.Parts[clampedPage - 1]
+                : new PlaybackPartInfo
+                {
+                    Page = 1,
+                    Cid = info.DefaultCid,
+                    Label = "P1",
+                    DurationSeconds = info.DurationSeconds,
+                    Url = "https://www.bilibili.com/video/" + info.Bvid
+                };
+
+            long cid = activePart.Cid > 0 ? activePart.Cid : info.DefaultCid;
+            if (cid <= 0)
+            {
+                done?.Invoke(new PlaybackSourceDescriptor
+                {
+                    Source = "bilibili",
+                    Bvid = info.Bvid,
+                    Aid = info.Aid,
+                    Title = info.Title,
+                    Error = "B站视频缺少有效 cid"
+                });
+                yield break;
+            }
+
+            double ugcDuration = activePart.DurationSeconds > 0 ? activePart.DurationSeconds : info.DurationSeconds;
+            long ugcStartMs = 0L;
+            if (media.ResumeSeconds > 0.5 && !(ugcDuration > 2d && media.ResumeSeconds >= ugcDuration - 2d))
+            {
+                bool matchesResumePart = media.BilibiliCid > 0
+                    ? cid == media.BilibiliCid
+                    : (urlPage > 0 ? clampedPage == urlPage : (partPage <= 0 || clampedPage == 1));
+                if (matchesResumePart)
+                    ugcStartMs = (long)Math.Round(media.ResumeSeconds * 1000d);
+            }
+
+            var descriptor = new PlaybackSourceDescriptor
+            {
+                ContentKey = $"bili:{info.Bvid}:p{clampedPage}:cid{cid}",
+                Source = "bilibili",
+                Bvid = info.Bvid,
+                Aid = info.Aid,
+                Cid = cid,
+                PartPage = clampedPage,
+                PartLabel = string.IsNullOrWhiteSpace(activePart.Label) ? $"P{clampedPage}" : activePart.Label,
+                Title = !string.IsNullOrEmpty(info.Title) ? info.Title : (media.Title ?? info.Bvid),
+                Author = !string.IsNullOrEmpty(info.Author) ? info.Author : (media.Author ?? ""),
+                CoverUrl = !string.IsNullOrEmpty(info.CoverUrl) ? info.CoverUrl : (media.Cover ?? ""),
+                ViewType = string.IsNullOrEmpty(media.Projection) ? DetectProjection(info.Title, info.Description) : media.Projection,
+                StereoMode = string.IsNullOrEmpty(media.Layout) ? (DetectNative3D(info.Title, info.Description, out string sm) ? sm : "mono") : media.Layout,
+                Seekable = true,
+                BypassCache = true,
+                AllowPcRtx3D = true,
+                StartPositionMs = ugcStartMs,
+                DurationSeconds = ugcDuration,
+                AuthVersion = AuthVersion,
+                Parts = info.Parts.Select(p => new PlaybackPartInfo
+                {
+                    Page = p.Page,
+                    Cid = p.Cid,
+                    EpisodeId = p.EpisodeId,
+                    AvmFileId = 0,
+                    Label = p.Label,
+                    DurationSeconds = p.DurationSeconds,
+                    Url = p.Url
+                }).ToList()
+            };
+
+            // 1. Primary: WBI DASH PlayURL (qn=120, fourk=1, fnval=3472 SDR-only, fnver=0)
+            JObject dashData = null;
+            string dashErr = null;
+            yield return FetchDashPlayUrl(info.Bvid, cid, forceRefresh, (d, e) => { dashData = d; dashErr = e; });
+
+            if (dashData != null && TryPopulateDashDescriptor(dashData, preferredQuality, descriptor))
+            {
+                done?.Invoke(descriptor);
+                yield break;
+            }
+
+            // 2. Fallback: HTML5 durl PlayURL (qn=80, fnval=1, platform=html5) populating ALL durl[] segments!
+            JObject durlData = null;
+            string durlErr = null;
+            yield return FetchDurlPlayUrl(info.Bvid, cid, (d, e) => { durlData = d; durlErr = e; });
+
+            if (durlData != null && TryPopulateDurlDescriptor(durlData, descriptor))
+            {
+                done?.Invoke(descriptor);
+                yield break;
+            }
+
+            descriptor.Error = !string.IsNullOrEmpty(durlErr) ? durlErr
+                : !string.IsNullOrEmpty(dashErr) ? dashErr
+                : "B站暂未返回可用的播放地址";
+            done?.Invoke(descriptor);
+        }
+
+        IEnumerator ResolvePgcSourceDescriptor(
+            CatalogMedia media,
+            ViewInfo info,
+            int explicitPartPage,
+            long requestedEpId,
+            string preferredQuality,
+            bool forceRefresh,
+            Action<PlaybackSourceDescriptor> done)
+        {
+            PlaybackPartInfo activePart = null;
+            if (explicitPartPage > 0 && info.Parts.Count > 0)
+            {
+                int idx = Mathf.Clamp(explicitPartPage - 1, 0, info.Parts.Count - 1);
+                activePart = info.Parts[idx];
+            }
+            else if (requestedEpId > 0)
+            {
+                activePart = info.Parts.FirstOrDefault(p => p.EpisodeId == requestedEpId);
+                if (activePart == null)
+                {
+                    done?.Invoke(new PlaybackSourceDescriptor
+                    {
+                        Source = "bilibili",
+                        IsPgc = true,
+                        BilibiliEpisodeId = requestedEpId,
+                        BilibiliSeasonId = info.SeasonId,
+                        Title = !string.IsNullOrEmpty(info.Title) ? info.Title : (media?.Title ?? ("ep" + requestedEpId)),
+                        Error = $"未找到指定的番剧分集 (ep{requestedEpId})"
+                    });
+                    yield break;
+                }
+            }
+            if (activePart == null && media != null && media.BilibiliCid > 0)
+                activePart = info.Parts.FirstOrDefault(p => p.Cid == media.BilibiliCid);
+            if (activePart == null && info.ActiveEpId > 0)
+                activePart = info.Parts.FirstOrDefault(p => p.EpisodeId == info.ActiveEpId);
+            if (activePart == null && info.Parts.Count > 0)
+                activePart = info.Parts[0];
+
+            long epId = activePart != null && activePart.EpisodeId > 0 ? activePart.EpisodeId : info.ActiveEpId;
+            long cid = activePart != null && activePart.Cid > 0 ? activePart.Cid : info.DefaultCid;
+            int clampedPage = activePart != null && activePart.Page > 0 ? activePart.Page : 1;
+
+            long aid = info.Aid;
+            string bvid = info.Bvid ?? "";
+            if (epId > 0 && info.EpisodeMeta.TryGetValue(epId, out var meta))
+            {
+                if (meta.aid > 0) aid = meta.aid;
+                if (!string.IsNullOrEmpty(meta.bvid)) bvid = meta.bvid;
+            }
+
+            if (epId <= 0 || cid <= 0)
+            {
+                done?.Invoke(new PlaybackSourceDescriptor
+                {
+                    Source = "bilibili",
+                    IsPgc = true,
+                    BilibiliEpisodeId = epId,
+                    BilibiliSeasonId = info.SeasonId,
+                    Title = !string.IsNullOrEmpty(info.Title) ? info.Title : (media.Title ?? ""),
+                    Error = "番剧缺少有效的分集或 cid"
+                });
+                yield break;
+            }
+
+            double pgcDuration = (activePart != null && activePart.DurationSeconds > 0) ? activePart.DurationSeconds : info.DurationSeconds;
+            long pgcStartMs = 0L;
+            if (media != null && media.ResumeSeconds > 0.5 && !(pgcDuration > 2d && media.ResumeSeconds >= pgcDuration - 2d))
+            {
+                bool matchesResumeEp = media.BilibiliCid > 0
+                    ? cid == media.BilibiliCid
+                    : (requestedEpId > 0 ? epId == requestedEpId : explicitPartPage <= 0);
+                if (matchesResumeEp)
+                    pgcStartMs = (long)Math.Round(media.ResumeSeconds * 1000d);
+            }
+
+            var descriptor = new PlaybackSourceDescriptor
+            {
+                ContentKey = $"bili:pgc:ep{epId}:cid{cid}",
+                Source = "bilibili",
+                Bvid = bvid,
+                Aid = aid,
+                Cid = cid,
+                BilibiliEpisodeId = epId,
+                BilibiliSeasonId = info.SeasonId,
+                IsPgc = true,
+                PartPage = clampedPage,
+                PartLabel = activePart?.Label ?? $"第{clampedPage}话",
+                Title = !string.IsNullOrEmpty(info.Title) ? info.Title : (media.Title ?? ("ep" + epId)),
+                Author = !string.IsNullOrEmpty(info.Author) ? info.Author : (media.Author ?? "哔哩哔哩番剧"),
+                CoverUrl = !string.IsNullOrEmpty(info.CoverUrl) ? info.CoverUrl : (media.Cover ?? ""),
+                ViewType = string.IsNullOrEmpty(media.Projection) ? DetectProjection(info.Title, info.Description) : media.Projection,
+                StereoMode = string.IsNullOrEmpty(media.Layout) ? (DetectNative3D(info.Title, info.Description, out string sm) ? sm : "mono") : media.Layout,
+                Seekable = true,
+                BypassCache = true,
+                AllowPcRtx3D = true,
+                StartPositionMs = pgcStartMs,
+                DurationSeconds = pgcDuration,
+                AuthVersion = AuthVersion,
+                Parts = info.Parts.Select(p => new PlaybackPartInfo
+                {
+                    Page = p.Page,
+                    Cid = p.Cid,
+                    EpisodeId = p.EpisodeId,
+                    AvmFileId = 0,
+                    Label = p.Label,
+                    DurationSeconds = p.DurationSeconds,
+                    Url = p.Url
+                }).ToList()
+            };
+
+            JObject pgcData = null;
+            string pgcErr = null;
+            yield return FetchPgcPlayUrl(epId, cid, forceRefresh, (d, e) => { pgcData = d; pgcErr = e; });
+
+            if (pgcData != null && TryPopulateDashDescriptor(pgcData, preferredQuality, descriptor))
+            {
+                done?.Invoke(descriptor);
+                yield break;
+            }
+            if (pgcData != null && TryPopulateDurlDescriptor(pgcData, descriptor))
+            {
+                done?.Invoke(descriptor);
+                yield break;
+            }
+
+            descriptor.Error = !string.IsNullOrEmpty(pgcErr) ? pgcErr : "番剧暂未返回可用的播放地址（可能需要大会员或存在地区限制）";
+            done?.Invoke(descriptor);
+        }
+
+        internal sealed class VideoShots
+        {
+            internal int Columns, Rows;
+            internal int[] Seconds;
+            internal string[] Sheets;
+
+            internal string Locate(long ms, out Rect uv)
+            {
+                int target = (int)(ms / 1000);
+                int index = Array.BinarySearch(Seconds, target);
+                if (index < 0) index = Math.Max(0, ~index - 1);
+                else while (index + 1 < Seconds.Length && Seconds[index + 1] == target) index++;
+                int cell = index % (Columns * Rows);
+                // The first image is top left. Unity UVs start at the bottom.
+                uv = new Rect((cell % Columns) / (float)Columns, (Rows - 1 - cell / Columns) / (float)Rows,
+                              1f / Columns, 1f / Rows);
+                return Sheets[index / (Columns * Rows)];
+            }
+        }
+
+        VideoShots lastShots;
+        string lastShotsUrl;
+
+        internal IEnumerator FetchVideoShots(string bvid, long cid, Action<VideoShots> done)
+        {
+            string url = ApiOrigin + "/x/player/videoshot?bvid=" + Uri.EscapeDataString(bvid) + "&cid=" + cid + "&index=1";
+            if (lastShotsUrl == url && lastShots != null)
+            {
+                done(lastShots);
+                yield break;
+            }
+            JObject response = null;
+            yield return SendJsonGet(url, (json, _, _, _) => response = json, timeoutSec: 4);
+            VideoShots shots = null;
+            try
+            {
+                if ((int?)response?["code"] == 0 && response["data"] is JObject data)
+                    shots = ParseVideoShots(data);
+            }
+            catch (Exception e) when (e is JsonException or InvalidCastException or ArgumentException or FormatException or OverflowException)
+            {
+                // An unavailable preview must leave normal playback and seeking intact.
+            }
+            if (shots != null)
+            {
+                lastShotsUrl = url;
+                lastShots = shots;
+            }
+            done(shots);
+        }
+
+        VideoShots ParseVideoShots(JObject data)
+        {
+            int cols = (int?)data["img_x_len"] ?? 0, rows = (int?)data["img_y_len"] ?? 0;
+            if (cols < 1 || cols > 20 || rows < 1 || rows > 20 ||
+                data["index"] is not JArray times || times.Count < 1 || times.Count > 65536 ||
+                data["image"] is not JArray images || images.Count < 1 || images.Count > 512) return null;
+            // Bilibili pvdata always prefixes a leading placeholder 0 before the sampled timestamps.
+            int skip = times.Count > 1 && (int)times[0] == 0 ? 1 : 0;
+            var seconds = times.Skip(skip).Select(t => (int)t).ToArray();
+            if (seconds.Length < 1 || seconds.Length > cols * rows * images.Count || seconds[0] < 0) return null;
+            for (int i = 1; i < seconds.Length; i++)
+                if (seconds[i] < seconds[i - 1]) return null;
+            var sheets = new string[images.Count];
+            string fixture = ResolvePreviewOrigin();
+            for (int i = 0; i < images.Count; i++)
+            {
+                var url = NormalizeImageUrl((string)images[i]);
+                if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.UserInfo.Length != 0 ||
+                    url.Contains("\\") || uri.Fragment.Length != 0) return null;
+                if (string.IsNullOrEmpty(fixture) || uri.GetLeftPart(UriPartial.Authority) != fixture)
+                {
+                    if (uri.Scheme != "https" || !uri.IsDefaultPort ||
+                        !uri.Host.EndsWith(".hdslb.com", StringComparison.OrdinalIgnoreCase)) return null;
+                    // Newer sheets can decode to 49 MiB. Request a smaller grid before decoding on Quest.
+                    if (uri.Query.Length == 0 && ((int?)data["img_x_size"] ?? 0) > 160)
+                        url += "@" + (cols * 160) + "w_" + (rows * 90) + "h.jpg";
+                }
+                sheets[i] = url;
+            }
+            return new VideoShots { Columns = cols, Rows = rows, Seconds = seconds, Sheets = sheets };
+        }
+
+        internal static UnityWebRequest RequestVideoSheet(string url)
+        {
+            var request = UnityWebRequestTexture.GetTexture(url, nonReadable: true);
+            request.SetRequestHeader("Referer", DefaultReferer);
+            request.SetRequestHeader("User-Agent", DefaultUserAgent);
+            return request;
+        }
+
+        IEnumerator FetchViewInfo(string uriOrId, Action<ViewInfo, string> done)
+        {
+            string bvid = "";
+            string aidStr = "";
+            var bvMatch = BvRe.Match(uriOrId ?? "");
+            if (bvMatch.Success) bvid = bvMatch.Groups[1].Value;
+            else
+            {
+                var avMatch = AvRe.Match(uriOrId ?? "");
+                if (avMatch.Success) aidStr = avMatch.Groups[1].Value;
+            }
+            if (string.IsNullOrEmpty(bvid) && string.IsNullOrEmpty(aidStr))
+            {
+                done?.Invoke(null, "无法识别 B站视频 BV/av 编号");
+                yield break;
+            }
+
+            string cacheKey = $"{AuthVersion}|{(string.IsNullOrEmpty(bvid) ? "av" + aidStr : bvid)}";
+            if (viewCache.TryGetValue(cacheKey, out var cached) &&
+                (Time.unscaledTime - cached.fetchedAt) < ViewCacheTtlSeconds)
+            {
+                done?.Invoke(cached.info, null);
+                yield break;
+            }
+
+            string query = !string.IsNullOrEmpty(bvid) ? "bvid=" + Uri.EscapeDataString(bvid) : "aid=" + Uri.EscapeDataString(aidStr);
+            JObject json = null;
+            long httpCode = 0;
+            yield return SendJsonGet(ApiOrigin + "/x/web-interface/view?" + query, (j, c, _, __) => { json = j; httpCode = c; });
+
+            if (json == null)
+            {
+                done?.Invoke(null, FormatNetworkError(httpCode, "查询 B站视频信息失败"));
+                yield break;
+            }
+            int code = (int?)json["code"] ?? -1;
+            var data = json["data"] as JObject;
+            if (code != 0 || data == null)
+            {
+                string msg = (string)json["message"] ?? $"code={code}";
+                done?.Invoke(null, "B站视频不可用：" + msg);
+                yield break;
+            }
+
+            string resolvedBvid = ((string)data["bvid"] ?? bvid).Trim();
+            long aid = (long?)data["aid"] ?? 0L;
+            long defaultCid = (long?)data["cid"] ?? 0L;
+            long redirectEpId = 0L;
+            string redirectUrl = ((string)data["redirect_url"] ?? "").Trim();
+            if (!string.IsNullOrEmpty(redirectUrl))
+            {
+                var redMatch = RedirectEpRe.Match(redirectUrl);
+                if (redMatch.Success && long.TryParse(redMatch.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedRedEp) && parsedRedEp > 0)
+                    redirectEpId = parsedRedEp;
+            }
+
+            var owner = data["owner"] as JObject;
+            var info = new ViewInfo
+            {
+                Bvid = resolvedBvid,
+                Aid = aid,
+                DefaultCid = defaultCid,
+                RedirectEpId = redirectEpId,
+                Title = StripHtmlTags((string)data["title"] ?? resolvedBvid),
+                Author = ((string)owner?["name"] ?? "B站UP主").Trim(),
+                CoverUrl = NormalizeImageUrl((string)data["pic"]),
+                AvatarUrl = NormalizeImageUrl((string)owner?["face"] ?? (string)data["pic"]),
+                DurationSeconds = ParseDuration(data["duration"]),
+                Description = (string)data["desc"] ?? ""
+            };
+
+            var pages = data["pages"] as JArray;
+            if (pages != null && pages.Count > 0)
+            {
+                for (int i = 0; i < pages.Count; i++)
+                {
+                    if (pages[i] is not JObject pObj) continue;
+                    int pNo = (int?)pObj["page"] ?? (i + 1);
+                    if (pNo <= 0) pNo = i + 1;
+                    long pCid = (long?)pObj["cid"] ?? 0L;
+                    string partTitle = StripHtmlTags((string)pObj["part"] ?? "");
+                    double pDur = ParseDuration(pObj["duration"]);
+                    // Store clean partTitle without prepending "P{pNo} " so VideoPlayerManager.FormatOnlinePartLabel never double-prefixes.
+                    // When partTitle is empty on multi-P videos, leave Label empty so FormatOnlinePartLabel renders "P{pNo}" instead of "P{pNo} P{pNo}".
+                    string label = string.IsNullOrWhiteSpace(partTitle)
+                        ? (pages.Count == 1 ? $"P{pNo}" : "")
+                        : partTitle;
+                    info.Parts.Add(new PlaybackPartInfo
+                    {
+                        Page = pNo,
+                        Cid = pCid,
+                        AvmFileId = 0,
+                        Label = label,
+                        DurationSeconds = pDur > 0 ? pDur : info.DurationSeconds,
+                        Url = $"https://www.bilibili.com/video/{resolvedBvid}" + (pNo > 1 ? $"?p={pNo}" : "")
+                    });
+                }
+            }
+            else if (defaultCid > 0)
+            {
+                info.Parts.Add(new PlaybackPartInfo
+                {
+                    Page = 1,
+                    Cid = defaultCid,
+                    AvmFileId = 0,
+                    Label = "P1",
+                    DurationSeconds = info.DurationSeconds,
+                    Url = "https://www.bilibili.com/video/" + resolvedBvid
+                });
+            }
+
+            if (viewCache.Count > 128) viewCache.Clear();
+            viewCache[cacheKey] = (Time.unscaledTime, info);
+            done?.Invoke(info, null);
+        }
+
+        IEnumerator FetchPgcSeasonInfo(long epId, long seasonId, Action<ViewInfo, string> done)
+        {
+            if (epId <= 0 && seasonId <= 0)
+            {
+                done?.Invoke(null, "缺少番剧 ep_id 或 season_id");
+                yield break;
+            }
+
+            string cacheKey = $"{AuthVersion}|pgc|{(epId > 0 ? "ep" + epId : "ss" + seasonId)}";
+            if (viewCache.TryGetValue(cacheKey, out var cached) &&
+                (Time.unscaledTime - cached.fetchedAt) < ViewCacheTtlSeconds)
+            {
+                done?.Invoke(cached.info, null);
+                yield break;
+            }
+
+            string query = epId > 0
+                ? "ep_id=" + epId.ToString(CultureInfo.InvariantCulture)
+                : "season_id=" + seasonId.ToString(CultureInfo.InvariantCulture);
+
+            JObject json = null;
+            long httpCode = 0;
+            yield return SendJsonGet(ApiOrigin + "/pgc/view/web/season?" + query, (j, c, _, __) => { json = j; httpCode = c; });
+
+            if (json == null)
+            {
+                done?.Invoke(null, FormatNetworkError(httpCode, "查询 B站番剧信息失败"));
+                yield break;
+            }
+            int code = (int?)json["code"] ?? -1;
+            var result = json["result"] as JObject ?? json["data"] as JObject;
+            if (code != 0 || result == null)
+            {
+                string msg = (string)json["message"] ?? $"code={code}";
+                done?.Invoke(null, "番剧不可用：" + msg);
+                yield break;
+            }
+
+            long resolvedSeasonId = (long?)result["season_id"] ?? seasonId;
+            var upInfo = result["up_info"] as JObject;
+            string seasonTitle = StripHtmlTags((string)result["season_title"] ?? (string)result["title"] ?? "");
+            string author = ((string)upInfo?["uname"] ?? "哔哩哔哩番剧").Trim();
+            string cover = NormalizeImageUrl((string)result["cover"]);
+            string avatar = NormalizeImageUrl((string)upInfo?["avatar"] ?? (string)result["cover"]);
+            string evaluate = (string)result["evaluate"] ?? "";
+
+            var info = new ViewInfo
+            {
+                IsPgc = true,
+                SeasonId = resolvedSeasonId,
+                Title = string.IsNullOrEmpty(seasonTitle) ? (epId > 0 ? "ep" + epId : "ss" + resolvedSeasonId) : seasonTitle,
+                Author = string.IsNullOrEmpty(author) ? "哔哩哔哩番剧" : author,
+                CoverUrl = cover,
+                AvatarUrl = avatar,
+                Description = evaluate
+            };
+
+            void AppendPgcEpisodes(JArray epArray, string sectionTitle)
+            {
+                if (epArray == null) return;
+                for (int i = 0; i < epArray.Count; i++)
+                {
+                    if (epArray[i] is not JObject epObj) continue;
+                    long eId = (long?)epObj["id"] ?? (long?)epObj["ep_id"] ?? 0L;
+                    long eCid = (long?)epObj["cid"] ?? 0L;
+                    long eAid = (long?)epObj["aid"] ?? 0L;
+                    string eBvid = ((string)epObj["bvid"] ?? "").Trim();
+                    if (eId <= 0 || eCid <= 0 || info.EpisodeMeta.ContainsKey(eId)) continue;
+
+                    string epNoTitle = StripHtmlTags((string)epObj["title"] ?? "");
+                    string longTitle = StripHtmlTags((string)epObj["long_title"] ?? "");
+                    string label;
+                    if (!string.IsNullOrEmpty(epNoTitle) && !string.IsNullOrEmpty(longTitle))
+                        label = $"{epNoTitle} {longTitle}";
+                    else if (!string.IsNullOrEmpty(longTitle))
+                        label = longTitle;
+                    else if (!string.IsNullOrEmpty(epNoTitle))
+                        label = epNoTitle;
+                    else
+                        label = $"第{info.Parts.Count + 1}话";
+
+                    if (!string.IsNullOrEmpty(sectionTitle) &&
+                        !label.StartsWith(sectionTitle, StringComparison.OrdinalIgnoreCase))
+                    {
+                        label = $"{sectionTitle} · {label}";
+                    }
+
+                    double rawDur = ParseDuration(epObj["duration"]);
+                    // Bilibili /pgc/view/web/season returns duration in milliseconds (e.g. 1440000 for 24m).
+                    double epDurSec = rawDur > 10000d ? rawDur / 1000d : rawDur;
+
+                    info.Parts.Add(new PlaybackPartInfo
+                    {
+                        Page = info.Parts.Count + 1,
+                        Cid = eCid,
+                        EpisodeId = eId,
+                        AvmFileId = 0,
+                        Label = label,
+                        DurationSeconds = epDurSec,
+                        Url = $"https://www.bilibili.com/bangumi/play/ep{eId}"
+                    });
+                    info.EpisodeMeta[eId] = (eAid, eBvid);
+
+                    if (epId > 0 && eId == epId)
+                    {
+                        info.ActiveEpId = eId;
+                        info.DefaultCid = eCid;
+                        info.Aid = eAid;
+                        info.Bvid = eBvid;
+                        info.DurationSeconds = epDurSec;
+                        string epCover = NormalizeImageUrl((string)epObj["cover"]);
+                        if (string.IsNullOrEmpty(info.CoverUrl) && !string.IsNullOrEmpty(epCover))
+                            info.CoverUrl = epCover;
+                    }
+                }
+            }
+
+            AppendPgcEpisodes(result["episodes"] as JArray, null);
+            if (result["section"] is JArray sections)
+            {
+                for (int s = 0; s < sections.Count; s++)
+                {
+                    if (sections[s] is not JObject secObj) continue;
+                    string secTitle = StripHtmlTags((string)secObj["title"] ?? "").Trim();
+                    AppendPgcEpisodes(secObj["episodes"] as JArray, secTitle);
+                }
+            }
+
+            if (info.Parts.Count == 0)
+            {
+                done?.Invoke(null, "该番剧暂无可播放分集");
+                yield break;
+            }
+
+            if (epId <= 0 && info.ActiveEpId <= 0)
+            {
+                var first = info.Parts[0];
+                info.ActiveEpId = first.EpisodeId;
+                info.DefaultCid = first.Cid;
+                info.DurationSeconds = first.DurationSeconds;
+                if (info.EpisodeMeta.TryGetValue(first.EpisodeId, out var firstMeta))
+                {
+                    info.Aid = firstMeta.aid;
+                    info.Bvid = firstMeta.bvid;
+                }
+            }
+
+            if (viewCache.Count > 128) viewCache.Clear();
+            if (resolvedSeasonId > 0)
+                viewCache[$"{AuthVersion}|pgc|ss{resolvedSeasonId}"] = (Time.unscaledTime, info);
+            if (epId <= 0 || info.EpisodeMeta.ContainsKey(epId))
+                viewCache[cacheKey] = (Time.unscaledTime, info);
+            if (info.ActiveEpId > 0)
+                viewCache[$"{AuthVersion}|pgc|ep{info.ActiveEpId}"] = (Time.unscaledTime, info);
+            done?.Invoke(info, null);
+        }
+
+        IEnumerator FetchDashPlayUrl(string bvid, long cid, bool forceRefresh, Action<JObject, string> done)
+        {
+            string cacheKey = $"{AuthVersion}|{bvid}|{cid}";
+            if (!forceRefresh &&
+                dashCache.TryGetValue(cacheKey, out var cached) &&
+                (Time.unscaledTime - cached.fetchedAt) < PlayUrlCacheTtlSeconds)
+            {
+                done?.Invoke(cached.data, null);
+                yield break;
+            }
+
+            var qParams = new Dictionary<string, string>
+            {
+                ["bvid"] = bvid,
+                ["cid"] = cid.ToString(CultureInfo.InvariantCulture),
+                ["qn"] = "120",
+                ["fourk"] = "1",
+                ["fnval"] = DashFnvalSdrOnly,
+                ["fnver"] = "0",
+                ["try_look"] = "1"
+            };
+
+            JObject json = null;
+            long httpCode = 0;
+            yield return GetWbiJson("/x/player/wbi/playurl", "/x/player/playurl", qParams,
+                (j, c) => { json = j; httpCode = c; });
+
+            if (json == null)
+            {
+                done?.Invoke(null, FormatNetworkError(httpCode, "B站取流接口无响应"));
+                yield break;
+            }
+            int code = (int?)json["code"] ?? -1;
+            var data = json["data"] as JObject;
+            if (code != 0 || data == null)
+            {
+                done?.Invoke(null, $"B站取流返回错误 ({code}: {(string)json["message"] ?? ""})");
+                yield break;
+            }
+            if (data["dash"] is JObject)
+            {
+                if (dashCache.Count > 64) dashCache.Clear();
+                dashCache[cacheKey] = (Time.unscaledTime, data);
+            }
+            done?.Invoke(data, null);
+        }
+
+        IEnumerator FetchPgcPlayUrl(long epId, long cid, bool forceRefresh, Action<JObject, string> done)
+        {
+            string cacheKey = $"{AuthVersion}|pgc|{epId}|{cid}";
+            if (!forceRefresh &&
+                dashCache.TryGetValue(cacheKey, out var cached) &&
+                (Time.unscaledTime - cached.fetchedAt) < PlayUrlCacheTtlSeconds)
+            {
+                done?.Invoke(cached.data, null);
+                yield break;
+            }
+
+            var qParams = new SortedDictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["ep_id"] = epId.ToString(CultureInfo.InvariantCulture),
+                ["cid"] = cid.ToString(CultureInfo.InvariantCulture),
+                ["qn"] = "120",
+                ["fourk"] = "1",
+                ["fnval"] = DashFnvalSdrOnly,
+                ["fnver"] = "0"
+            };
+            string query = BilibiliWbiSigner.BuildEncodedQuery(qParams, filterWbiChars: false);
+            string url = ApiOrigin + "/pgc/player/web/playurl?" + query;
+
+            JObject json = null;
+            long httpCode = 0;
+            yield return SendJsonGet(url, (j, c, _, __) => { json = j; httpCode = c; });
+
+            if (json == null)
+            {
+                done?.Invoke(null, FormatNetworkError(httpCode, "B站番剧取流接口无响应"));
+                yield break;
+            }
+            int code = (int?)json["code"] ?? -1;
+            var result = json["result"] as JObject ?? json["data"] as JObject;
+            if (code != 0 || result == null)
+            {
+                string msg = code == -10403
+                    ? "当前番剧受地区或大会员限制"
+                    : $"B站番剧取流失败 ({code}: {(string)json["message"] ?? ""})";
+                done?.Invoke(null, msg);
+                yield break;
+            }
+            if (result["dash"] is JObject)
+            {
+                if (dashCache.Count > 64) dashCache.Clear();
+                dashCache[cacheKey] = (Time.unscaledTime, result);
+            }
+            done?.Invoke(result, null);
+        }
+
+        IEnumerator FetchDurlPlayUrl(string bvid, long cid, Action<JObject, string> done)
+        {
+            var qParams = new Dictionary<string, string>
+            {
+                ["bvid"] = bvid,
+                ["cid"] = cid.ToString(CultureInfo.InvariantCulture),
+                ["qn"] = "80",
+                ["fourk"] = "0",
+                ["fnval"] = "1",
+                ["platform"] = "html5",
+                ["high_quality"] = "1"
+            };
+            JObject json = null;
+            long httpCode = 0;
+            yield return GetWbiJson("/x/player/wbi/playurl", "/x/player/playurl", qParams,
+                (j, c) => { json = j; httpCode = c; });
+
+            if (json == null)
+            {
+                done?.Invoke(null, FormatNetworkError(httpCode, "B站 durl 兜底取流失败"));
+                yield break;
+            }
+            int code = (int?)json["code"] ?? -1;
+            var data = json["data"] as JObject;
+            if (code != 0 || data == null)
+            {
+                done?.Invoke(null, $"B站 durl 取流失败 ({code}: {(string)json["message"] ?? ""})");
+                yield break;
+            }
+            done?.Invoke(data, null);
+        }
+
+        sealed class DashCandidate
+        {
+            public JObject Raw;
+            public int Qn;
+            public int Width;
+            public int Height;
+            public float Fps;
+            public long Bandwidth;
+            public int CodecId;
+            public string Codecs = "";
+            public string MimeType = "video/mp4";
+            public string TierKey = "";
+            public string TierLabel = "";
+            public int TierRank;
+            public int CodecPref;
+            public List<string> Urls = new();
+        }
+
+        bool TryPopulateDashDescriptor(JObject data, string preferredQuality, PlaybackSourceDescriptor descriptor)
+        {
+            var dash = data["dash"] as JObject;
+            if (dash == null) return false;
+
+            var videoArr = dash["video"] as JArray;
+            var audioArr = dash["audio"] as JArray;
+            // Allow video-only DASH (silent videos) so we never downgrade to low-res durl.
+            if (videoArr == null || videoArr.Count == 0)
+                return false;
+
+            var allVideos = new List<DashCandidate>();
+            foreach (var vObj in videoArr.OfType<JObject>())
+            {
+                var urls = CollectMediaUrls(vObj);
+                if (urls.Count == 0) continue;
+                int qn = (int?)vObj["id"] ?? 0;
+                int w = (int?)vObj["width"] ?? 0;
+                int h = (int?)vObj["height"] ?? 0;
+                float fps = ParseFrameRate(vObj["frameRate"] ?? vObj["frame_rate"]);
+                long bw = (long?)vObj["bandwidth"] ?? 0L;
+                int codecId = (int?)vObj["codecid"] ?? 0;
+                string codecs = ((string)vObj["codecs"] ?? "").Trim();
+                string mime = ((string)vObj["mimeType"] ?? (string)vObj["mime_type"] ?? "video/mp4").Trim();
+                if (!IsQuestDecodableVideoCodec(codecId, codecs)) continue;
+
+                ClassifyQualityTier(qn, w, h, fps, out string tierKey, out string tierLabel, out int tierRank);
+                int codecPref = VideoCodecPreference(codecId, codecs, qn);
+                allVideos.Add(new DashCandidate
+                {
+                    Raw = vObj,
+                    Qn = qn,
+                    Width = w,
+                    Height = h,
+                    Fps = fps,
+                    Bandwidth = bw,
+                    CodecId = codecId,
+                    Codecs = codecs,
+                    MimeType = string.IsNullOrEmpty(mime) ? "video/mp4" : mime,
+                    TierKey = tierKey,
+                    TierLabel = tierLabel,
+                    TierRank = tierRank,
+                    CodecPref = codecPref,
+                    Urls = urls
+                });
+            }
+
+            if (allVideos.Count == 0) return false;
+
+            // Skip HDR (qn=125) and Dolby Vision (qn=126) whenever SDR alternatives exist so Quest 3 avoids PQ/DV tinting.
+            bool hasSdr = allVideos.Any(v => v.Qn != 125 && v.Qn != 126);
+            var videos = hasSdr
+                ? allVideos.Where(v => v.Qn != 125 && v.Qn != 126).ToList()
+                : allVideos;
+
+            var bestAudio = (audioArr != null && audioArr.Count > 0) ? PickBestStereoAacAudio(audioArr) : null;
+
+            // Group by distinct TierKey (preserving 8K, 4K, 1080p60, 1080p, 720p60, 720p, 480p, 360p separately).
+            var bestByTier = new Dictionary<string, DashCandidate>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < videos.Count; i++)
+            {
+                var c = videos[i];
+                if (!bestByTier.TryGetValue(c.TierKey, out var cur) || IsBetterWithinTier(c, cur))
+                    bestByTier[c.TierKey] = c;
+            }
+
+            var orderedTiers = bestByTier.Values
+                .OrderByDescending(c => c.TierRank)
+                .ThenByDescending(c => c.Fps)
+                .ThenByDescending(c => c.Bandwidth)
+                .ToList();
+
+            var qualityEntries = new List<(int rank, PlaybackQualityOption opt)>(orderedTiers.Count + 4);
+            var presentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < orderedTiers.Count; i++)
+            {
+                var t = orderedTiers[i];
+                presentKeys.Add(t.TierKey);
+                qualityEntries.Add((t.TierRank, new PlaybackQualityOption
+                {
+                    Key = t.TierKey,
+                    Label = t.TierLabel,
+                    Qn = t.Qn,
+                    Width = t.Width,
+                    Height = t.Height,
+                    Fps = t.Fps,
+                    Available = true,
+                    RequiresLogin = t.Qn >= 80
+                }));
+            }
+
+            // Surface unavailable login-required quality tiers from support_formats when guest so PlaybackFormatPopup can prompt login.
+            if (!LoggedIn && data["support_formats"] is JArray supportFormats)
+            {
+                foreach (var sf in supportFormats.OfType<JObject>())
+                {
+                    int sfQn = (int?)sf["quality"] ?? 0;
+                    if (sfQn < 80 || sfQn == 125 || sfQn == 126) continue;
+                    float estFps = (sfQn == 116 || sfQn == 74) ? 60f : 30f;
+                    ClassifyQualityTier(sfQn, 0, 0, estFps, out string sfKey, out string sfLabel, out int sfRank);
+                    if (!presentKeys.Add(sfKey)) continue;
+                    qualityEntries.Add((sfRank, new PlaybackQualityOption
+                    {
+                        Key = sfKey,
+                        Label = sfLabel,
+                        Qn = sfQn,
+                        Fps = estFps,
+                        Available = false,
+                        RequiresLogin = true
+                    }));
+                }
+            }
+
+            descriptor.Qualities.Clear();
+            foreach (var entry in qualityEntries
+                .OrderByDescending(e => e.rank)
+                .ThenByDescending(e => e.opt.Available))
+            {
+                descriptor.Qualities.Add(entry.opt);
+            }
+
+            DashCandidate chosen = SelectPreferredTier(orderedTiers, preferredQuality);
+            double dashDurationSec = ParseDuration(dash["duration"]);
+            long timelengthMs = (long?)data["timelength"] ?? 0L;
+            long durationMs = timelengthMs > 0
+                ? timelengthMs
+                : (long)Math.Round((dashDurationSec > 0 ? dashDurationSec : descriptor.DurationSeconds) * 1000d);
+            if (durationMs > 0 && descriptor.DurationSeconds <= 0)
+                descriptor.DurationSeconds = durationMs / 1000d;
+
+            var mediaHeaders = CreateMediaHeaders();
+            descriptor.ActiveQuality = chosen.TierKey;
+            descriptor.MimeType = chosen.MimeType;
+            descriptor.VideoTrack = new PlaybackTrackSpec
+            {
+                Urls = new List<string>(chosen.Urls),
+                Headers = new Dictionary<string, string>(mediaHeaders, StringComparer.OrdinalIgnoreCase),
+                MimeType = chosen.MimeType,
+                Codec = chosen.Codecs,
+                Width = chosen.Width,
+                Height = chosen.Height,
+                Fps = chosen.Fps,
+                Bandwidth = chosen.Bandwidth,
+                DurationMs = durationMs,
+                CacheKey = "",
+                BypassCache = true,
+                StrictOriginHeaders = false
+            };
+            descriptor.AudioTrack = bestAudio != null
+                ? new PlaybackTrackSpec
+                {
+                    Urls = new List<string>(bestAudio.Urls),
+                    Headers = new Dictionary<string, string>(mediaHeaders, StringComparer.OrdinalIgnoreCase),
+                    MimeType = bestAudio.MimeType,
+                    Codec = bestAudio.Codecs,
+                    Bandwidth = bestAudio.Bandwidth,
+                    DurationMs = durationMs,
+                    CacheKey = "",
+                    BypassCache = true,
+                    StrictOriginHeaders = false
+                }
+                : null;
+            return true;
+        }
+
+        bool TryPopulateDurlDescriptor(JObject data, PlaybackSourceDescriptor descriptor)
+        {
+            var durlArr = data["durl"] as JArray;
+            if (durlArr == null || durlArr.Count == 0) return false;
+
+            var mediaHeaders = CreateMediaHeaders();
+            descriptor.DurlSegments.Clear();
+            descriptor.VideoTrack = null;
+            descriptor.AudioTrack = null;
+
+            long totalMs = 0;
+            foreach (var seg in durlArr.OfType<JObject>())
+            {
+                var urls = CollectMediaUrls(seg);
+                if (urls.Count == 0) continue;
+                long segLenMs = (long?)seg["length"] ?? 0L;
+                long segSize = (long?)seg["size"] ?? 0L;
+                totalMs += Math.Max(0L, segLenMs);
+                descriptor.DurlSegments.Add(new PlaybackDurlSegment
+                {
+                    Urls = urls,
+                    Headers = new Dictionary<string, string>(mediaHeaders, StringComparer.OrdinalIgnoreCase),
+                    DurationMs = segLenMs,
+                    SizeBytes = segSize,
+                    BypassCache = true,
+                    StrictOriginHeaders = false
+                });
+            }
+
+            if (descriptor.DurlSegments.Count == 0) return false;
+            if (totalMs > 0) descriptor.DurationSeconds = totalMs / 1000d;
+
+            int qn = (int?)data["quality"] ?? 64;
+            ClassifyQualityTier(qn, 0, qn >= 80 ? 1080 : qn >= 64 ? 720 : qn >= 32 ? 480 : 360, 30f,
+                out string key, out string label, out _);
+            descriptor.ActiveQuality = key;
+            descriptor.MimeType = DetectDurlMimeType(descriptor.DurlSegments[0].Urls[0]);
+            descriptor.Qualities.Clear();
+            descriptor.Qualities.Add(new PlaybackQualityOption
+            {
+                Key = key,
+                Label = label,
+                Qn = qn,
+                Height = qn >= 80 ? 1080 : qn >= 64 ? 720 : qn >= 32 ? 480 : 360,
+                Fps = 30f,
+                Available = true
+            });
+            return true;
+        }
+
+        static string DetectDurlMimeType(string rawUrl)
+        {
+            if (string.IsNullOrWhiteSpace(rawUrl)) return "";
+            if (Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri))
+            {
+                string path = uri.AbsolutePath ?? "";
+                if (path.EndsWith(".flv", StringComparison.OrdinalIgnoreCase))
+                    return "video/x-flv";
+                if (path.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) ||
+                    path.EndsWith(".m4s", StringComparison.OrdinalIgnoreCase))
+                    return "video/mp4";
+            }
+            return "";
+        }
+
+        // ---------------------------------------------------------------------
+        // On-Device Bilibili Official & AI Subtitles
+        // ---------------------------------------------------------------------
+
+        public IEnumerator FetchPlayerSubtitles(string bvid, long aid, long cid, Action<List<PlaybackSubtitleOption>> done)
+        {
+            var results = new List<PlaybackSubtitleOption>();
+            if (cid <= 0 || (string.IsNullOrWhiteSpace(bvid) && aid <= 0))
+            {
+                done?.Invoke(results);
+                yield break;
+            }
+
+            var qParams = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["cid"] = cid.ToString(CultureInfo.InvariantCulture)
+            };
+            if (!string.IsNullOrWhiteSpace(bvid))
+                qParams["bvid"] = bvid.Trim();
+            if (aid > 0)
+                qParams["aid"] = aid.ToString(CultureInfo.InvariantCulture);
+
+            JObject json = null;
+            yield return GetWbiJson("/x/player/wbi/v2", "/x/player/v2", qParams, (j, _) => json = j, timeoutSec: 8);
+
+            var subtitles = json?["data"]?["subtitle"]?["subtitles"] as JArray;
+            if (subtitles != null)
+            {
+                foreach (var sub in subtitles.OfType<JObject>())
+                {
+                    string subUrl = NormalizeImageUrl((string)sub["subtitle_url"]);
+                    if (string.IsNullOrWhiteSpace(subUrl)) continue;
+                    string lan = ((string)sub["lan"] ?? "").Trim();
+                    string lanDoc = ((string)sub["lan_doc"] ?? lan).Trim();
+                    string id = ((string)sub["id_str"] ?? (string)sub["id"] ?? "").Trim();
+                    int aiType = (int?)sub["ai_type"] ?? 0;
+                    bool isAi = aiType > 0 || lan.StartsWith("ai-", StringComparison.OrdinalIgnoreCase);
+                    results.Add(new PlaybackSubtitleOption
+                    {
+                        Id = id,
+                        Language = lan,
+                        Label = string.IsNullOrEmpty(lanDoc) ? (isAi ? "AI 字幕" : "字幕") : lanDoc,
+                        Url = subUrl,
+                        IsAi = isAi
+                    });
+                }
+            }
+
+            done?.Invoke(results);
+        }
+
+        public IEnumerator DownloadBilibiliSubtitleTrack(PlaybackSubtitleOption option, Action<SubtitleTrack, string> done)
+        {
+            if (option == null || string.IsNullOrWhiteSpace(option.Url))
+            {
+                done?.Invoke(null, "字幕地址无效");
+                yield break;
+            }
+
+            string url = NormalizeImageUrl(option.Url);
+            if (!IsAllowedSubtitleUrl(url))
+            {
+                done?.Invoke(null, "B站字幕地址不符合安全策略");
+                yield break;
+            }
+
+            string cookieHeader = BuildCookieHeaderForUrl(url, cookies);
+#if ABPLAYER_FIELD_DEBUG
+            long startedTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            string safeRoute = SafeRouteForDebug(url);
+#endif
+
+            using var req = UnityWebRequest.Get(url);
+            req.timeout = 10;
+            req.redirectLimit = 0;
+            req.SetRequestHeader("User-Agent", DefaultUserAgent);
+            req.SetRequestHeader("Referer", DefaultReferer);
+            if (!string.IsNullOrEmpty(cookieHeader))
+                req.SetRequestHeader("Cookie", cookieHeader);
+
+            yield return req.SendWebRequest();
+
+            long code = req.responseCode;
+            string raw = req.downloadHandler?.text;
+            JObject json = null;
+            if (req.result == UnityWebRequest.Result.Success && !string.IsNullOrWhiteSpace(raw))
+            {
+                try { json = JObject.Parse(raw); }
+                catch (JsonException) { }
+            }
+            bool ok = req.result == UnityWebRequest.Result.Success && json != null;
+#if ABPLAYER_FIELD_DEBUG
+            long ms = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - startedTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            FieldDebug.FieldDebugRecorder.RecordHttp("bilibili", "GET", safeRoute, code, ms, ok, ok ? "" : (req.error ?? "parse_failed"));
+#endif
+            if (!ok)
+            {
+                done?.Invoke(null, code == 0 ? "B站字幕下载失败，请检查网络" : $"B站字幕下载失败 (HTTP {code})");
+                yield break;
+            }
+
+            var body = json["body"] as JArray;
+            if (body == null || body.Count == 0)
+            {
+                done?.Invoke(null, "B站字幕内容为空");
+                yield break;
+            }
+
+            // Leave track.Id empty (PC Spatial translation ID) so local Bilibili tracks never hit PC translation endpoints.
+            var track = new SubtitleTrack
+            {
+                Id = "",
+                SourceId = option.Id ?? "",
+                Kind = option.IsAi ? "platform_asr" : "platform",
+                Language = option.Language ?? "",
+                JsonUrl = url
+            };
+
+            for (int i = 0; i < body.Count; i++)
+            {
+                if (body[i] is not JObject row) continue;
+                double fromSec = (double?)row["from"] ?? 0d;
+                double toSec = (double?)row["to"] ?? 0d;
+                string content = ((string)row["content"] ?? "").Trim();
+                if (string.IsNullOrEmpty(content)) continue;
+                long startMs = (long)Math.Round(Math.Max(0d, fromSec) * 1000d);
+                long endMs = (long)Math.Round(Math.Max(0d, toSec) * 1000d);
+                if (endMs <= startMs) continue;
+                track.Cues.Add(new SubtitleCue
+                {
+                    Id = (i + 1).ToString(CultureInfo.InvariantCulture),
+                    StartMs = startMs,
+                    EndMs = endMs,
+                    Text = content,
+                    Translation = ""
+                });
+            }
+
+            if (track.Cues.Count == 0)
+            {
+                done?.Invoke(null, "B站字幕内容为空");
+                yield break;
+            }
+
+            track.RebuildIndex();
+            done?.Invoke(track, null);
+        }
+
+        // ---------------------------------------------------------------------
+        // Codec & Quality Selection Helpers
+        // ---------------------------------------------------------------------
+
+        sealed class AudioCandidate
+        {
+            public List<string> Urls;
+            public string MimeType;
+            public string Codecs;
+            public long Bandwidth;
+            public bool IsStereoAac;
+        }
+
+        AudioCandidate PickBestStereoAacAudio(JArray audioArr)
+        {
+            AudioCandidate best = null;
+            foreach (var aObj in audioArr.OfType<JObject>())
+            {
+                var urls = CollectMediaUrls(aObj);
+                if (urls.Count == 0) continue;
+                string codecs = ((string)aObj["codecs"] ?? "").Trim();
+                string mime = ((string)aObj["mimeType"] ?? (string)aObj["mime_type"] ?? "audio/mp4").Trim();
+                long bw = (long?)aObj["bandwidth"] ?? 0L;
+                string cLow = codecs.ToLowerInvariant();
+                // Prefer stereo AAC (mp4a.40.2) for Quest 3 HRTF PCM16 compatibility over E-AC3/AC3/FLAC.
+                bool isStereoAac = cLow.StartsWith("mp4a", StringComparison.Ordinal) ||
+                                   (cLow.Length == 0 && mime.IndexOf("audio/mp4", StringComparison.OrdinalIgnoreCase) >= 0);
+                var cand = new AudioCandidate
+                {
+                    Urls = urls,
+                    MimeType = string.IsNullOrEmpty(mime) ? "audio/mp4" : mime,
+                    Codecs = codecs,
+                    Bandwidth = bw,
+                    IsStereoAac = isStereoAac
+                };
+                if (best == null ||
+                    (cand.IsStereoAac && !best.IsStereoAac) ||
+                    (cand.IsStereoAac == best.IsStereoAac && cand.Bandwidth > best.Bandwidth))
+                {
+                    best = cand;
+                }
+            }
+            return best;
+        }
+
+        List<string> CollectMediaUrls(JObject obj)
+        {
+            var raw = new List<string>();
+            void Add(string u)
+            {
+                if (string.IsNullOrWhiteSpace(u)) return;
+                string trimmed = u.Trim();
+                if (IsAllowedMediaUrl(trimmed) && !raw.Contains(trimmed))
+                    raw.Add(trimmed);
+            }
+            Add((string)obj["baseUrl"]);
+            Add((string)obj["base_url"]);
+            Add((string)obj["url"]);
+            foreach (string key in new[] { "backupUrl", "backup_url" })
+            {
+                if (obj[key] is JArray arr)
+                {
+                    foreach (var item in arr) Add((string)item);
+                }
+            }
+            return raw;
+        }
+
+        public static float ParseFrameRate(JToken token)
+        {
+            if (token == null || token.Type == JTokenType.Null) return 0f;
+            if (token.Type == JTokenType.Float || token.Type == JTokenType.Integer)
+                return Math.Max(0f, token.Value<float>());
+            string s = token.ToString().Trim();
+            if (s.Length == 0) return 0f;
+            int slash = s.IndexOf('/');
+            if (slash > 0)
+            {
+                if (double.TryParse(s.Substring(0, slash), NumberStyles.Float, CultureInfo.InvariantCulture, out double num) &&
+                    double.TryParse(s.Substring(slash + 1), NumberStyles.Float, CultureInfo.InvariantCulture, out double den) &&
+                    den > 0d)
+                {
+                    return (float)(num / den);
+                }
+                return 0f;
+            }
+            return float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float v) && v > 0f ? v : 0f;
+        }
+
+        static bool IsQuestDecodableVideoCodec(int codecId, string codecs)
+        {
+            string c = (codecs ?? "").ToLowerInvariant();
+            // Reject Dolby Vision codecs (Profile 5/8) even when tagged codecId == 12 (HEVC) to avoid purple/green output on Quest 3.
+            if (c.StartsWith("dvh1", StringComparison.Ordinal) ||
+                c.StartsWith("dvhe", StringComparison.Ordinal) ||
+                c.StartsWith("dav1", StringComparison.Ordinal))
+                return false;
+            if (c.StartsWith("avc", StringComparison.Ordinal) || codecId == 7) return true;
+            if (c.StartsWith("hev", StringComparison.Ordinal) || c.StartsWith("hvc", StringComparison.Ordinal) || codecId == 12) return true;
+            if (c.StartsWith("av01", StringComparison.Ordinal) || codecId == 13) return true;
+            return codecId == 0 && string.IsNullOrEmpty(c);
+        }
+
+        static int VideoCodecPreference(int codecId, string codecs, int qn)
+        {
+            string c = (codecs ?? "").ToLowerInvariant();
+            bool isAvc = c.StartsWith("avc", StringComparison.Ordinal) || codecId == 7;
+            bool isHevc = c.StartsWith("hev", StringComparison.Ordinal) || c.StartsWith("hvc", StringComparison.Ordinal) || codecId == 12;
+            bool isAv1 = c.StartsWith("av01", StringComparison.Ordinal) || codecId == 13;
+            // Quest 3 MediaCodec decodes HEVC/AVC/AV1 in hardware; prefer HEVC for 4K+, AVC >= HEVC > AV1 for <=1080p.
+            if (qn >= 120)
+                return isHevc ? 3 : isAvc ? 2 : isAv1 ? 1 : 0;
+            return isAvc ? 3 : isHevc ? 2 : isAv1 ? 1 : 0;
+        }
+
+        public static void ClassifyQualityTier(int qn, int width, int height, float fps, out string key, out string label, out int rank)
+        {
+            bool highFps = fps >= 48f;
+            int shortEdge = (width > 0 && height > 0) ? Math.Min(width, height) : Math.Max(width, height);
+
+            if (qn == 127 || shortEdge >= 4000)
+            {
+                key = "8k"; label = "8K"; rank = 900; return;
+            }
+            if (qn == 120 || qn == 125 || qn == 126 || shortEdge >= 2000)
+            {
+                key = "4k"; label = highFps ? "4K 60" : "4K"; rank = highFps ? 810 : 800; return;
+            }
+            if (qn == 116 || (shortEdge >= 1000 && highFps))
+            {
+                key = "1080p60"; label = "1080P60"; rank = 700; return;
+            }
+            if (qn == 112 || qn == 80 || shortEdge >= 1000)
+            {
+                key = "1080p"; label = qn == 112 ? "1080P 高码" : "1080P"; rank = 600; return;
+            }
+            if (qn == 74 || (shortEdge >= 700 && highFps))
+            {
+                key = "720p60"; label = "720P60"; rank = 500; return;
+            }
+            if (qn == 64 || shortEdge >= 700)
+            {
+                key = "720p"; label = "720P"; rank = 400; return;
+            }
+            if (qn == 32 || shortEdge >= 450)
+            {
+                key = "480p"; label = "480P"; rank = 300; return;
+            }
+            key = "360p"; label = "360P"; rank = 200;
+        }
+
+        static bool IsBetterWithinTier(DashCandidate candidate, DashCandidate current)
+        {
+            // Prefer 1080P+ (qn=112) over standard 1080P (qn=80) inside the non-60fps 1080p tier, then codec pref, then bandwidth.
+            if (candidate.Qn != current.Qn) return candidate.Qn > current.Qn;
+            if (candidate.CodecPref != current.CodecPref) return candidate.CodecPref > current.CodecPref;
+            return candidate.Bandwidth > current.Bandwidth;
+        }
+
+        static DashCandidate SelectPreferredTier(List<DashCandidate> orderedHighToLow, string preferredQuality)
+        {
+            string pref = (preferredQuality ?? "").Trim().ToLowerInvariant();
+            if (pref.Length == 0 || pref == "auto")
+            {
+                // Cap default auto selection at <= 4K (rank <= 810) to avoid accidental 8K decode stutter on Quest 3.
+                for (int i = 0; i < orderedHighToLow.Count; i++)
+                {
+                    if (orderedHighToLow[i].TierRank <= 810)
+                        return orderedHighToLow[i];
+                }
+                return orderedHighToLow[0];
+            }
+
+            // 1. Exact tier key or numeric qn match
+            for (int i = 0; i < orderedHighToLow.Count; i++)
+            {
+                var c = orderedHighToLow[i];
+                if (string.Equals(c.TierKey, pref, StringComparison.OrdinalIgnoreCase) ||
+                    c.Qn.ToString(CultureInfo.InvariantCulture) == pref)
+                    return c;
+            }
+
+            // 2. Cap-based graceful match (e.g. "2k" -> highest <= 1440p; "4k" when guest -> highest available)
+            int desiredRank = pref switch
+            {
+                "8k" => 900,
+                "4k" or "2160p" => 810,
+                "2k" or "1440p" => 750,
+                "1080p60" => 700,
+                "1080p" or "1080p+" => 600,
+                "720p60" => 500,
+                "720p" => 400,
+                "480p" => 300,
+                "360p" => 200,
+                _ => 810
+            };
+
+            for (int i = 0; i < orderedHighToLow.Count; i++)
+            {
+                if (orderedHighToLow[i].TierRank <= desiredRank)
+                    return orderedHighToLow[i];
+            }
+            return orderedHighToLow[orderedHighToLow.Count - 1];
+        }
+    }
+}

@@ -1,0 +1,1188 @@
+"""Run the real ABPlayer scene in Play Mode against loopback AVM and spatial fixtures."""
+import argparse
+import hashlib
+import io
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
+
+
+def make_media(root, run=None, preset=None, cover_pattern="lines"):
+    if preset == "panel-sweep":
+        from PIL import Image, ImageDraw
+        for i in range(12):
+            ref = i % 6 == 1
+            light = (225, 222, 212) if i < 6 else (40, 56, 75)
+            img = Image.new("RGB", (480, 270), (218, 12, 206) if ref else light)
+            draw = ImageDraw.Draw(img)
+            if ref:
+                draw.rectangle((24, 24, 455, 245), fill="white")
+                for x in range(32, 446, 12):
+                    draw.rectangle((x, 34, x+5, 233), fill="black")
+            elif cover_pattern == "leaves":
+                import random
+                rng = random.Random(178 + i)
+                for k in range(1600):
+                    radius = max(1, int(65 / (1 + k * .011)))
+                    x, y = rng.randrange(-radius, 480), rng.randrange(-radius, 270)
+                    level = rng.randrange(16, 180) if i < 6 else rng.randrange(90, 230)
+                    fill = tuple(max(0, min(255, level + rng.randrange(-75, 76))) for _ in range(3))
+                    draw.ellipse((x, y, x+2*radius, y+2*radius), fill=fill)
+                draw.text((28, 45), f"AVM {i % 6 + 1}", fill="white", stroke_width=1, stroke_fill="black")
+            else:
+                pitch = (3, 9, 17)[i % 3] if i < 6 else (25, 47, 76)[i % 3]
+                for x in range(-270, 480, pitch):
+                    draw.line((x, 0, x+270, 269), fill=(15, 24, 35) if i < 6 else (130, 148, 160), width=2)
+                draw.text((28, 45), f"AVM {i % 6 + 1}", fill="white", stroke_width=1, stroke_fill="black")
+            img.save(root / f"chart-{i}.png")
+        return
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise SystemExit("ffmpeg is required to generate the moving stereo test clips")
+    formats = [("a", "red", "blue"), ("b", "green", "yellow"), ("tb", "red", "blue")]
+    if run:
+        formats.extend([("mono", "red", "blue"), ("pano", "red", "blue")])
+    for letter, left, right in formats:
+        size = "1920:540" if run and letter == "b" else "3840:1080"
+        marker = (f"drawbox=x={int(run[:6], 16) % 145}:y=8:w=10:h=18:color=0x{run[6:12]}:t=fill," if run else "")
+        src = ("testsrc2=s=384x108:r=30,"
+               f"drawbox=x=0:y=0:w=192:h=98:color={left}:t=fill,"
+               f"drawbox=x=192:y=0:w=192:h=98:color={right}:t=fill,{marker}scale={size}:flags=neighbor")
+        if letter in ("mono", "tb"):
+            if letter == "tb":
+                src = ("testsrc2=s=192x216:r=30,drawbox=x=0:y=0:w=150:h=90:color=red:t=fill,"
+                       f"drawbox=x=0:y=108:w=150:h=90:color=blue:t=fill,{marker}scale=1920:2160:flags=neighbor")
+            else:
+                src = ("testsrc2=s=384x216:r=30,drawbox=x=0:y=0:w=180:h=165:color=red:t=fill,"
+                       f"drawbox=x=204:y=0:w=180:h=165:color=blue:t=fill,{marker}scale=3840:2160:flags=neighbor")
+        if letter == "pano":
+            # Each square is one 180-degree hemisphere. Grid lines are 15 degrees apart.
+            src = ("testsrc2=s=384x192:r=30,drawbox=x=0:y=0:w=192:h=192:color=red:t=fill,"
+                   "drawbox=x=192:y=0:w=192:h=192:color=blue:t=fill,drawgrid=w=16:h=16:t=1:c=white@0.55,"
+                   f"drawbox=x=94:y=91:w=4:h=10:c=yellow:t=fill,drawbox=x=286:y=91:w=4:h=10:c=cyan:t=fill,{marker}scale=3840:1920:flags=neighbor")
+        # Flash and audible click share the same one-second clock.
+        src += ",drawbox=x=iw/8:y=ih/5:w=24:h=24:color=white:t=fill:enable='lt(mod(t,1),0.08)'"
+        click = "aevalsrc=0.12*sin(2*PI*880*t)*lt(mod(t\\,1)\\,0.08):s=48000"
+        subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", src, "-f", "lavfi", "-i", click, "-t", "20" if run else "8",
+                        "-c:a", "aac", "-b:a", "64k",
+                        "-c:v", "libx264", "-profile:v", "main", "-preset", "ultrafast", "-threads", "3",
+                        "-g", "30", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(root / (letter + ".mp4"))], check=True)
+        subprocess.run([ffmpeg, "-v", "error", "-y", "-ss", "0.5", "-i", str(root / (letter + ".mp4")),
+                        "-vf", "crop=iw/2:ih:0:0,scale=320:180", "-frames:v", "1", str(root / (letter + ".jpg"))], check=True)
+    if preset == "wave2-long":
+        for name in ("a", "mono"):
+            subprocess.run([ffmpeg, "-v", "error", "-y", "-stream_loop", "17", "-i", str(root / (name + ".mp4")),
+                            "-c", "copy", "-movflags", "+faststart", str(root / (name + "-long.mp4"))], check=True)
+    stereo = "a-long.mp4" if preset == "wave2-long" else "a.mp4"
+    codec = ["-c", "copy"]
+    if preset == "wave2-seek":
+        # Exercise the HEVC TS reader used by PC 3D. AVC misses a Media3 1.4
+        # regression that loses the final sample of every HEVC segment.
+        codec = ["-vf", "fps=60,scale=1280:360", "-c:a", "copy", "-c:v", "libx265", "-preset", "ultrafast",
+                 "-x265-params", "keyint=60:min-keyint=60:scenecut=0:open-gop=0:pools=3:log-level=error"]
+    subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(root / stereo), *codec, "-hls_time", "1",
+                    "-hls_list_size", "0", "-hls_segment_filename", str(root / "segment-%02d.ts"), str(root / "a.m3u8")], check=True)
+    if run is None or preset == "player-contract":
+        # A trailing moov makes the extractor read the tail before it seeks back to media.
+        subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(root/"a.mp4"), "-c", "copy", str(root/"range.mp4")], check=True)
+    if run is None:
+        subprocess.run([ffmpeg,"-v","error","-y","-stream_loop","3","-i",str(root/"a.mp4"),"-t","28","-c","copy",
+                        "-movflags","+faststart",str(root/"seek.mp4")],check=True)
+
+
+def serve(root, counts, replay_id=None, preset=None, role=None):
+    movie_id = 1000000000 + int(replay_id[:7], 16) if replay_id else 17
+    media_prefix = "/api/quest/media/" + (replay_id or "fixture")
+    primary_media = media_prefix + "-b"
+    folder_media = media_prefix + "-folder"
+    tail_media = media_prefix + "-tail"
+    cache_jobs = {}
+    locks = {}
+    removed = set()
+    avm_sessions = {}
+    pairing_receipts = {}
+    library_id = "c39546d3-a8d8-4480-8563-a0685de89155"
+    duration = 360 if preset == "wave2-long" else 20 if replay_id else 8
+    perf = bool(replay_id and (preset or "").startswith("wave3-"))
+    if perf:
+        for i in range(120):
+            name = ("pc4", "pc5")[i] if i < 2 else f"task-{i}"
+            cache_jobs[name] = dict(id=name, source="local", source_uri=f"fixture/{replay_id}/{name}",
+                title=f"Calibration {i+1}", status="ready_full", quality_preset="quality", progress=1,
+                duration_seconds=30, buffered_seconds=30, stereo_mode="sbs", projection="flat",
+                width=5120 if i == 1 else 3840, height=1440 if i == 1 else 1080,
+                hls_url=f"/perf/{'pc5' if i == 1 else 'pc4'}/index.m3u8", cover_url="/media/a.jpg")
+    if preset == "wave2-seek":
+        cache_jobs["seek"] = dict(id="seek", source="local", source_uri=f"fixture/{replay_id}/seek",
+            title="Seek fixture", status="ready_partial", quality_preset="quality", progress=.2,
+            duration_seconds=duration, buffered_seconds=4, stereo_mode="sbs", scrub_preview=True,
+            realtime_hls_url="/api/spatial/media/seek/realtime/index.m3u8", hls_url="/event/index.m3u8")
+    if preset == "wave2-parts":
+        cache_jobs["part-two"] = dict(id="part-two", source="local", source_uri=f"avm:{movie_id}:17",
+            library_id=library_id, title="Part 2", status="ready_full", quality_preset="quality", progress=1,
+            duration_seconds=duration, buffered_seconds=duration, hls_url="/media/a.m3u8", stereo_mode="sbs")
+        locks["part-two"] = True
+        cache_jobs["wait-local"] = dict(id="wait-local", source="local", source_uri=f"fixture/{replay_id}/waiting",
+            title="Pending local", status="queued", quality_preset="quality", progress=0, duration_seconds=duration)
+    avm_saved = {"file_id": 17, "positions": {16: 0.0, 17: 1.5, 18: 0.0}}
+    bili_names = ["plain", "ready", "legacy", "pano", "mono", "tb"] + [f"list-{i}" for i in range(18)]
+    bili_bvids = {
+        "plain": "BV1p1a1n0001",
+        "ready": "BV1r3a4y0002",
+        "legacy": "BV1l3g4c0003",
+        "pano": "BV1p4n000004",
+        "mono": "BV1m0n000005",
+        "tb": "BV1t6b600006",
+    }
+    for i in range(18):
+        bili_bvids[f"list-{i}"] = f"BV1l1s7{i:05d}"
+    bvid_to_name = {bv: nm for nm, bv in bili_bvids.items()}
+    wbi_mixin_tab = (
+        46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+        27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+        37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+        22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+    )
+    wbi_img_key = "7cd084941338484aae1ad9425b84077c"
+    wbi_sub_key = "4932caff0ff746eab6f01bf08b70ac45"
+    wbi_raw_key = wbi_img_key + wbi_sub_key
+    wbi_mixin_key = "".join(wbi_raw_key[i] for i in wbi_mixin_tab)[:32]
+
+    def verify_wbi_signature(raw_query):
+        params = {}
+        w_rid = ""
+        for part in raw_query.split("&"):
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            if k == "w_rid":
+                w_rid = v
+            else:
+                params[unquote(k)] = unquote(v)
+        if not w_rid or "wts" not in params:
+            return False
+        filtered = {k: "".join(ch for ch in str(v) if ch not in "!'()*") for k, v in sorted(params.items())}
+        encoded = urlencode(filtered, encoding="utf-8", quote_via=quote)
+        expected = hashlib.md5((encoded + wbi_mixin_key).encode("utf-8")).hexdigest()
+        return w_rid == expected
+
+    def pb_varint(val):
+        val = int(val)
+        if val < 0:
+            val &= (1 << 64) - 1
+        out = bytearray()
+        while True:
+            b = val & 0x7F
+            val >>= 7
+            if val:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    def pb_varint_field(field_no, val):
+        return pb_varint((field_no << 3) | 0) + pb_varint(val)
+
+    def pb_bytes_field(field_no, payload):
+        return pb_varint((field_no << 3) | 2) + pb_varint(len(payload)) + payload
+
+    def build_dm_view_pb():
+        seg_cfg = pb_varint_field(1, 360000) + pb_varint_field(2, 1)
+        return pb_bytes_field(3, seg_cfg)
+
+    def build_dm_seg_pb():
+        samples = [
+            (9001, 200, 1, 25, 0xFFFFFF, "前方高能屏外弹幕校准"),
+            (9002, 500, 1, 25, 0x66CCFF, "欢迎来到 AB Player 空间弹幕"),
+            (9003, 900, 5, 25, 0xFFE66D, "顶部固定弹幕测试"),
+            (9004, 1200, 4, 25, 0xFF88AA, "底部固定弹幕测试"),
+            (9005, 2000, 1, 25, 0xFFFFFF, "90Hz 单 Mesh SDF 批处理渲染"),
+            (9006, 3500, 1, 25, 0x99FF99, "不进屏幕 浮在上方大片空间"),
+            (9007, 6000, 1, 25, 0xFFFFFF, "一键三连 下次一定 哈哈哈哈"),
+            (9008, 12000, 1, 25, 0xFFFFFF, "中段同步校准弹幕"),
+        ]
+        out = bytearray()
+        for dm_id, prog, mode, fsize, color, text in samples:
+            elem = (
+                pb_varint_field(1, dm_id)
+                + pb_varint_field(2, prog)
+                + pb_varint_field(3, mode)
+                + pb_varint_field(4, fsize)
+                + pb_varint_field(5, color)
+                + pb_bytes_field(6, b"fixture_mid")
+                + pb_bytes_field(7, text.encode("utf-8"))
+                + pb_varint_field(8, 1765000000)
+                + pb_varint_field(9, 8)
+            )
+            out.extend(pb_bytes_field(1, elem))
+        return bytes(out)
+
+    def source_uri(source, name):
+        if source == "bilibili" and name in bili_bvids:
+            return f"https://www.bilibili.com/video/{bili_bvids[name]}/{name}"
+        return f"https://fixture.invalid/{source}/{name}"
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def json(self, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if self.path == "/ack":
+                code = self.headers.get("X-Pair-Token", "")
+                if role != "spatial" or not code.startswith("w1-") or code in pairing_receipts:
+                    return self.send_error(403)
+                pairing_receipts[code] = json.loads(body)
+                counts["pairingAcks"] += 1
+                return self.json({"ok": True})
+            if self.path.startswith("/x/click-interface/web/heartbeat"):
+                counts["bili_heartbeat"] += 1
+                return self.json({"code": 0, "message": "0"})
+            if self.path == "/api/spatial/subtitles/resolve":
+                payload = json.loads(body) if body else {}
+                counts["subtitleResolves"] += 1
+                return self.json({
+                    "status": "ready",
+                    "track": {
+                        "id": "fixture-sub",
+                        "source_id": payload.get("uri", ""),
+                        "kind": "bilingual",
+                        "language": "zh-Hans",
+                        "cue_count": 2,
+                        "vtt_url": "/api/spatial/subtitles/tracks/fixture-sub.vtt",
+                        "json_url": "/api/spatial/subtitles/tracks/fixture-sub.json",
+                    },
+                })
+            if self.path == "/api/spatial/jobs":
+                payload = json.loads(body)
+                counts["queuePosts"] += 1
+                if replay_id and payload.get("uri") != f"fixture/{replay_id}/queued":
+                    counts["unexpectedQueue"] += 1
+                if payload.get("quality_preset") == "quality":
+                    counts["rtxQualityPreset"] += 1
+                ident = "queued-" + hashlib.sha256(payload["uri"].encode()).hexdigest()[:12]
+                item = dict(id=ident, title=payload["title"], source=payload["source"], source_uri=payload["uri"],
+                            quality_preset=payload.get("quality_preset", "quality"),
+                            status="buffering", progress=.32, duration_seconds=duration, buffered_seconds=2,
+                            metrics={"realtime_factor": 1.09},
+                            retained=False, hls_url="/api/spatial/media/queued/a.m3u8", stereo_mode="sbs", cover_url="/media/a.jpg")
+                cache_jobs[ident] = item
+                return self.json(item)
+            if self.path.endswith("/focus"):
+                if self.path in ("/api/spatial/items/rt-a/focus", "/api/spatial/items/rt-b/focus"):
+                    counts["realtimeFocus"] += 1
+                else:
+                    counts["extraFocus"] += 1
+                return self.json({"ok": True})
+            match = re.fullmatch(r"/api/spatial/items/([^/]+)/(retain|cancel|retry)", self.path)
+            if match:
+                ident, action = match.groups()
+                if ident == "legacy-item": return self.send_error(404)
+                if action == "retain":
+                    locks[ident] = bool(json.loads(body)["retained"])
+                    counts["lock" if locks[ident] else "unlock"] += 1
+                    return self.json({"retained": locks[ident]})
+                if action == "cancel": removed.add(ident)
+                return self.json({"ok": True})
+            if self.path == "/api/spatial/cache/clear-unretained":
+                for ident in list(cache_jobs):
+                    if not locks.get(ident): removed.add(ident)
+                counts["rotationClean"] += 1
+                return self.json({"ok": True})
+            if self.path in ("/__verification/desktop-pin", "/__verification/desktop-unpin"):
+                for ident in (*cache_jobs, "calibration-a"):
+                    locks[ident] = self.path.endswith("/desktop-pin")
+                return self.json({"ok": True})
+            if self.path == "/__verification/finish-queued":
+                for item in cache_jobs.values(): item.update(status="ready_full", progress=1., buffered_seconds=duration)
+                return self.json({"ok": True})
+            if self.path == "/__verification/partial-queued":
+                for item in cache_jobs.values(): item.update(status="ready_partial", buffered_seconds=9)
+                return self.json({"ok": True})
+            if self.path == "/__verification/buffering":
+                for item in cache_jobs.values(): item.update(status="buffering", buffered_seconds=2)
+                return self.json({"ok": True})
+            if self.path == f"/api/movies/{movie_id}/toggle":
+                if role == "avm" and self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                    return self.send_error(401)
+                counts["localFavorite"] ^= 1
+                return self.json({"favorite": bool(counts["localFavorite"])})
+            if self.path in ("/__verification/break-stream", "/__verification/restore-stream"):
+                counts["brokenMedia"] = int(self.path.endswith("break-stream"))
+                counts["faultArmed"] = 1
+                return self.json({"ok": True})
+            if self.path == "/__verification/publish-progressive":
+                counts["publishProgressive"] = 1
+                return self.json({"ok": True})
+            if self.path == "/__verification/publish-round3":
+                counts["publishRound3"] = 1
+                return self.json({"ok": True})
+            if self.path == "/__verification/clear-round3":
+                counts["publishRound3"] = 0
+                return self.json({"ok": True})
+            if self.path == "/__verification/advance-event":
+                counts["eventReleased"] = 1
+                return self.json({"ok": True})
+            if self.path == "/__verification/advance-switch":
+                counts["switchPublished"] = 1
+                return self.json({"ok": True})
+            if self.path in ("/__verification/spatial-offline", "/__verification/spatial-online"):
+                counts["spatialOffline"] = int(self.path.endswith("spatial-offline"))
+                return self.json({"ok": True})
+            pc_id = (1 << 30) + 2
+            if self.path in (f"/api/quest/folder-playback/{pc_id}", "/api/quest/state/pc-folder"):
+                if role == "spatial" or self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                    return self.send_error(401)
+                req = json.loads(body)
+                if req.get("file_id") != pc_id:
+                    return self.send_error(409)
+                if self.path == "/api/quest/state/pc-folder":
+                    if req.get("ended") and req.get("position", 0) > 0:
+                        counts["pcFolderState"] += 1
+                    return self.json(dict(ok=True, file_id=pc_id))
+                if req.get("player") != "internal":
+                    return self.send_error(400)
+                counts["pcFolderTickets"] += 1
+                part = dict(file_id=pc_id, filename="Trip-2-SBS.mp4", media_path=folder_media)
+                return self.json(dict(library_id=library_id, movie_id=pc_id, state_path="/api/quest/state/pc-folder",
+                                      position=0, start_index=0, scrub_preview=True, files=[part], **part))
+            state_match = re.fullmatch(r"/api/quest/state/([^/]+)", self.path)
+            if state_match:
+                if role == "avm" and self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                    return self.send_error(401)
+                sid = state_match.group(1)
+                session_fid = avm_sessions.get(sid)
+                if session_fid is None:
+                    return self.send_error(404)
+                snap = json.loads(body)
+                body_fid = snap.get("file_id")
+                if body_fid not in (None, 0, session_fid):
+                    counts["avmStateMismatch"] += 1
+                    return self.send_error(409, f"session bound to {session_fid}, got {body_fid}")
+                pos = float(snap.get("position") or 0.0)
+                if snap.get("finished"):
+                    avm_saved["positions"][session_fid] = 0.0
+                elif pos > 0:
+                    avm_saved["positions"][session_fid] = pos
+                    avm_saved["file_id"] = session_fid
+                if snap["watched_sec"] > 0 and session_fid in (17, 18):
+                    counts["watchSnapshots"] += 1
+                if snap["ended"] and snap["finished"] and session_fid == 18:
+                    counts["playlistFinished"] += 1
+                return self.json({"ok": True, "file_id": session_fid})
+            if self.path != f"/api/quest/playback/{movie_id}":
+                return self.send_error(404)
+            if role == "spatial": return self.send_error(404)
+            if role == "avm" and self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                return self.send_error(401)
+            req = json.loads(body) if body else {}
+            files = [
+                {"media_path": "/missing-first-part", "file_id": 16},
+                {"media_path": primary_media, "file_id": 17},
+                {"media_path": tail_media, "file_id": 18},
+            ]
+            req_fid = int(req.get("file_id") or 0)
+            if req_fid == 17: counts["partTwoRequested"] += 1
+            target_fid = req_fid if req_fid > 0 else avm_saved["file_id"]
+            start_index = next((i for i, f in enumerate(files) if f["file_id"] == target_fid), 1)
+            active_fid = files[start_index]["file_id"]
+            active_media = files[start_index]["media_path"]
+            if "start_at" in req and req["start_at"] is not None:
+                pos = float(req["start_at"])
+            else:
+                pos = float(avm_saved["positions"].get(active_fid, 0.0))
+            counts["avmTickets"] += 1
+            sid = f"s{counts['avmTickets']}"
+            avm_sessions[sid] = active_fid
+            self.json({"movie_id": movie_id, "file_id": active_fid, "media_path": active_media,
+                       "state_path": f"/api/quest/state/{sid}", "library_id": library_id,
+                       "position": pos, "start_index": start_index, "files": files, "scrub_preview": True})
+
+        def do_HEAD(self):
+            self.do_GET()
+
+        def do_DELETE(self):
+            match = re.fullmatch(r"/api/spatial/items/([^/]+)",self.path)
+            if not match: return self.send_error(404)
+            removed.add(match[1])
+            return self.json({"ok":True})
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if role in (None, "avm"):
+                if perf and counts["spatialOffline"]:
+                    counts["outage"] += 1
+                    if counts["dropConnections"]:
+                        # Close only the replay server's incoming test socket without an HTTP response.
+                        self.close_connection = True
+                        return
+                    return self.send_error(503)
+                if parsed.path == "/api/health":
+                    return self.json(dict(ok=True, library_id=library_id))
+            query = parse_qs(parsed.query)
+            if re.match(r"/api/(movies|cover)/107374182[56]\b", parsed.path):
+                counts["pcFolderLeak"] += 1
+                return self.send_error(404)
+            photo = re.fullmatch(r"/api/(quest|spatial)/photos/([1-9][0-9]?)", parsed.path)
+            if photo:
+                from PIL import Image
+                stereo = photo[1] == "spatial"
+                if (role != ("spatial" if stereo else "avm") or query.get("library") != [library_id]
+                        or self.headers.get("X-Access-Token") != "abplayer-loopback-fixture"):
+                    return self.send_error(401)
+                thumb = query.get("thumb") == ["true"]
+                counts["photoThumb" if thumb else "photoStereo" if stereo else "photoMono"] += 1
+                if stereo and (set(query) != {"library"} or photo[2] == "1" and counts["photoStereo"] != 1):
+                    return self.send_error(400)
+                if stereo and photo[2] == "2":
+                    counts["photoStereoBusy"] += 1
+                    return self.send_error(429)
+                width, height = (180, 320) if photo[2] == "2" else (320, 180)
+                image = Image.new("RGB", (width * (2 if stereo else 1), height), "red")
+                if stereo:
+                    image.paste("blue", (width, 0, width * 2, height))
+                elif not thumb:
+                    from PIL import ImageDraw
+                    draw = ImageDraw.Draw(image)
+                    draw.rectangle((0, 0, width, height // 2), "#86c9ff")
+                    draw.rectangle((0, height // 2, width, height), "#4b7244")
+                    draw.ellipse((width // 4, height // 5, 3 * width // 4, 4 * height // 5), "#ffab20")
+                    draw.line((0, height, width // 2, height // 2), fill="white", width=3)
+                out = io.BytesIO()
+                image.save(out, "JPEG")
+                data = out.getvalue()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                if stereo:
+                    self.send_header("X-Photo-Model", "v3" if photo[2] == "1" else "v2")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if parsed.path in ("/api/quest/folders", "/api/quest/photo-folders"):
+                if role == "spatial" or self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                    return self.send_error(401)
+                if set(query) - {"folder_id", "offset", "limit"} or query.get("limit") != ["60"]:
+                    return self.send_error(400)
+                fid = query.get("folder_id", [""])[0]
+                offset = int(query["offset"][0])
+                name = parent = ""
+                if parsed.path == "/api/quest/photo-folders":
+                    if fid not in ("", "dd"):
+                        return self.send_error(404)
+                    rows = ([dict(kind="photo", name=f"Photo {n}.jpg", photo_id=n, size=21000) for n in range(1, 62)]
+                            if fid else [dict(kind="folder", name="相册", folder_id="dd")])
+                elif not fid:
+                    rows = [dict(kind="folder", name="旅行", folder_id="aa"),
+                            dict(kind="folder", name="备份", folder_id="bb", offline=True)]
+                elif fid == "bb":
+                    return self.send_error(503)
+                elif fid == "aa":
+                    name = "旅行"
+                    rows = [dict(kind="folder", name=f"Day {n+1}", folder_id=f"cc{n:02x}") for n in range(61)]
+                elif fid == "cc3c":
+                    name, parent = "Day 61", "aa"
+                    rows = [dict(kind="file", name=f"Trip-{n}-SBS.mp4", file_id=(1<<30)+n, movie_id=(1<<30)+n,
+                                 size=5_000_000_000) for n in (1, 2)]
+                else:
+                    return self.send_error(404)
+                counts["pcFolderPages"] += 1
+                return self.json(dict(library_id=library_id, folder_id=fid, name=name, parent_id=parent, offset=offset,
+                                      limit=60, total=len(rows), scanning=False, entries=rows[offset:offset+60]))
+            if self.path == "/pair" and role == "spatial":
+                code = self.headers.get("X-Pair-Token", "")
+                if not code.startswith("w1-") or code in pairing_receipts:
+                    return self.send_error(403)
+                packet = dict(version=1, protocol_version=2, session_id="session-" + code,
+                              desktop_id="a7f8d2c6-2b73-45c1-bdea-43e63dba8481",
+                              desktop_name="Renamed" if code == "w1-retry" else "Fixture")
+                if code != "w1-cookie":
+                    packet.update(avm_origin=f"http://127.0.0.1:{self.server.avm_port}",
+                                  avm_token="invalid" if code == "w1-bad" else "abplayer-loopback-fixture")
+                if code in ("w1-reject", "w1-partial", "w1-change"):
+                    host = "localhost" if code == "w1-change" else "127.0.0.1"
+                    packet.update(spatial_origin=f"http://{host}:{self.server.server_port}")
+                if code in ("w1-partial", "w1-cookie"):
+                    packet.update(bilibili_cookie="SESSDATA=fixture-expired")
+                if code == "w1-noavm":
+                    packet.update(avm_enabled=False)
+                if code == "w1-reavm":
+                    packet.update(avm_enabled=True)
+                return self.json(packet)
+            if self.path == "/__verification/pairing":
+                return self.json(pairing_receipts)
+            if self.path == "/api/quest/verify":
+                if role != "avm" or self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                    return self.send_error(401)
+                counts["pairingAvmVerified"] += 1
+                return self.json(dict(ok=True, library_id=library_id))
+            if self.path == "/api/spatial/health":
+                if role != "spatial" or self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                    return self.send_error(403)
+                return self.json(dict(ok=True, avm_library_match=True, avm_library_id=library_id,
+                                      capabilities={"bilingual_translate": False}))
+            if parsed.path == "/api/spatial/subtitles/tracks/fixture-sub.json":
+                return self.json({
+                    "version": 1,
+                    "id": "fixture-sub",
+                    "source_id": "fixture",
+                    "kind": "bilingual",
+                    "language": "zh-Hans",
+                    "translation_language": "en",
+                    "cues": [
+                        {"id": "1", "start_ms": 0, "end_ms": 15000, "text": "立体字幕实时同步校准", "translation": "Stereo subtitle live calibration"},
+                        {"id": "2", "start_ms": 15000, "end_ms": 40000, "text": "第二句双语立体字幕", "translation": "Second bilingual stereo cue"},
+                    ],
+                })
+            def bili_archive_rows(term=""):
+                origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                rows = []
+                for idx, name in enumerate(bili_names):
+                    title = name.capitalize() + " calibration"
+                    if term and term not in title.lower():
+                        continue
+                    bvid = bili_bvids[name]
+                    dur = 28 if not replay_id and name == "plain" else 8
+                    rows.append({
+                        "bvid": bvid,
+                        "aid": 1000000 + idx,
+                        "cid": 2000000 + idx,
+                        "goto": "av",
+                        "uri": source_uri("bilibili", name),
+                        "title": title,
+                        "pic": origin + "/media/a.jpg",
+                        "duration": dur,
+                        "owner": {
+                            "mid": 9000 + idx,
+                            "name": "影像校准组" if name == "plain" else "Fixture",
+                            "face": origin + "/media/a.jpg",
+                        },
+                    })
+                return rows
+
+            if parsed.path == "/x/frontend/finger/spi":
+                counts["bili_spi"] += 1
+                return self.json({"code": 0, "data": {"b_3": "fixture-buvid3", "b_4": "fixture-buvid4"}})
+            if parsed.path == "/x/web-interface/nav":
+                counts["bili_nav"] += 1
+                cookie_hdr = self.headers.get("Cookie", "")
+                if "SESSDATA=fixture_web_sess" in cookie_hdr and "," not in cookie_hdr:
+                    return self.json({"code": 0, "data": {
+                        "isLogin": True,
+                        "mid": 9527001,
+                        "uname": "Quest直登测试员",
+                        "wbi_img": {
+                            "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                            "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+                        },
+                    }})
+                return self.json({"code": 0, "data": {
+                    "isLogin": False,
+                    "wbi_img": {
+                        "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                        "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+                    },
+                }})
+            if parsed.path in ("/x/web-interface/wbi/index/top/feed/rcmd", "/x/web-interface/index/top/rcmd"):
+                if parsed.path.startswith("/x/web-interface/wbi/"):
+                    if not verify_wbi_signature(parsed.query):
+                        return self.send_error(403, "Invalid WBI signature")
+                    counts["bili_wbi_signed"] += 1
+                counts["bili_rcmd"] += 1
+                return self.json({"code": 0, "data": {"item": bili_archive_rows()}})
+            if parsed.path == "/x/web-interface/popular":
+                counts["bili_popular"] += 1
+                return self.json({"code": 0, "data": {"list": bili_archive_rows(), "no_more": True}})
+            if parsed.path in ("/x/web-interface/ranking/v2", "/x/web-interface/dynamic/region", "/x/web-interface/newlist"):
+                if query.get("rid"):
+                    counts["partition"] += 1
+                rows = [{**r, "duration": max(18, r["duration"])} for r in bili_archive_rows()]
+                # Disjoint, full short-video channels expose first-tag starvation and page replays.
+                rid = int(query.get("rid", ["0"])[0])
+                if rid >= 1000 or (parsed.path.endswith("/newlist") and query.get("ps") == ["32"]):
+                    for i, row in enumerate(rows):
+                        bv = f"BV1s{rid:04d}{i:04d}"
+                        row.update(bvid=bv, uri=f"https://www.bilibili.com/video/{bv}",
+                                   owner={**row["owner"], "mid": rid * 100 + i})
+                if parsed.path == "/x/web-interface/ranking/v2":
+                    # Empty music ranking must fall back to its own latest feed.
+                    return self.json({"code": 0, "data": {"list": [] if rid == 1003 else rows}})
+                return self.json({"code": 0, "data": {"archives": rows}})
+            if parsed.path in ("/x/web-interface/wbi/search/type", "/x/web-interface/search/type"):
+                counts["bili_search"] += 1
+                term = query.get("keyword", [""])[0].lower()
+                rows = [{**r, "author": r["owner"]["name"]} for r in bili_archive_rows(term)]
+                return self.json({"code": 0, "data": {"result": rows, "numPages": 1}})
+            if parsed.path == "/x/player/videoshot":
+                cid = query.get("cid", [""])[0]
+                if (query.get("index") != ["1"] or query.get("bvid") != [bili_bvids["plain"]] or
+                        cid not in ("2000000", "3000000") or self.headers.get("X-Access-Token")):
+                    return self.send_error(400)
+                origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                return self.json({"code": 0, "data": {"img_x_len": 2, "img_y_len": 2,
+                    "img_x_size": 160, "img_y_size": 90, "index": [0, 0, 1, 3, 4, 6, 7, 11, 13],
+                    "image": [f"{origin}/sheet/{cid}/{n}.jpg" for n in range(2)]}})
+            sheet = re.fullmatch(r"/sheet/(2000000|3000000)/([01])\.jpg", parsed.path)
+            if sheet or parsed.path in (primary_media + "/preview.jpg", tail_media + "/preview.jpg", folder_media + "/preview.jpg"):
+                if sheet:
+                    if self.headers.get("X-Access-Token") or self.headers.get("Referer") != "https://www.bilibili.com/":
+                        return self.send_error(401)
+                    counts["sheet" + sheet[1] + "-" + sheet[2]] += 1
+                    name = "a.jpg" if sheet[2] == "0" else "b.jpg"
+                else:
+                    if role != "avm" or self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                        return self.send_error(401)
+                    if not query.get("ms", [""])[0].isdigit():
+                        return self.send_error(400)
+                    tail = parsed.path.startswith(tail_media)
+                    counts["pcFolderPreview" if parsed.path.startswith(folder_media) else
+                           "avmPreview18" if tail else "avmPreview17"] += 1
+                    name = "b.jpg" if tail else "a.jpg"
+                body = (root / name).read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed.path == "/x/web-interface/view":
+                counts["bili_view"] += 1
+                bvid = query.get("bvid", ["BV1p1a1n0001"])[0]
+                name = bvid_to_name.get(bvid, "plain")
+                idx = bili_names.index(name) if name in bili_names else 0
+                dur = 28 if not replay_id and name == "plain" else 8
+                origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                return self.json({"code": 0, "data": {
+                    "bvid": bvid,
+                    "aid": 1000000 + idx,
+                    "cid": 2000000 + idx,
+                    "title": name.capitalize() + " calibration",
+                    "pic": origin + "/media/a.jpg",
+                    "duration": dur,
+                    "owner": {"mid": 9000 + idx, "name": "影像校准组" if name == "plain" else "Fixture", "face": origin + "/media/a.jpg"},
+                    "pages": [
+                        {"page": 1, "cid": 2000000 + idx, "part": "主校准段", "duration": dur},
+                        {"page": 2, "cid": 3000000 + idx, "part": "副校准段", "duration": 8},
+                    ],
+                }})
+            if parsed.path in ("/x/player/wbi/playurl", "/x/player/playurl"):
+                if parsed.path.startswith("/x/player/wbi/"):
+                    if not verify_wbi_signature(parsed.query):
+                        return self.send_error(403, "Invalid WBI signature")
+                    counts["bili_wbi_signed"] += 1
+                counts["bili_playurl"] += 1
+                bvid = query.get("bvid", ["BV1p1a1n0001"])[0]
+                name = bvid_to_name.get(bvid, "plain")
+                dur = 28 if not replay_id and name == "plain" else 8
+                origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                return self.json({"code": 0, "data": {
+                    "timelength": dur * 1000,
+                    "support_formats": [
+                        {"quality": 120, "new_description": "4K 超清"},
+                        {"quality": 116, "new_description": "1080P60 高帧率"},
+                        {"quality": 80, "new_description": "1080P 高清"},
+                        {"quality": 64, "new_description": "720P 高清"},
+                    ],
+                    "dash": {
+                        "duration": dur,
+                        "video": [
+                            {"id": 126, "width": 3840, "height": 2160, "frameRate": "30", "bandwidth": 22000000, "codecid": 12, "codecs": "dvh1.05.06", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/126.mp4"},
+                            {"id": 125, "width": 3840, "height": 2160, "frameRate": "30", "bandwidth": 20000000, "codecid": 12, "codecs": "hev1.2.4.L153.B0", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/125.mp4"},
+                            {"id": 120, "width": 3840, "height": 2160, "frameRate": "30", "bandwidth": 16000000, "codecid": 12, "codecs": "hev1.1.6.L150.90", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/120.mp4"},
+                            {"id": 116, "width": 1920, "height": 1080, "frameRate": "60000/1001", "bandwidth": 9000000, "codecid": 7, "codecs": "avc1.64002a", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/116.mp4"},
+                            {"id": 80, "width": 1920, "height": 1080, "frameRate": "30", "bandwidth": 5000000, "codecid": 7, "codecs": "avc1.640028", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/80.mp4"},
+                            {"id": 64, "width": 1280, "height": 720, "frameRate": "30", "bandwidth": 2500000, "codecid": 7, "codecs": "avc1.64001f", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/64.mp4"},
+                        ],
+                        "audio": [
+                            {"id": 30280, "bandwidth": 192000, "codecid": 0, "codecs": "mp4a.40.2", "mimeType": "audio/mp4", "baseUrl": f"{origin}/media/a.mp4"},
+                        ],
+                    },
+                }})
+            if parsed.path in ("/x/player/wbi/v2", "/x/player/v2"):
+                if parsed.path.startswith("/x/player/wbi/"):
+                    if not verify_wbi_signature(parsed.query):
+                        return self.send_error(403, "Invalid WBI signature")
+                    counts["bili_wbi_signed"] += 1
+                counts["bili_player_v2"] += 1
+                cid = query.get("cid", ["2000000"])[0]
+                origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                return self.json({"code": 0, "data": {
+                    "subtitle": {
+                        "subtitles": [
+                            {"id": 8801, "lan": "zh-CN", "lan_doc": "中文（简体）", "ai_type": 0, "subtitle_url": f"{origin}/bili-sub/zh-{cid}.json"},
+                            {"id": 8802, "lan": "ai-zh", "lan_doc": "中文（自动生成）", "ai_type": 1, "subtitle_url": f"{origin}/bili-sub/ai-{cid}.json"},
+                        ]
+                    }
+                }})
+            if parsed.path.startswith("/bili-sub/") and parsed.path.endswith(".json"):
+                counts["bili_subtitle_json"] += 1
+                is_p2 = "-3000" in parsed.path
+                first_cue = "P2副校准段专属端侧中文字幕" if is_p2 else "B站端侧官方中文字幕校准"
+                return self.json({
+                    "body": [
+                        {"from": 0.0, "to": 14.0, "content": first_cue},
+                        {"from": 14.0, "to": 28.0, "content": "第二条端侧官方字幕"},
+                    ]
+                })
+            if parsed.path == "/x/v2/dm/web/view":
+                counts["bili_dm_view"] += 1
+                data = build_dm_view_pb()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                return
+            if parsed.path in ("/x/v2/dm/wbi/web/seg.so", "/x/v2/dm/web/seg.so"):
+                if parsed.path.startswith("/x/v2/dm/wbi/"):
+                    if not verify_wbi_signature(parsed.query) or "dm_img_list=" not in parsed.query:
+                        return self.send_error(403, "Invalid WBI signature")
+                    counts["bili_wbi_signed"] += 1
+                counts["bili_dm_seg"] += 1
+                data = build_dm_seg_pb()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                return
+            if parsed.path == "/pgc/view/web/season":
+                counts["bili_pgc_season"] += 1
+                origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                return self.json({"code": 0, "result": {
+                    "season_id": 48001,
+                    "title": "校准测试番剧",
+                    "cover": origin + "/media/a.jpg",
+                    "episodes": [
+                        {"id": 78001, "aid": 5000001, "cid": 6000001, "bvid": "BV1pgc000001", "title": "1", "long_title": "第一话 启程", "duration": 28000, "cover": origin + "/media/a.jpg"},
+                        {"id": 78002, "aid": 5000002, "cid": 6000002, "bvid": "BV1pgc000002", "title": "2", "long_title": "第二话 空间", "duration": 28000, "cover": origin + "/media/a.jpg"},
+                    ],
+                    "section": [
+                        {
+                            "id": 9100,
+                            "title": "特别篇",
+                            "episodes": [
+                                {"id": 78099, "aid": 5000099, "cid": 6000099, "bvid": "BV1pgc000099", "title": "OVA", "long_title": "星海重逢", "duration": 28000, "cover": origin + "/media/a.jpg"},
+                            ],
+                        }
+                    ],
+                }})
+            if parsed.path == "/pgc/player/web/playurl":
+                counts["bili_pgc_playurl"] += 1
+                origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                return self.json({"code": 0, "result": {
+                    "timelength": 28000,
+                    "dash": {
+                        "duration": 28,
+                        "video": [
+                            {"id": 80, "width": 1920, "height": 1080, "frameRate": "30", "bandwidth": 5000000, "codecid": 7, "codecs": "avc1.640028", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/plain/80.mp4"},
+                        ],
+                        "audio": [
+                            {"id": 30280, "bandwidth": 192000, "codecid": 0, "codecs": "mp4a.40.2", "mimeType": "audio/mp4", "baseUrl": f"{origin}/media/a.mp4"},
+                        ],
+                    },
+                }})
+            if parsed.path == "/x/web-interface/history/cursor":
+                counts["bili_history"] += 1
+                origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                return self.json({"code": 0, "data": {
+                    "cursor": {"max": 0, "view_at": 0},
+                    "list": [{"title": "历史测试视频", "cover": origin + "/media/a.jpg", "author_name": "Fixture", "author_face": origin + "/media/a.jpg", "duration": 28, "progress": 12, "history": {"bvid": "BV1p1a1n0001", "page": 2, "cid": 3000000, "business": "archive"}}],
+                }})
+            if parsed.path == "/x/v2/history/toview/web":
+                counts["bili_toview"] += 1
+                toview_rows = bili_archive_rows()[:2]
+                if toview_rows:
+                    toview_rows[0] = {**toview_rows[0], "cid": 3000000, "progress": 5, "page": {"page": 2, "cid": 3000000, "duration": 8}}
+                return self.json({"code": 0, "data": {"list": toview_rows}})
+            if parsed.path == "/api/spatial/feeds":
+                source = query.get("source",["bilibili"])[0]
+                term = query.get("q",[""])[0].lower()
+                if query.get("category")==["partition"]: counts["partition"] += bool(query.get("rid"))
+                counts["feeds_" + source] += 1
+                names = ["plain","ready","legacy","pano","mono","tb"] + [f"list-{i}" for i in range(18)]
+                items = [{"source":source, "uri":source_uri(source,name),"id":name, "title":name.capitalize()+" calibration",
+                          "creator":"影像校准组" if name=="plain" else "Fixture", "cover_url":"/media/a.jpg","creator_avatar_url":"/media/a.jpg",
+                          "duration_seconds":28 if not replay_id and name=="plain" else 8,"suggested_stereo_mode":"sbs"}
+                         for name in names if not term or term in (name+" calibration")]
+                return self.json({"source":source,"items":items,"auth_active":True,"next_cursor":"","rid":query.get("rid",[None])[0]})
+            if parsed.path == "/api/tags": return self.json({"items":[{"name":"Metadata"}]})
+            if parsed.path == "/api/facets": return self.json({"actresses":[],"genres":[{"name":"风景"},{"name":"纪录短片"}],"tags":[{"name":"Metadata"}],"series":[],"studios":[]})
+            if parsed.path == f"/api/movies/{movie_id}":
+                if role == "avm" and self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                    return self.send_error(401)
+                return self.json({"id":movie_id,"title":"AVM calibration","display_code":"QC-017","year":"2026","plot":"立体影像与色彩校准片。","genres":["风景","纪录短片"],"files":[{"id":16},{"id":17},{"id":18}],"favorite":bool(counts["localFavorite"])})
+            if parsed.path == f"/api/movies/{movie_id}/previews": return self.json({"urls":["/api/cover/17"]})
+            if parsed.path == f"/api/movies/{movie_id}/similar": return self.json({"items":[]})
+            if parsed.path in ("/api/collections","/api/actresses","/api/recent-watch","/api/continue-watching"): return self.json({"items":[]})
+            if parsed.path.startswith("/api/spatial/items/"):
+                ident, action = parsed.path.split("/")[-2:]
+                if ident in cache_jobs:
+                    if action=="status": return self.json(cache_jobs[ident])
+                    if action=="metrics":
+                        counts["separateMetrics"] += 1
+                        return self.json({"realtime_factor":.9})
+            contract_media = parsed.path.startswith("/contract/")
+            if contract_media and self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                return self.send_error(401)
+            if replay_id and parsed.path == "/__verification/ready":
+                return self.json({"run": replay_id})
+            if parsed.path == "/api/spatial/items":
+                if role == "avm": return self.send_error(404)
+                counts["spatialCatalogs"] += 1
+                if counts["spatialOffline"]: return self.send_error(503)
+                if perf:
+                    return self.json({"items": list(cache_jobs.values()),
+                                      "cache": {"used_bytes": 12000000, "limit_bytes": 1000000000}})
+                if preset == "panel-sweep": return self.json({"items": []})
+                if preset == "avm-only": return self.send_error(503)
+                clip = {"id": "calibration-a", "title": "Calibration A", "creator": "Studio A", "status": "ready_full",
+                        "quality_preset": "quality",
+                        "hls_url": "/media/a.m3u8", "cover_url": "/media/a.jpg", "stereo_mode": "sbs",
+                        "duration_seconds": 20 if replay_id else 8, "width": 3840, "height": 1080, "projection": "flat"}
+                items = [clip]
+                if replay_id:
+                    clip.update(id="probe-" + replay_id, hls_url=f"/replay/{replay_id}/a.m3u8", title="XR test " + replay_id[:8])
+                    if preset == "faults": clip["hls_url"] = f"/replay/{replay_id}/fault.m3u8"
+                    if preset:
+                        items.insert(0, {**clip, "id": "startup-" + replay_id, "title": "Startup calibration", "tags": ["K-Pop"],
+                                         "hls_url": f"/replay/{replay_id}/b.mp4", "cover_url": "/api/cover/17", "width": 1920, "height": 540})
+                    items.extend([
+                        {**clip, "id": "pano-" + replay_id, "title": "VR180 calibration", "projection": "halfEquirect",
+                         "height": 1920, "hls_url": f"/replay/{replay_id}/pano.mp4"},
+                        {**clip, "id": "mono-" + replay_id, "title": "Mono calibration", "stereo_mode": "mono",
+                         "height": 2160, "hls_url": f"/replay/{replay_id}/mono.mp4"},
+                        {**clip, "id": "tb-" + replay_id, "title": "Top bottom calibration", "stereo_mode": "tb",
+                         "width": 1920, "height": 2160, "hls_url": f"/replay/{replay_id}/tb.mp4"}])
+                if counts["publishProgressive"]:
+                    items.append({**clip, "id": "event", "title": "Growing EVENT", "status": "ready_partial",
+                                  "seekable": False, "progress": .25, "hls_url": "/event/index.m3u8"})
+                    items.append({**clip, "id": "broken-cache", "title": "Interrupted cache", "status": "ready_partial",
+                                  "seekable": False, "progress": .35})
+                for item in items:
+                    key = item["id"].split("-")[0]
+                    key = "ready" if key in ("calibration","probe") else key
+                    item.update(source="bilibili", source_uri=source_uri("bilibili",key), retained=locks.get(item["id"],False))
+                legacy = {**clip, "id":"legacy-item", "source":"bilibili", "source_uri":source_uri("bilibili","legacy")}
+                legacy.pop("retained",None)
+                items.extend([legacy, *({**j,"retained":locks.get(i,False)} for i,j in cache_jobs.items()),
+                              {"id":"waiting","source":"youtube","title":"Pending","status":"queued","source_uri":source_uri("youtube","waiting")}])
+                if counts["publishRound3"]:
+                    items.extend([
+                        {**clip, "id": "desktop-local", "source": "local", "source_uri": r"D:\Videos\desktop-clip.mp4",
+                         "title": "Desktop Local Clip", "creator": "Desktop", "status": "ready_full", "has_2d_cache": True},
+                        {**clip, "id": "rt-a", "source": "local", "source_uri": "fixture/rt-a",
+                         "title": "Realtime A", "creator": "Desktop", "status": "ready_partial", "seekable": False,
+                         "progress": 0.45, "realtime_hls_url": "/api/spatial/media/rt-a/realtime/index.m3u8"},
+                        {**clip, "id": "rt-b", "source": "local", "source_uri": "fixture/rt-b",
+                         "title": "Realtime B", "creator": "Desktop", "status": "ready_partial", "seekable": False,
+                         "progress": 0.40, "realtime_hls_url": "/api/spatial/media/rt-b/realtime/index.m3u8"},
+                    ])
+                return self.json({"items":[j for j in items if j["id"] not in removed],"cache":{"used_bytes":12000000,"limit_bytes":1000000000}})
+            if parsed.path in ("/api/spatial/items/rt-a/status", "/api/spatial/items/rt-b/status"):
+                ident = parsed.path.split("/")[-2]
+                return self.json({"id": ident, "status": "ready_partial", "seekable": False,
+                                  "progress": 0.45, "duration_seconds": 8,
+                                  "realtime_hls_url": f"/api/spatial/media/{ident}/realtime/index.m3u8"})
+            if parsed.path == "/api/spatial/items/broken-cache/status":
+                return self.json({"id": "broken-cache", "status": "error", "seekable": False})
+            if parsed.path == "/api/spatial/items/event/status":
+                counts["statusPolls"] += 1
+                full = bool(counts["eventReleased"])
+                return self.json({"id": "event", "status": "ready_full" if full else "ready_partial", "seekable": full,
+                                  "progress": 1 if full else .4, "duration_seconds": 8})
+            if parsed.path == "/api/movies":
+                if role == "spatial": return self.send_error(404)
+                counts["avmRequests"] += 1
+                if role == "avm" and self.headers.get("X-Access-Token") != "abplayer-loopback-fixture": return self.send_error(401)
+                counts["avmCatalogs"] += 1
+                if perf:
+                    return self.json({"items": [{"id": movie_id + i, "title": f"Chart {i + 1}", "studio": "Test"}
+                                                for i in range(72)], "page": 1, "pages": 1})
+                if preset == "panel-sweep":
+                    return self.json({"items": [{"id": movie_id + i, "title": f"Chart {i % 6 + 1}", "studio": "Test"}
+                                                for i in range(12)], "page": 1, "pages": 1})
+                q = parse_qs(parsed.query).get("q", [""])[0].lower()
+                tag = parse_qs(parsed.query).get("tag", [""])[0]
+                if tag:
+                    page = int(parse_qs(parsed.query).get("page", ["1"])[0])
+                    rows = [{"id": 3100, "title": "澪（字幕）", "tags": [tag]}] if tag == "Metadata" and page == 2 else []
+                    return self.json({"items": rows, "page": page, "pages": 2 if tag == "Metadata" else 1})
+                if q == "retry fixture":
+                    counts["retryQuery"] += 1
+                    if counts["retryQuery"] == 1: return self.send_error(503)
+                    return self.json({"items": [{"id": 3131, "title": "Recovered search"}], "pages": 1})
+                if q == "bulk calibration":
+                    page = int(parse_qs(parsed.query).get("page", ["1"])[0])
+                    rows = [{"id": 1000 + i, "title": f"Bulk calibration {i}", "studio": "Studio Fixture"}
+                            for i in range((page-1)*24, min(72, page*24))]
+                    return self.json({"items": rows, "page": page, "pages": 3})
+                if q == "sparse filter":
+                    page = int(parse_qs(parsed.query).get("page", ["1"])[0])
+                    studio = "Studio MatchA" if page == 5 else ("Studio MatchB" if page == 9 else "Studio Unmatched")
+                    return self.json({"items": [{"id": 3500 + page, "title": f"Sparse page {page}", "studio": studio}], "page": page, "pages": 9})
+                row = {"id": 17, "title": "Calibration B", "studio": "Studio B", "vr": 1, "stereo_mode": "sbs"}
+                if replay_id:
+                    row = {"id": movie_id, "title": "AVM calibration", "studio": "Studio B", "vr": 0}
+                return self.json({"items": [row] if not q or q in "calibration b studio b" else [], "page": 1, "pages": 1})
+            if parsed.path in ("/event/index.m3u8", "/contract/live/index.m3u8"):
+                lines = (root / "a.m3u8").read_text(encoding="utf-8").splitlines()
+                lines.insert(1, "#EXT-X-PLAYLIST-TYPE:EVENT")
+                if not counts["switchPublished" if contract_media else "eventReleased"]:
+                    counts["switchOpenManifest" if contract_media else "openEventRequests"] += 1
+                    lines = lines[:lines.index("segment-01.ts") + 1]
+                elif contract_media:
+                    counts["switchFullManifest"] += 1
+                data = ("\n".join(lines) + "\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                return
+            if replay_id and parsed.path == f"/replay/{replay_id}/fault.m3u8":
+                counts["faultManifests"] += 1
+                lines = (root / "a.m3u8").read_text(encoding="utf-8").splitlines()
+                data = ("\n".join(lines) + "\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD": self.wfile.write(data)
+                return
+            match = re.fullmatch(r"/(?:media|event)/(a\.m3u8|a\.jpg|[ab]\.mp4|segment-[0-9]+\.ts)", parsed.path)
+            if preset == "wave2-seek" and parsed.path.startswith("/api/spatial/media/seek/realtime/"):
+                if role != "spatial" or self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                    return self.send_error(401)
+                name = parsed.path.rsplit("/", 1)[-1]
+                if name == "preview.jpg":
+                    counts["scrubPreview"] += 1
+                    name = "mono.jpg"
+                elif name == "index.m3u8":
+                    counts["seekManifest"] += 1
+                    name = "a.m3u8"
+                else:
+                    counts["seekSegment"] += 1
+                match = re.fullmatch(r"(a\.m3u8|mono\.jpg|segment-[0-9]+\.ts)", name)
+            if counts["publishRound3"] and re.fullmatch(r"/api/spatial/media/rt-[ab]/realtime/(index\.m3u8|segment-[0-9]+\.ts)", parsed.path):
+                if role != "spatial" or self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                    return self.send_error(401)
+                name = "a.m3u8" if parsed.path.endswith("/index.m3u8") else parsed.path.rsplit("/", 1)[-1]
+                match = re.fullmatch(r"(a\.m3u8|segment-[0-9]+\.ts)", name)
+            if parsed.path.startswith("/api/spatial/media/queued/"):
+                if role == "avm" or self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                    return self.send_error(401)
+                match = re.fullmatch(r"/api/spatial/media/queued/(a\.m3u8|segment-[0-9]+\.ts)", parsed.path)
+            if contract_media:
+                match = re.fullmatch(r"/contract/(?:live/)?(a\.mp4|range\.mp4|segment-[0-9]+\.ts)", parsed.path)
+            if replay_id and parsed.path.startswith(f"/replay/{replay_id}/"):
+                match = re.fullmatch(r"(a\.m3u8|b\.mp4|pano\.mp4|mono\.mp4|tb\.mp4|segment-[0-9]+\.ts)", parsed.path.rsplit("/", 1)[-1])
+            parts = {primary_media: "mono.mp4" if replay_id else "b.mp4", folder_media: "b.mp4",
+                     tail_media: "mono.mp4" if preset == "wave2-parts" else "a.mp4"}
+            chart = re.fullmatch(r"/api/cover/(\d+)", parsed.path) if preset == "panel-sweep" else None
+            bili_stream = re.fullmatch(r"/bili-media/([a-z0-9-]+)/(\d+)\.mp4", parsed.path)
+            if perf and re.fullmatch(r"/perf/pc[45]/(index\.m3u8|\d{3}\.ts)", parsed.path):
+                counts[parsed.path.split("/")[2]] += 1
+                path = root / parsed.path.removeprefix("/perf/")
+            elif perf and re.fullmatch(r"/api/cover/\d+", parsed.path):
+                path = root / f"chart-{(int(parsed.path.split('/')[-1])-movie_id) % 12}.png"
+            elif bili_stream:
+                counts["bili_stream"] += 1
+                slug = bili_stream.group(1)
+                path = root / ("mono.mp4" if replay_id else "seek.mp4" if slug == "plain" else "a.mp4")
+            elif parsed.path == "/api/spatial/stream2d":
+                counts["stream2d"] += 1
+                if parse_qs(parsed.query).get("source") == ["local"]:
+                    counts["localStream"] += 1
+                plain = parse_qs(parsed.query).get("uri",[""])[0].endswith("/plain")
+                path = root / ("mono.mp4" if replay_id else "seek.mp4" if plain else "a.mp4")
+                if preset in ("wave2-long", "wave3-heat"):
+                    path = root / "mono-long.mp4"
+                elif perf or not replay_id or (preset or "").startswith("wave2-"):
+                    name = parse_qs(parsed.query).get("uri", [""])[0].split("/")[-1]
+                    if name in ("sbs", "tb", "vr180", "vr360"):
+                        path = root / {"sbs": "a.mp4", "tb": "tb.mp4", "vr180": "pano.mp4", "vr360": "pano.mp4"}[name]
+                        if perf and name == "vr360" and (root / "pano360.mp4").is_file():
+                            path = root / "pano360.mp4"
+            elif chart and 0 <= int(chart[1])-movie_id < 12 and parse_qs(parsed.query).get("w") == ["480"]:
+                path = root / f"chart-{int(chart[1])-movie_id}.png"
+            elif parsed.path in ("/api/cover/17", f"/api/cover/{movie_id}") or re.fullmatch(r"/api/cover/10[0-7][0-9]", parsed.path):
+                path = root / "b.jpg"
+            elif parsed.path in parts:
+                if role == "avm" and self.headers.get("X-Access-Token") != "abplayer-loopback-fixture":
+                    return self.send_error(401)
+                counts["signedMp4"] += 1
+                if replay_id and preset != "wave2-parts" and self.command == "GET" and parsed.path == primary_media:
+                    # All range requests share the same media availability boundary.
+                    if not counts["avmAvailableAt"]: counts["avmAvailableAt"] = time.monotonic() + 13
+                    time.sleep(max(0, counts["avmAvailableAt"] - time.monotonic()))
+                path = root / parts[parsed.path]
+            elif match:
+                path = root / match.group(1)
+                if contract_media and path.suffix == ".ts":
+                    if int(path.stem.split("-")[-1]) >= 2:
+                        if not counts["switchPublished"]: return self.send_error(404)
+                        counts["switchLaterSegment"] += 1
+                if preset == "faults" and path.suffix == ".ts" and int(path.stem.split("-")[-1]) >= 3:
+                    until = time.monotonic() + 35
+                    while not counts["faultArmed"] and time.monotonic() < until: time.sleep(.04)
+                    if counts["brokenMedia"]:
+                        counts["faultResponses"] += 1
+                        return self.send_error(410)
+                if parsed.path.startswith("/event/") and path.suffix == ".ts":
+                    if int(path.stem.split("-")[-1]) >= 2:
+                        if not counts["eventReleased"]:
+                            return self.send_error(404)
+                        counts["newEventSegments"] += 1
+            else:
+                return self.send_error(404)
+            counts[path.suffix] += 1
+            if not path.is_file():
+                return self.send_error(404)
+            size = path.stat().st_size
+            byte_range = re.fullmatch(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
+            start = int(byte_range[1]) if byte_range else 0
+            if contract_media and byte_range and start > 0: counts["switchRangeSeek"] += 1
+            end = min(size-1, int(byte_range[2])) if byte_range and byte_range[2] else size-1
+            if start > end:
+                return self.send_error(416)
+            self.send_response(206 if byte_range else 200)
+            self.send_header("Content-Type", {".m3u8": "application/vnd.apple.mpegurl", ".ts": "video/mp2t"}.get(path.suffix, mimetypes.guess_type(path)[0] or "application/octet-stream"))
+            self.send_header("Accept-Ranges", "bytes")
+            if byte_range:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(end-start+1))
+            self.end_headers()
+            if self.command != "HEAD":
+                try:
+                    with path.open("rb") as f:
+                        f.seek(start)
+                        remaining = end - start + 1
+                        while remaining:
+                            chunk = f.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+    return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--unity", required=True, type=Path)
+    parser.add_argument("--scratch", required=True, type=Path, help="dedicated disposable directory for media and logs")
+    parser.add_argument("--suite", choices=("all", "catalog", "appearance"), default="all")
+    parser.add_argument("--xr", choices=["stage3", "tour", "left", "hand", "motion", "presentation", "relight", "formats", "avm-only", "blocked-ray", "panel-sweep", "player-contract", "ui-audit", "guided-audit"])
+    args = parser.parse_args()
+    project = Path(__file__).resolve().parents[1]
+    root = args.scratch.resolve()
+    if root == project or project in root.parents or root in project.parents:
+        parser.error("--scratch must be a dedicated directory outside the project")
+    material_dir = project / "Assets/ABPlayer/Rendering/Materials"
+    protected = [material_dir / name for name in ("NearSampleBar.mat", "ScreenGlowing.mat",
+                 "SpatialVideo.mat", "SpatialVideoGlowing.mat")]
+    protected.append(material_dir.parent / "RenderTextures/NearSampleBar.asset")
+    protected.extend(sorted((project / "Assets/ABPlayer/Fonts/TMP").glob("*.asset")))
+    dm_font = project / "Assets/Resources/DanmakuFont.asset"
+    if dm_font.is_file():
+        protected.append(dm_font)
+    authored = {path: hashlib.sha256(path.read_bytes()).digest() for path in protected}
+    root.mkdir(exist_ok=True, parents=True)
+    run = uuid.uuid4().hex if args.xr else None
+    make_media(root, run, args.xr)
+    counts = Counter()
+    with serve(root, counts, run, args.xr, role="spatial") as server, serve(root, counts, run, args.xr, role="avm") as avm:
+        server.avm_port = avm.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=avm.serve_forever, daemon=True).start()
+        env = dict(os.environ, ABPLAYER_PREVIEW_ORIGIN=f"http://127.0.0.1:{server.server_port}",
+                   ABPLAYER_PREVIEW_AVM_ORIGIN=f"http://127.0.0.1:{avm.server_port}",
+                   ABPLAYER_PREVIEW_BILI_ORIGIN=f"http://127.0.0.1:{server.server_port}",
+                   ABPLAYER_VERIFY_SCRATCH=str(root), ABPLAYER_VERIFY_SUITE=args.suite)
+        if args.xr:
+            env["ABPLAYER_XR_DIRECTORY"] = str(root)
+            (root / "request").write_text(f"{run} {args.xr}", encoding="ascii")
+        else:
+            env.pop("ABPLAYER_XR_DIRECTORY", None)
+        started = time.time()
+        try:
+            code = subprocess.call([str(args.unity), "-batchmode", "-force-d3d11", "-projectPath", str(project),
+                                    "-buildTarget", "Android", "-executeMethod", "ABPlayer.Editor.PlayVerification.Run",
+                                    "-logFile", str(root / "play.log")], env=env)
+        finally:
+            server.shutdown()
+            avm.shutdown()
+            # Unity can persist dirty materials and TMP atlases on editor exit.
+            for path, original in authored.items():
+                if hashlib.sha256(path.read_bytes()).digest() != original:
+                    raise RuntimeError(f"Play Mode modified the authored asset: {path}")
+    print("Unity exit", code, "loopback requests", dict(counts), flush=True)
+    if args.xr:
+        result_path = root / "runs" / run / "result.json"
+        if not result_path.is_file():
+            return 1
+        result = json.loads(result_path.read_text(encoding="utf-8-sig"))
+        print(result["preset"], result["stage"], result["error"], str(result_path), flush=True)
+        if args.xr == "blocked-ray":
+            return 0 if code and not result["passed"] and result["stage"] == "open-discovery-hover" else 1
+        fetched = args.xr == "motion" or (counts[".m3u8"] and counts[".ts"])
+        if args.xr == "avm-only": fetched = counts["avmCatalogs"] > 0 and counts["avmTickets"] == 0
+        if args.xr == "panel-sweep": fetched = counts[".png"] >= 12 and counts["avmTickets"] == 0
+        if args.xr == "player-contract":
+            fetched = all(counts[k] for k in ("switchOpenManifest", "switchFullManifest", "switchLaterSegment", "switchRangeSeek"))
+        return 0 if not code and result["passed"] and fetched else 1
+    if not code:
+        path = root / "breakpoints_closed_loop_report.json"
+        if not path.exists() or path.stat().st_mtime < started:
+            print("Unity exited before writing this run's PlayMode report")
+            return 1
+        result = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not result.get("sceneUnchanged"):
+            print("PlayMode report did not confirm an unchanged authored scene")
+            return 1
+        if args.suite == "appearance":
+            return 0 if result["passed"] else 1
+        ok = counts["avmTickets"] >= 4 and counts["avmStateMismatch"] == 0 and counts["playlistFinished"] == 1 and all(counts[k] for k in
+             ("spatialCatalogs", "avmCatalogs", ".m3u8", ".ts", "signedMp4", "watchSnapshots", "openEventRequests", "newEventSegments",
+              "pcFolderPages", "pcFolderTickets", "pcFolderState", "pcFolderPreview", "photoThumb", "photoMono", "photoStereo",
+              "switchOpenManifest", "switchFullManifest", "switchLaterSegment", "switchRangeSeek",
+              "bili_spi", "bili_nav", "bili_rcmd", "bili_wbi_signed", "bili_view", "bili_playurl", "bili_stream", "rtxQualityPreset",
+              "bili_player_v2", "bili_subtitle_json", "bili_dm_seg", "bili_pgc_season", "bili_pgc_playurl",
+              "partition", "rotationClean")) and counts["queuePosts"] == 1 and counts["lock"] == counts["unlock"] == 0
+        ok = ok and not counts["separateMetrics"] and not counts["extraFocus"] and not counts["pcFolderLeak"] and counts["realtimeFocus"] == 2
+        ok = ok and counts["photoStereo"] - counts["photoStereoBusy"] == 2 and counts["photoStereoBusy"] == 31
+        result["loopbackRequests"] = dict(counts)
+        result["passed"] = bool(result["passed"] and ok)
+        if not ok:
+            result["failure"] = "Incomplete media or AVM state requests"
+        path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return 0 if result["passed"] else 1
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

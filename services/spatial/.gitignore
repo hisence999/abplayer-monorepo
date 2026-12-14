@@ -1,0 +1,42 @@
+# Virtual environments & Python caches
+.venv/
+.venv-subtitles/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Runtime HLS / conversion cache & logs
+/cache/
+/logs/
+*.log
+
+# Vendored model repos & weights
+/vendor/
+/models/
+/weights/
+*.pth
+*.pt
+*.onnx
+*.safetensors
+
+# Downloaded video samples & local regression baselines (keep samples/README.md tracked)
+samples/baseline-*/
+samples/**/*.mp4
+samples/**/*.mkv
+samples/**/*.webm
+samples/**/*.mov
+samples/**/*.avi
+samples/**/*.ts
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

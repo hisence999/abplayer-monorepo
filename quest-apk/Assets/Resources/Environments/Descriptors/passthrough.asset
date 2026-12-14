@@ -1,0 +1,34 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 4ffe28ed022d3fe409646de633871e09, type: 3}
+  m_Name: passthrough
+  m_EditorClassIdentifier: 
+  id: passthrough
+  displayName: "\u900F\u89C6\u7A7A\u95F4"
+  subtitle: "\u771F\u5B9E\u623F\u95F4 \xB7 MR \u6C89\u6D78\u67D3\u5149"
+  isPassthrough: 1
+  sortOrder: 0
+  accentColor: {r: 0.86, g: 0.91, b: 0.99, a: 1}
+  transitionVeilColor: {r: 0.05, g: 0.07, b: 0.11, a: 1}
+  thumbnail: {fileID: 0}
+  resourcesPrefabPath: 
+  supportsFilmLink: 0
+  requiresFilmMirrorTexture: 0
+  filmMirrorSize: {x: 256, y: 144}
+  usesAmbientFilmTint: 0
+  glassExposure: 1
+  hasReverb: 0
+  reverbName: 
+  reverbRoomDb: -14
+  reverbDecay: 1.2
+  reverbDampHz: 5500
+  reverbSize: 1

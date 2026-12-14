@@ -1,0 +1,80 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: b35be65fb1e65c288ebfe8fae32034e3, type: 3}
+  m_Name: CatalogAppearance
+  m_EditorClassIdentifier: 
+  cardTemplate: {fileID: 2074763100549982065, guid: da76a4f2cd0e2e64fb04ca14bde7dcb3, type: 3}
+  tagTemplate: {fileID: 1711139635, guid: 12ca012828c25188bbe1f823b2c29cf7, type: 3}
+  searchTemplate: {fileID: 2036272270, guid: 253cc99d8be056ce9d8c9f98cf5eed7f, type: 3}
+  railTemplate: {fileID: 1315153976, guid: 887902df118f5d5486c588f3974360a9, type: 3}
+  panelSprite: {fileID: 21300000, guid: 102d39f99cab4154fbbf6522e6c343f6, type: 3}
+  labelSprite: {fileID: 21300000, guid: a667a65b1a4ca1b4eb125147ad4dedf7, type: 3}
+  circleSprite: {fileID: 21300000, guid: 4fcdf1f8d86a3284891fc1966d5beec8, type: 3}
+  pillSprite: {fileID: 21300000, guid: 408cb9814a23eab42b9503a2e192f2cd, type: 3}
+  contextSprite: {fileID: 21300000, guid: a8aef138539c572498904b0f05d6378f, type: 3}
+  dropdownChevron: {fileID: 21300000, guid: c7d3212829a25b042a4cbce2e890244d, type: 3}
+  textFont: {fileID: 11400000, guid: 4e8fa0cff2742dc4dbc6f678493b2d38, type: 2}
+  panel: {x: 1920, y: 1080}
+  railWidth: 68
+  railHeight: 240
+  columns: 3
+  inset: 69
+  gridInset: 47.5
+  cellInset: 20
+  gutter: 37.5
+  rowGap: 22.5
+  onlineHeader: 108.8
+  localHeader: 160
+  tabSize: {x: 99, y: 42}
+  searchSize: {x: 570, y: 63}
+  tabGap: 25
+  toolbarCenterY: 54.4
+  toolbarGap: 18
+  openPlaybackSeconds: 0.62
+  returnToCatalogSeconds: 0.4
+  playbackLockSprite: {fileID: 21300000, guid: 0023256d9b80e2d4c9defe0c9928c19a, type: 3}
+  playerBarHeight: 90
+  playerStatusHeight: 24
+  playerTimelineInset: 102
+  depthButtonWidth: 88
+  toneButtonWidth: 58
+  favoriteButtonWidth: 42
+  playerActionGap: 8
+  playerTitleSize: 20
+  playerCaptionSize: 15
+  coverAspect: 1.7777778
+  captionHeight: 72.375
+  drawerDepthMetres: 0.1
+  drawerSize: {x: 1560, y: 760}
+  headingSize: 30
+  titleSize: 21
+  labelSize: 21
+  smallSize: 18
+  surface: {r: 0.2, g: 0.2, b: 0.2, a: 0.98}
+  ink: {r: 1, g: 1, b: 1, a: 1}
+  muted: {r: 0.86, g: 0.86, b: 0.86, a: 1}
+  accent: {r: 0.92, g: 0.92, b: 0.92, a: 1}
+  queuedFrame: {r: 0.51, g: 0.55, b: 0.63, a: 1}
+  preparingFrame: {r: 0.18, g: 0.48, b: 1, a: 1}
+  readyFrame: {r: 0.055, g: 0.855, b: 0.61, a: 1}
+  failedFrame: {r: 0.74, g: 0.23, b: 0.1, a: 1}
+  holdSeconds: 0.6
+  tooltipSeconds: 0.15
+  dragThreshold: 12
+  orbitSpeed: 0.303
+  stroke: 4.5
+  halo: 16
+  completeFade: 0.32
+  depthInSeconds: 0.95
+  depthOutSeconds: 0.7
+  frameShader: {fileID: 4800000, guid: 0681a96f50b456a288f55179ebe77f32, type: 3}
+  desktopDepthShader: {fileID: 4800000, guid: 718dd65c2b555840862a6b5d72ecb9f1, type: 3}
