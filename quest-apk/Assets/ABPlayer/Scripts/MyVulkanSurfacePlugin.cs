@@ -48,6 +48,8 @@ namespace ABPlayer
         [System.NonSerialized] public string currentTrackedContentId = string.Empty;
         [System.NonSerialized] public string currentTrackedPlaySessionId = string.Empty;
         [System.NonSerialized] public long currentTrackedDurationMs;
+        public long NativeReportedDurationMs { get; private set; }
+        public int ManualSeekCount { get; private set; }
         [System.NonSerialized] public bool resumeTransitionActive;
         [System.NonSerialized] public bool isFlatOverlayModeActive;
 
@@ -723,8 +725,12 @@ namespace ABPlayer
                 float baseNorm = (float)((double)baseMs / currentTrackedDurationMs);
                 if (baseNorm >= MaxSeekProgress - 0.002f)
                 {
+                    var mgr = ABPlayer.PlayerApp.GetVideoPlayerManager();
+                    string tip = mgr != null && mgr.CurrentDisplayMode == PlaybackDisplayMode.PcRtx3D
+                        ? "3D 转换中，已到达当前已转进度（切 2D 可快进）"
+                        : "兼容流正在生成，已到达当前可拖动进度";
                     UnityEngine.Object.FindFirstObjectByType<ABPlayer.TopBarPanelView>(FindObjectsInactive.Include)
-                        ?.ShowFeedback("3D 转换中，已到达当前已转进度（切 2D 可快进）", 2.0f);
+                        ?.ShowFeedback(tip, 2.0f);
                     return false;
                 }
                 targetNorm = Mathf.Min(targetNorm, MaxSeekProgress);
@@ -736,6 +742,7 @@ namespace ABPlayer
         public void SeekToPosition(float normalizedProgress)
         {
             if (!CanSeek || PlaybackError != null || !float.IsFinite(normalizedProgress)) return;
+            ManualSeekCount++;
             ClearNativeSubtitleCues();
             if (!IsAndroidPlayer) desktopGeneration++;
             onDeviceDepth?.NotifySeekOrDiscontinuity();
@@ -757,7 +764,11 @@ namespace ABPlayer
                 else CallPlayerApi("SeekToPosition", clamped);
             }
 #if UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN
-            else if (desktopHls != null) desktopHls.Seek(clamped);
+            else if (desktopHls != null)
+            {
+                if (HasPartialSeekCap && pendingSeekTargetMs >= 0) desktopHls.SeekSeconds(pendingSeekTargetMs / 1000d);
+                else desktopHls.Seek(clamped);
+            }
 #endif
             else if (desktopPlayer && desktopPlayer.canSetTime && desktopPlayer.length > 0)
                 desktopPlayer.time = desktopPlayer.length * clamped;
@@ -769,6 +780,34 @@ namespace ABPlayer
             {
                 _panoModeController.UpdateProgressFromNative(clamped);
             }
+        }
+
+        public void SeekToPositionMs(long targetMs)
+        {
+            if (!CanSeek || PlaybackError != null || targetMs < 0) return;
+            ClearNativeSubtitleCues();
+            if (!IsAndroidPlayer) desktopGeneration++;
+            onDeviceDepth?.NotifySeekOrDiscontinuity();
+            if (IsAndroidPlayer && (onDevice3DRequested || OnDevice3DOverlayActive))
+                CallPlayerApi("NotifyOnDevice3DDiscontinuity");
+            long clampedMs = currentTrackedDurationMs > 0 ? Math.Clamp(targetMs, 0L, currentTrackedDurationMs) : targetMs;
+            pendingSeekTargetMs = clampedMs;
+            lastSeekAt = Time.realtimeSinceStartupAsDouble;
+            NotifySecondaryOfPrimarySeek(pendingSeekTargetMs);
+            if (currentTrackedDurationMs > 0)
+            {
+                _videoProgressController?.UpdateTimeDisplay(clampedMs, currentTrackedDurationMs);
+                _panoModeController?.UpdateTimeDisplay(clampedMs, currentTrackedDurationMs);
+                float norm = Mathf.Clamp01((float)((double)clampedMs / currentTrackedDurationMs));
+                _videoProgressController?.UpdateProgressFromNative(norm);
+                _panoModeController?.UpdateProgressFromNative(norm);
+            }
+            if (IsAndroidPlayer) CallPlayerApi("SeekToPositionMs", clampedMs);
+#if UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN
+            else if (desktopHls != null) desktopHls.SeekSeconds(clampedMs / 1000d);
+#endif
+            else if (desktopPlayer && desktopPlayer.canSetTime)
+                desktopPlayer.time = clampedMs / 1000d;
         }
 
         public void SeekToPositionForResume(float normalizedProgress)
@@ -792,7 +831,7 @@ namespace ABPlayer
         bool vr180Preview => Projection != VideoProjection.Flat;
         Rect PanoDestination => Projection == VideoProjection.Equirect360 ? new Rect(0, 0, 1, 1) : new Rect(.25f, 0, .5f, 1);
         float lastFlatHeight = -1f, lastFlatAspect = -1f, lastFlatImmersive = -1f, lastFlatSlider = -1f, lastFlatRelightBlend = -1f, lastFlatOutwardPad = -1f;
-        bool lastFlatEnvHoleMode, lastFlatFixed, lastFlatFeatherEnabled;
+        bool lastFlatEnvHoleMode, lastFlatRoomWindows, lastFlatFixed, lastFlatFeatherEnabled;
         bool flatEnvHoleModeInitialized;
         public void SetVr180FlatPreviewEnabled(bool enabled) => SetProjection(enabled ? VideoProjection.Equirect180 : VideoProjection.Flat);
 
@@ -1223,6 +1262,9 @@ namespace ABPlayer
             ApplyResolutionPaywallFlatAlpha();
         }
 
+        public static bool ComputeFlatUnderlayUsesOpaqueMask(bool seated, bool envHoleMode, bool roomWindows) =>
+            seated || (envHoleMode && !roomWindows);
+
         public static float ComputeFlatOverlayColorScaleFactor(bool present, float visualAlpha, bool envHoleMode)
         {
             if (!present || visualAlpha <= 0.0005f) return 0f;
@@ -1238,7 +1280,8 @@ namespace ABPlayer
             bool present = FlatOverlayVisible && !VirtualEnvironmentManager.ScreenHiddenForTransition;
             _flatOverlay.hidden = !present && surfaceReady;
             float rawA = present ? Mathf.Clamp01(_resolutionPaywallFlatAlpha * _controllerDragFlatAlpha * _videoSwitchFlatAlpha) : 0f;
-            float layerMul = ComputeFlatOverlayColorScaleFactor(present, rawA, VirtualEnvironmentManager.RequiresUnderlayHolePunch);
+            bool holeOwnsOpacity = VirtualEnvironmentManager.RequiresUnderlayHolePunch && !VirtualEnvironmentManager.RoomWindowsVisible;
+            float layerMul = ComputeFlatOverlayColorScaleFactor(present, rawA, holeOwnsOpacity);
             _flatOverlay.colorScale = toneGain * layerMul;
             _flatOverlay.colorOffset = toneOffset * layerMul;
         }
@@ -1268,30 +1311,34 @@ namespace ABPlayer
             float h = Mathf.Max(0.001f, scale.y);
             float aspect = scale.x / h;
             bool envHoleMode = VirtualEnvironmentManager.RequiresUnderlayHolePunch;
+            bool roomWindows = VirtualEnvironmentManager.RoomWindowsVisible;
             bool featherEnabled = Relighted.IsVideoFeatherEnabled();
             float outwardPad = Relighted.ComputeOutwardPadNormForLocalHeight(h);
             bool square = FixedVenueAdapter.IsSeated;
             bool modeChanged = !flatEnvHoleModeInitialized || envHoleMode != lastFlatEnvHoleMode ||
-                square != lastFlatFixed || featherEnabled != lastFlatFeatherEnabled;
+                roomWindows != lastFlatRoomWindows || square != lastFlatFixed || featherEnabled != lastFlatFeatherEnabled;
             bool padChanged = Mathf.Abs(outwardPad - lastFlatOutwardPad) > 0.0005f;
             if (force || modeChanged || padChanged || Mathf.Abs(h - lastFlatHeight) > .001f || Mathf.Abs(aspect - lastFlatAspect) > .001f)
             {
                 lastFlatHeight = h;
                 lastFlatAspect = aspect;
                 lastFlatEnvHoleMode = envHoleMode;
+                lastFlatRoomWindows = roomWindows;
                 lastFlatOutwardPad = outwardPad;
                 lastFlatFeatherEnabled = featherEnabled;
                 flatEnvHoleModeInitialized = true;
-                // In fixed venues and virtual environments, keep FlatScreenUnderlay 100% opaque (feather=0, corner=0)
+                // In fixed venues and full virtual environments, keep FlatScreenUnderlay 100% opaque (feather=0, corner=0)
                 // so uCrop never trims left/right edges while EnvironmentScreenHole owns the rounded/feathered mask.
+                // In MR room-window environments (pelagic-mr), real room passthrough walls sit at eye-buffer alpha=0,
+                // so FlatScreenUnderlay must keep its normal feathered/clean-corner mask to feather against room walls.
                 // In 2D passthrough with 3D-linked feathering active, pass feather=0 with clean 2.2cm corner radius.
                 lastFlatFixed = square;
-                bool opaqueUnderlay = square || envHoleMode;
+                bool opaqueUnderlay = ComputeFlatUnderlayUsesOpaqueMask(square, envHoleMode, roomWindows);
                 float featherW = opaqueUnderlay ? 0f : (featherEnabled ? (.084f / h) : 0f);
                 float cornerUv = opaqueUnderlay ? 0f : (featherEnabled ? (FlatJavaCornerR / h) : (Relighted.CleanCornerMetres / h));
                 float effOutwardPad = opaqueUnderlay || !featherEnabled ? 0f : outwardPad;
                 Material glowMat = Relighted.GetSptialVideoGlowingMaterial();
-                bool suppressFlatFeather = envHoleMode || !featherEnabled;
+                bool suppressFlatFeather = (envHoleMode && !roomWindows) || !featherEnabled;
                 float immersive = suppressFlatFeather || !glowMat ? 0f : glowMat.GetFloat("_Immersive");
                 float slider = glowMat ? glowMat.GetFloat("_SliderValue") : (lastFlatSlider >= 0f ? lastFlatSlider : 0.61146724f);
                 float relightBlend = suppressFlatFeather || !glowMat
@@ -1311,7 +1358,7 @@ namespace ABPlayer
             if (!isFlatOverlayModeActive) return;
             Material mat = Relighted.GetSptialVideoGlowingMaterial();
             if (mat == null) return;
-            bool suppressFlatFeather = VirtualEnvironmentManager.RequiresUnderlayHolePunch || !Relighted.IsVideoFeatherEnabled();
+            bool suppressFlatFeather = (VirtualEnvironmentManager.RequiresUnderlayHolePunch && !VirtualEnvironmentManager.RoomWindowsVisible) || !Relighted.IsVideoFeatherEnabled();
             float immersive = suppressFlatFeather ? 0f : mat.GetFloat("_Immersive");
             float slider = mat.GetFloat("_SliderValue");
             float relightBlend = suppressFlatFeather ? 0f : (mat.HasProperty("_RelightBlend") ? Mathf.Clamp01(mat.GetFloat("_RelightBlend")) : 0f);
@@ -1748,6 +1795,7 @@ namespace ABPlayer
             string[] parts = value.Split('/', ',');
             if (parts.Length == 2 && long.TryParse(parts[0], out long curMs) && long.TryParse(parts[1], out long durMs) && durMs > 0)
             {
+                NativeReportedDurationMs = durMs;
                 curMs = Math.Max(0, curMs);
                 if (AcceptDecoderPosition(curMs)) ShowTime(curMs, durMs);
             }

@@ -203,11 +203,14 @@ namespace ABPlayer.Editor
                 "obsidian-lake",
                 "mist-meadow-wheat",
                 "mist-meadow",
+                "pelagic",
+                "pelagic-mr",
                 "exhibit-07",
                 "table-08",
                 "on-air",
                 "rain-crossing",
-                "lecture-301"
+                "lecture-301",
+                "starsea"
             };
             if (!envCatalog || envCatalog.environments == null || envCatalog.environments.Count < requiredEnvIds.Length)
                 throw new Exception("VirtualEnvironmentCatalog is missing required Wave 4 entries");
@@ -226,6 +229,23 @@ namespace ABPlayer.Editor
                     throw new Exception($"Virtual environment '{envDesc.id}' missing Resources prefab '{envDesc.resourcesPrefabPath}'");
                 if (!envPrefab.GetComponentInChildren<VirtualEnvironmentAdapter>(true))
                     throw new Exception($"Virtual environment '{envDesc.id}' prefab is missing a VirtualEnvironmentAdapter component");
+                if (envDesc.id == "starsea")
+                {
+                    var arena = envPrefab.GetComponent<FixedVenueAdapter>();
+                    if (!arena || !arena.panel || !arena.room || envDesc.requiresFilmMirrorTexture ||
+                        Vector3.Distance(arena.panel.transform.localPosition, new Vector3(0,7.125f,18.8f)) > .001f ||
+                        Vector3.Distance(arena.panel.transform.localScale, new Vector3(21.6f,12.15f,1)) > .001f)
+                        throw new Exception("Invalid Starsea seat or screen");
+                    var mesh = arena.room.GetComponent<MeshFilter>().sharedMesh;
+                    var materials = arena.room.sharedMaterials;
+                    if (!mesh || mesh.subMeshCount != materials.Length || !mesh.HasVertexAttribute(UnityEngine.Rendering.VertexAttribute.TexCoord1) ||
+                        materials.Any(m => !m || !m.shader || m.shader.name != "ABPlayer/Starsea" ||
+                            m.renderQueue >= VirtualEnvironmentAdapter.ForbiddenQueueThreshold) ||
+                        !materials.Any(m => m.GetFloat("_Style")==3 && m.mainTexture && m.mainTexture.width==4096) ||
+                        !materials.Any(m => m.GetFloat("_Style")==6 && m.mainTexture) ||
+                        !materials.Any(m => m.GetFloat("_Style")==4 && m.GetFloat("_Write")==0))
+                        throw new Exception("Invalid Starsea batches, light masks or seating maps");
+                }
                 if (envDesc.id is "on-air" or "rain-crossing" or "lecture-301")
                 {
                     var venue = envPrefab.GetComponent<FixedVenueAdapter>();

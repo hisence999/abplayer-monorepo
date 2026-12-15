@@ -12,10 +12,12 @@ import (
 )
 
 const (
+	desktopUserAgent = "ABPlayer-Desktop/1.2"
 	officialWheels   = "https://download-r2.pytorch.org/whl/cu128/"
 	officialPyPI     = "https://pypi.org/simple/"
 	officialHF       = "https://huggingface.co/"
 	sjtuAlias        = "mirrors.sjtug.sjtu.edu.cn"
+	sjtuS3Host       = "s3.jcloud.sjtu.edu.cn"
 	hfHost           = "hf-mirror.com"
 	mirrorHF         = "https://" + hfHost
 	pythonMirrorHost = "registry.npmmirror.com"
@@ -125,7 +127,7 @@ func defaultProbeURL(ctx context.Context, rawURL string, direct bool) (time.Dura
 	if err != nil {
 		return 0, false
 	}
-	req.Header.Set("User-Agent", "ABPlayer-Desktop/1.2")
+	req.Header.Set("User-Agent", desktopUserAgent)
 	tr := &http.Transport{
 		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   2 * time.Second,
@@ -293,6 +295,40 @@ func (r *RuntimeManager) AutoProbeMirror(ctx context.Context) (switched bool, su
 	return true, summary
 }
 
+// autoSelectWheelHost updates the active PyTorch wheel mirror when mirror mode
+// is enabled and the user has not manually locked mirror settings. It intentionally
+// does not broadcast mirrorChanged so in-flight wheel failover stays distinct from
+// explicit user switches.
+func (r *RuntimeManager) autoSelectWheelHost(host, summary string) bool {
+	if r == nil || host == "" {
+		return false
+	}
+	var target MirrorSite
+	found := false
+	for _, site := range WheelMirrors {
+		if strings.EqualFold(site.Host, host) {
+			target, found = site, true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	r.mu.Lock()
+	if r.mirrorManual || !r.mirror || strings.EqualFold(r.wheelHost, target.Host) {
+		r.mu.Unlock()
+		return false
+	}
+	r.wheelHost = target.Host
+	r.wheelURL = target.URL()
+	on, wheelHost, indexHost, hook := r.mirror, r.wheelHost, r.indexHost, r.onAutoMirror
+	r.mu.Unlock()
+	if hook != nil && !r.IsMirrorManual() {
+		hook(on, wheelHost, indexHost, summary)
+	}
+	return true
+}
+
 func (r *RuntimeManager) mirrorEnabled() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -314,7 +350,7 @@ func (r *RuntimeManager) wheelSource(input string) string {
 // request, including retries after a settings change, by its destination.
 func wheelProxy(req *http.Request) (*url.URL, error) {
 	host := strings.TrimSuffix(req.URL.Hostname(), ".")
-	if strings.EqualFold(host, sjtuAlias) {
+	if strings.EqualFold(host, sjtuAlias) || strings.EqualFold(host, sjtuS3Host) {
 		return nil, nil
 	}
 	for _, site := range WheelMirrors {
@@ -353,7 +389,7 @@ func (r *RuntimeManager) pipEnv() []string {
 	}
 	// A pinned wheel URL may have been selected immediately before the
 	// user changed settings. Always route mirror hosts by destination.
-	hosts := []string{"mirrors.tuna.tsinghua.edu.cn", sjtuAlias, pythonMirrorHost}
+	hosts := []string{"mirrors.tuna.tsinghua.edu.cn", sjtuAlias, sjtuS3Host, pythonMirrorHost}
 	for _, sites := range []MirrorSites{WheelMirrors, PyPIMirrors} {
 		for _, site := range sites {
 			hosts = append(hosts, site.Host)

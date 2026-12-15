@@ -294,6 +294,7 @@ namespace ABPlayer
                 BilibiliCid = CurrentPartCid,
                 Title = media.Title,
                 Author = media.Author,
+                AuthorMid = media.AuthorMid,
                 Cover = media.Cover,
                 Avatar = media.Avatar,
                 Layout = media.Layout,
@@ -620,7 +621,8 @@ namespace ABPlayer
             string qKey = plugin?.CurrentQualityKey ?? "auto";
             if (string.IsNullOrEmpty(key)) return;
             if (preloadMediaKey == key && preloadQualityKey == qKey && preloadPartPage == 0 &&
-                (preloadInFlight || (preloadedDescriptor != null && (Time.unscaledTime - preloadResolvedAt) < 60f)))
+                (preloadInFlight || (preloadedDescriptor != null && (Time.unscaledTime - preloadResolvedAt) < 60f &&
+                 IsDescriptorFreshForCurrentAuth(preloadedDescriptor))))
                 return;
 
             ClearAdjacentPreload();
@@ -667,6 +669,7 @@ namespace ABPlayer
             }
             if (preloadMediaKey == key && preloadedDescriptor != null &&
                 string.IsNullOrEmpty(preloadedDescriptor.Error) && preloadedDescriptor.HasVideo &&
+                IsDescriptorFreshForCurrentAuth(preloadedDescriptor) &&
                 (Time.unscaledTime - preloadResolvedAt) < 60f)
             {
                 var hit = preloadedDescriptor;
@@ -847,6 +850,20 @@ namespace ABPlayer
             }
             PlaybackSourceDescriptor nextDesc = null;
             yield return resolver.ResolveOnlineSource(media, partPage, preferredQuality, d => nextDesc = d);
+            if (nextDesc != null && !IsDescriptorFreshForCurrentAuth(nextDesc))
+            {
+                nextDesc = null;
+                yield return resolver.ResolveOnlineSource(media, partPage, preferredQuality, d => nextDesc = d, forceRefresh: true);
+                if (nextDesc != null && !IsDescriptorFreshForCurrentAuth(nextDesc))
+                {
+                    if (version == selection)
+                    {
+                        resolving = false;
+                        RefreshPlaybackState();
+                    }
+                    yield break;
+                }
+            }
             bool trackOrModeChanged = stereoFromConvertedTrack || switching || converting ||
                 expectedGen != PlaybackSessionGeneration ||
                 !string.Equals(plugin?.currentTrackedPlaySessionId, expectedSessionId, StringComparison.Ordinal) ||
@@ -984,7 +1001,7 @@ namespace ABPlayer
             Cancel2DRefresh();
             plugin?.ForceAbortOnDevice3D();
             if(monitor!=null)StopCoroutine(monitor);
-            monitor=null;originalUrl="";originalDescriptor=null;originalDescriptorResolvedAt=-1d;conversionMessage="";switching=converting=false;stereo=feed?.startStereo==true;
+            monitor=null;StopCompatMonitor();originalUrl="";originalDescriptor=null;originalDescriptorResolvedAt=-1d;conversionMessage="";switching=converting=false;stereo=feed?.startStereo==true;
             autoFallback2DUsed=false;
             ClearJumpStartHint();
             stereoFromConvertedTrack=stereo && feed?.catalogMedia?.Native!=true;
@@ -1052,7 +1069,7 @@ namespace ABPlayer
             resumeSeconds = requestedResume = Math.Max(0d, resumeAtSec);
             if (originalDescriptor != null && originalDescriptor.HasVideo)
             {
-                OpenDescriptorDecoder(originalDescriptor);
+                OpenOriginalDescriptorWithCompat();
             }
             else
             {
@@ -1458,8 +1475,15 @@ namespace ABPlayer
             realtimeTrack = stereo && track == preparedTrack && item?.Realtime == true &&
                 preparedUrl == item.RealtimeHls ? track : null;
             if (item?.Duration > 0) CurrentPlayingFeed.duration = item.Duration;
-            ApplyPartialOrFullSeekLimit(item);
-            if (stereo && item != null && !item.Full) monitor = StartCoroutine(WatchFull(item, selection));
+            if (!stereo && EnsureCompatMonitorAfter2DCommit())
+            {
+                // Keep progressive compat seek cap & timeline monitor active after returning to 2D original.
+            }
+            else
+            {
+                ApplyPartialOrFullSeekLimit(item);
+                if (stereo && item != null && !item.Full) monitor = StartCoroutine(WatchFull(item, selection));
+            }
             RefreshPlaybackState();
             topBar?.RefreshToolbar();
         }

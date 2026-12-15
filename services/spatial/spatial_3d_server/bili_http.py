@@ -9,7 +9,7 @@ import urllib3
 
 DOMAINS = ("bilibili.com", "b23.tv", "bili2233.cn", "biliapi.net", "biliimg.com",
            "hdslb.com", "bilivideo.com", "bilivideo.cn", "bilivideo.net", "szbdyd.com",
-           "upos-hz-mirrorakam.akamaized.net")
+           "upos-hz-mirrorakam.akamaized.net", "upos-hz-mirrorakam.akamaized.com")
 
 
 class BlockedURL(ValueError):

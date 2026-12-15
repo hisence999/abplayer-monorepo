@@ -500,13 +500,16 @@ class CookieAuthManager:
                 if not isinstance(meta, dict):
                     meta = {}
                 text = read_cookie(self.cookie_files[src])
-                parsed = self._parse_cookies_text(text, source_filter=src)
+                parsed = self._normalize_cookie_dict(self._parse_cookies_text(text, source_filter=src))
                 # Never merge an outdated Netscape file into a different account.
                 if not cookies:
                     cookies = parsed
-                if not isinstance(cookies, dict) or not self._has_auth_tokens(src, cookies):
+                if not isinstance(cookies, dict):
                     return
-                self._cookies[src] = {str(k): str(v) for k, v in cookies.items() if k and v}
+                cookies = self._normalize_cookie_dict({str(k): str(v) for k, v in cookies.items() if k and v})
+                if not self._has_auth_tokens(src, cookies):
+                    return
+                self._cookies[src] = cookies
                 if cookies == parsed:
                     self._netscape_lines[src] = self._extract_netscape_lines(text, source_filter=src)
                 self._meta[src] = {
@@ -574,10 +577,14 @@ class CookieAuthManager:
             s = line.strip()
             if not s or (s.startswith("#") and not s.startswith("#HttpOnly_")):
                 continue
-            body = s[len("#HttpOnly_") :] if s.startswith("#HttpOnly_") else s
+            prefix = "#HttpOnly_" if s.startswith("#HttpOnly_") else ""
+            body = s[len(prefix) :]
             parts = body.split("\t")
             if len(parts) >= 7 and parts[5].strip() and parts[6].strip():
                 if cls._domain_matches_source(parts[0].strip(), source_filter):
+                    if parts[5].strip().upper() == "SESSDATA" and "," in parts[6]:
+                        parts[6] = parts[6].replace(",", "%2C")
+                        s = prefix + "\t".join(parts)
                     rows.append(s)
         return rows
 
@@ -705,9 +712,21 @@ class CookieAuthManager:
                 meta["username"] = clean
                 self._save_persisted()
 
+    @staticmethod
+    def _normalize_cookie_dict(raw: dict[str, str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for k, v in raw.items():
+            if not k:
+                continue
+            if k.upper() == "SESSDATA" and "," in v:
+                v = v.replace(",", "%2C")
+            out[k] = v
+        return out
+
     def _install_session(
         self, generation: int, cookies: dict[str, str], rows: list[str], mode: str, username: str,
     ) -> dict[str, Any]:
+        cookies = self._normalize_cookie_dict(cookies)
         with self._lock:
             if generation != self._generation:
                 raise ValueError("登录请求已失效")
@@ -735,7 +754,7 @@ class CookieAuthManager:
         src = (source or "bilibili").strip().lower()
         if src != "bilibili":
             raise ValueError("Unsupported cookie source")
-        parsed = self._parse_cookies_text(cookies_txt, source_filter=src)
+        parsed = self._normalize_cookie_dict(self._parse_cookies_text(cookies_txt, source_filter=src))
         netscape_rows = self._extract_netscape_lines(cookies_txt, source_filter=src)
         username = self._verify_bilibili_username(parsed) if verify_online else parsed.get("DedeUserID")
         if verify_online and not username:
@@ -817,8 +836,9 @@ class CookieAuthManager:
                 if cross_url:
                     q = urllib.parse.parse_qs(urllib.parse.urlsplit(cross_url).query)
                     for ck_name in ("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid"):
-                        if ck_name in q and q[ck_name]:
+                        if not new_cookies.get(ck_name) and ck_name in q and q[ck_name]:
                             new_cookies[ck_name] = q[ck_name][0]
+                new_cookies = self._normalize_cookie_dict(new_cookies)
 
                 uname = self._verify_bilibili_username(new_cookies) or new_cookies.get("DedeUserID") or "B站扫码用户"
                 with self._lock:

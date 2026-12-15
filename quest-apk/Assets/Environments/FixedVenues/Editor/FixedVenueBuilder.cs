@@ -8,11 +8,11 @@ using Object = UnityEngine.Object;
 
 namespace ABPlayer.Editor
 {
-    public static class FixedVenueBuilder
+    public static partial class FixedVenueBuilder
     {
         const string Art = "Assets/Environments/FixedVenues/";
         const string Library = "Assets/Resources/Environments/";
-        static readonly string[] Ids = { "exhibit-07", "table-08", "on-air", "rain-crossing", "lecture-301" };
+        static readonly string[] Ids = { "exhibit-07", "table-08", "on-air", "rain-crossing", "lecture-301", "starsea" };
 
         public static void AppendVenues(VirtualEnvironmentCatalog catalog)
         {
@@ -29,7 +29,11 @@ namespace ABPlayer.Editor
         {
             var surfaces = MaterialFor("Surfaces");
             var drape = MaterialFor("Drape");
-            foreach (var id in Ids) Bake(id, surfaces, drape);
+            foreach (var id in Ids)
+            {
+                if (id=="starsea") BakeStarsea();
+                else Bake(id, surfaces, drape);
+            }
             var catalog = AssetDatabase.LoadAssetAtPath<VirtualEnvironmentCatalog>(Library+"VirtualEnvironmentCatalog.asset");
             AppendVenues(catalog);
             EditorUtility.SetDirty(catalog);

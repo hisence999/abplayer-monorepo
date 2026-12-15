@@ -226,7 +226,7 @@ func (a *App) renderCachePage(c *ui.Context, pal Palette) {
 				return
 			}
 			ui.List(c.Key("cache-scroll"), &a.queueLists[filter], count).
-				Grow(1).FillWidth().
+				Grow(1).FillWidth().Scrollbars(false).
 				ItemKey(func(i int) any { return row(i).ID }).
 				Rows(func(r ui.ListRow) { a.renderCacheItemRow(r.Context, pal, row(r.Index)) })
 		})

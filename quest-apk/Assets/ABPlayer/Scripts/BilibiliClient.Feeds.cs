@@ -35,10 +35,13 @@ namespace ABPlayer
                 yield break;
             }
 
-            // 2. Keyword search (WBI search/type with legacy fallback)
+            // 2. Keyword search: in-folder search when on Bilibili account favorites tab; otherwise site-wide WBI search
             if (!string.IsNullOrEmpty(q))
             {
-                yield return BrowseSearch(q, cat, pageNum, page);
+                if (cat == "favorite")
+                    yield return BrowseAccountFavorites(state.FavFolderId, pageNum, page, q);
+                else
+                    yield return BrowseSearch(q, cat, pageNum, page);
                 done?.Invoke(page);
                 yield break;
             }
@@ -67,6 +70,9 @@ namespace ABPlayer
                     break;
                 case "favorite":
                     yield return BrowseAccountFavorites(state.FavFolderId, pageNum, page);
+                    break;
+                case "uploader":
+                    yield return BrowseUploaderVideos(state, pageNum, page);
                     break;
                 default:
                     yield return BrowseRecommend(pageNum, page);
@@ -127,7 +133,7 @@ namespace ABPlayer
             string canonical = $"https://www.bilibili.com/video/{info.Bvid}" + (pNum > 1 ? $"?p={pNum}" : "");
             page.Items.Add(BuildCatalogMedia(
                 info.Bvid, canonical, info.Title, info.Author,
-                info.CoverUrl, info.AvatarUrl, info.DurationSeconds, info.Description));
+                info.CoverUrl, info.AvatarUrl, info.DurationSeconds, info.Description, info.AuthorMid));
             page.Next = "";
         }
 
@@ -201,11 +207,12 @@ namespace ABPlayer
                     if (category == "short" && (dur < 10d || dur > 240d)) continue;
                     string title = StripHtmlTags((string)row["title"] ?? bvid);
                     string author = ((string)row["author"] ?? "B站UP主").Trim();
+                    long authorMid = TryReadLong(row["mid"], out long parsedSearchMid) ? parsedSearchMid : 0L;
                     string cover = NormalizeImageUrl((string)row["pic"]);
                     string avatar = NormalizeImageUrl((string)row["upic"] ?? (string)row["pic"]);
                     string desc = (string)row["description"] ?? "";
                     page.Items.Add(BuildCatalogMedia(
-                        bvid, "https://www.bilibili.com/video/" + bvid, title, author, cover, avatar, dur, desc));
+                        bvid, "https://www.bilibili.com/video/" + bvid, title, author, cover, avatar, dur, desc, authorMid));
                 }
             }
             int numPages = (int?)data?["numPages"] ?? 0;
@@ -408,6 +415,8 @@ namespace ABPlayer
                 page.Message = "请到设置扫码登录 B站后查看动态";
                 yield break;
             }
+            int authSnap = AuthVersion;
+            int verifiedSnap = navVerifiedEpoch;
             string url = ApiOrigin + "/x/polymer/web-dynamic/v1/feed/all?type=video";
             if (!string.IsNullOrEmpty(rawCursor))
                 url += "&offset=" + Uri.EscapeDataString(rawCursor);
@@ -415,22 +424,24 @@ namespace ABPlayer
             JObject json = null;
             long httpCode = 0;
             yield return SendJsonGet(url, (j, c, _, __) => { json = j; httpCode = c; });
+            if (AuthVersion != authSnap) yield break;
 
             if (json == null)
             {
                 page.Message = FormatNetworkError(httpCode, "动态加载失败，点此重试");
                 yield break;
             }
-            int code = (int?)json["code"] ?? -1;
+            int code = TryReadInt(json["code"], out int dynCode) ? dynCode : -1;
             if (code == -101)
             {
-                ClearAuthState(clearPersistentStore: true);
-                page.Message = "B站登录已过期，请到设置重新扫码";
+                bool revoked = false;
+                yield return ConfirmUnauthenticatedAndClear("feed_dynamic", authSnap, verifiedSnap, r => revoked = r);
+                page.Message = revoked ? "B站登录已过期，请到设置重新扫码" : "B站登录态校验波动，点此重试";
                 yield break;
             }
             if (code != 0)
             {
-                page.Message = (string)json["message"] ?? "动态加载失败";
+                page.Message = TryReadString(json["message"], "动态加载失败");
                 yield break;
             }
 
@@ -447,13 +458,14 @@ namespace ABPlayer
                     string bvid = ((string)archive["bvid"] ?? "").Trim();
                     if (string.IsNullOrEmpty(bvid)) continue;
                     string author = ((string)authorMod?["name"] ?? "关注UP").Trim();
+                    long authorMid = TryReadLong(authorMod?["mid"], out long parsedDynMid) ? parsedDynMid : 0L;
                     string avatar = NormalizeImageUrl((string)authorMod?["face"]);
                     string cover = NormalizeImageUrl((string)archive["cover"]);
                     string title = StripHtmlTags((string)archive["title"] ?? bvid);
                     double dur = ParseDuration(archive["duration_text"]);
                     string desc = (string)archive["desc"] ?? "";
                     page.Items.Add(BuildCatalogMedia(
-                        bvid, "https://www.bilibili.com/video/" + bvid, title, author, cover, avatar, dur, desc));
+                        bvid, "https://www.bilibili.com/video/" + bvid, title, author, cover, avatar, dur, desc, authorMid));
                 }
             }
 
@@ -470,6 +482,8 @@ namespace ABPlayer
                 yield break;
             }
 
+            int authSnap = AuthVersion;
+            int verifiedSnap = navVerifiedEpoch;
             string url = ApiOrigin + "/x/web-interface/history/cursor?type=archive&ps=20";
             if (!string.IsNullOrEmpty(rawCursor))
             {
@@ -485,22 +499,24 @@ namespace ABPlayer
             JObject json = null;
             long httpCode = 0;
             yield return SendJsonGet(url, (j, c, _, __) => { json = j; httpCode = c; });
+            if (AuthVersion != authSnap) yield break;
 
             if (json == null)
             {
                 page.Message = FormatNetworkError(httpCode, "观看历史加载失败，点此重试");
                 yield break;
             }
-            int code = (int?)json["code"] ?? -1;
+            int code = TryReadInt(json["code"], out int histCode) ? histCode : -1;
             if (code == -101)
             {
-                ClearAuthState(clearPersistentStore: true);
-                page.Message = "B站登录已过期，请到设置重新扫码";
+                bool revoked = false;
+                yield return ConfirmUnauthenticatedAndClear("feed_history", authSnap, verifiedSnap, r => revoked = r);
+                page.Message = revoked ? "B站登录已过期，请到设置重新扫码" : "B站登录态校验波动，点此重试";
                 yield break;
             }
             if (code != 0)
             {
-                page.Message = (string)json["message"] ?? "观看历史加载失败";
+                page.Message = TryReadString(json["message"], "观看历史加载失败");
                 yield break;
             }
 
@@ -535,6 +551,9 @@ namespace ABPlayer
 
                     string title = StripHtmlTags((string)row["title"] ?? idFallback);
                     string author = ((string)row["author_name"] ?? (epId > 0 ? "哔哩哔哩番剧" : "B站UP主")).Trim();
+                    long authorMid = (epId > 0 && (business == "pgc" || string.IsNullOrEmpty(bvid)))
+                        ? 0L
+                        : (TryReadLong(row["author_mid"], out long parsedHistMid) ? parsedHistMid : 0L);
                     string cover = NormalizeImageUrl((string)row["cover"]);
                     string avatar = NormalizeImageUrl((string)row["author_face"] ?? (string)row["cover"]);
                     double dur = ParseDuration(row["duration"]);
@@ -543,7 +562,7 @@ namespace ABPlayer
                     if (progress != 0)
                         author = string.IsNullOrEmpty(author) ? FormatProgressHint(progress) : $"{author} · {FormatProgressHint(progress)}";
 
-                    var item = BuildCatalogMedia(idFallback, uri, title, author, cover, avatar, dur, "");
+                    var item = BuildCatalogMedia(idFallback, uri, title, author, cover, avatar, dur, "", authorMid);
                     if (histCid > 0) item.BilibiliCid = histCid;
                     if (progress > 0 && (dur <= 0 || progress < dur - 2))
                         item.ResumeSeconds = progress;
@@ -572,30 +591,35 @@ namespace ABPlayer
                 yield break;
             }
 
+            int authSnap = AuthVersion;
+            int verifiedSnap = navVerifiedEpoch;
             string url = ApiOrigin + "/x/v2/history/toview/web";
             JObject json = null;
             long httpCode = 0;
             yield return SendJsonGet(url, (j, c, _, __) => { json = j; httpCode = c; });
+            if (AuthVersion != authSnap) yield break;
 
             if (json == null)
             {
                 page.Message = FormatNetworkError(httpCode, "稍后再看加载失败，点此重试");
                 yield break;
             }
-            int code = (int?)json["code"] ?? -1;
+            int code = TryReadInt(json["code"], out int tvCode) ? tvCode : -1;
             if (code == -101)
             {
-                ClearAuthState(clearPersistentStore: true);
-                page.Message = "B站登录已过期，请到设置重新扫码";
+                bool revoked = false;
+                yield return ConfirmUnauthenticatedAndClear("feed_watchlater", authSnap, verifiedSnap, r => revoked = r);
+                page.Message = revoked ? "B站登录已过期，请到设置重新扫码" : "B站登录态校验波动，点此重试";
                 yield break;
             }
             if (code != 0)
             {
-                page.Message = (string)json["message"] ?? "稍后再看加载失败";
+                page.Message = TryReadString(json["message"], "稍后再看加载失败");
                 yield break;
             }
 
-            var list = json["data"]?["list"] as JArray;
+            var dataObj = json["data"] as JObject;
+            var list = dataObj?["list"] as JArray;
             if (list != null)
             {
                 foreach (var row in list.OfType<JObject>())
@@ -605,6 +629,7 @@ namespace ABPlayer
                     var owner = row["owner"] as JObject;
                     string title = StripHtmlTags((string)row["title"] ?? bvid);
                     string author = ((string)owner?["name"] ?? "B站UP主").Trim();
+                    long authorMid = TryReadLong(owner?["mid"], out long parsedTvMid) ? parsedTvMid : 0L;
                     string cover = NormalizeImageUrl((string)row["pic"]);
                     string avatar = NormalizeImageUrl((string)owner?["face"] ?? (string)row["pic"]);
                     double dur = ParseDuration(row["duration"]);
@@ -620,7 +645,7 @@ namespace ABPlayer
                         author = string.IsNullOrEmpty(author) ? FormatProgressHint(progress) : $"{author} · {FormatProgressHint(progress)}";
                     string uri = "https://www.bilibili.com/video/" + bvid + (watchPage > 1 ? "?p=" + watchPage : "");
                     string desc = (string)row["desc"] ?? "";
-                    var item = BuildCatalogMedia(bvid, uri, title, author, cover, avatar, dur, desc);
+                    var item = BuildCatalogMedia(bvid, uri, title, author, cover, avatar, dur, desc, authorMid);
                     if (watchCid > 0) item.BilibiliCid = watchCid;
                     if (progress > 0 && (dur <= 0 || progress < dur - 2))
                         item.ResumeSeconds = progress;
@@ -633,48 +658,209 @@ namespace ABPlayer
 
         public IEnumerator EnsureFavoriteFolders(Action<bool> done = null)
         {
-            if (!LoggedIn || Mid <= 0)
+            if (!LoggedIn)
             {
                 favoriteFolders.Clear();
                 favFoldersLoaded = false;
                 done?.Invoke(false);
                 yield break;
             }
-            if (favFoldersLoaded && favFoldersAuthVersion == AuthVersion && favoriteFolders.Count > 0)
+            int authSnap = AuthVersion;
+            int verifiedSnap = navVerifiedEpoch;
+            if (Mid <= 0)
+            {
+                JObject nav = null;
+                long navHttp = 0;
+                yield return FetchNavDeduplicated(forceRefresh: true, (j, c) => { nav = j; navHttp = c; }, timeoutSec: 8);
+                if (!LoggedIn)
+                {
+                    done?.Invoke(false);
+                    yield break;
+                }
+                if (AuthVersion != authSnap)
+                {
+                    // Another concurrent startup check (e.g. VerifyPersistedSession) may have just recovered Mid from 0.
+                    // Adopt the new auth generation if still logged in with a valid Mid; otherwise bail cleanly.
+                    if (Mid <= 0)
+                    {
+                        done?.Invoke(false);
+                        yield break;
+                    }
+                    authSnap = AuthVersion;
+                    verifiedSnap = navVerifiedEpoch;
+                }
+                else
+                {
+                    if (TryParseVerifiedNav(nav, navHttp, out var verifiedNavData, out _))
+                    {
+                        SyncVerifiedNavIdentity(verifiedNavData);
+                        authSnap = AuthVersion;
+                        verifiedSnap = navVerifiedEpoch;
+                    }
+                    else if (IsExplicitUnauthenticatedNav(nav, navHttp))
+                    {
+                        yield return ConfirmUnauthenticatedAndClear("fav_nav_mid_lookup", authSnap, verifiedSnap, null);
+                        done?.Invoke(false);
+                        yield break;
+                    }
+                }
+            }
+            long midSnap = Mid;
+            if (midSnap <= 0)
+            {
+                done?.Invoke(false);
+                yield break;
+            }
+            if (favFoldersLoaded && favFoldersAuthVersion == authSnap && favoriteFolders.Count > 0)
             {
                 done?.Invoke(true);
                 yield break;
             }
 
-            string url = $"{ApiOrigin}/x/v3/fav/folder/created/list-all?up_mid={Mid}";
-            JObject json = null;
-            yield return SendJsonGet(url, (j, _, __, ___) => json = j);
+            var fetched = new List<BilibiliFavFolder>();
+            var seenIds = new HashSet<long>();
+            bool primaryComplete = false;
 
-            int code = (int?)json?["code"] ?? -1;
-            if (code == -101)
+            // Primary: PiliPlus / Bilibili web paginated folder list (/x/v3/fav/folder/created/list).
+            // Build locally and only commit if AuthVersion/Mid remained unchanged and pagination completed cleanly.
+            for (int pn = 1; pn <= 20; pn++)
             {
-                ClearAuthState(clearPersistentStore: true);
-                done?.Invoke(false);
-                yield break;
-            }
+                string pageUrl = $"{ApiOrigin}/x/v3/fav/folder/created/list?pn={pn}&ps=20&up_mid={midSnap}";
+                JObject pageJson = null;
+                yield return SendJsonGet(pageUrl, (j, _, __, ___) => pageJson = j);
+                if (AuthVersion != authSnap || Mid != midSnap || !LoggedIn)
+                {
+                    done?.Invoke(false);
+                    yield break;
+                }
 
-            favoriteFolders.Clear();
-            var list = json?["data"]?["list"] as JArray;
-            if (code == 0 && list != null)
-            {
-                foreach (var row in list.OfType<JObject>())
+                int pageCode = TryReadInt(pageJson?["code"], out int parsedPageCode) ? parsedPageCode : -1;
+                if (pageCode == -101)
+                {
+                    yield return ConfirmUnauthenticatedAndClear("fav_folders_list", authSnap, verifiedSnap, null);
+                    done?.Invoke(false);
+                    yield break;
+                }
+                if (pageCode != 0)
+                    break;
+
+                var pageData = pageJson["data"] as JObject;
+                if (pageData == null)
+                    break;
+
+                var pageList = pageData["list"] as JArray;
+                int declaredCount = (int?)pageData["count"] ?? -1;
+                if (pageList == null)
+                {
+                    if (pn == 1 && declaredCount == 0)
+                        primaryComplete = true;
+                    break;
+                }
+
+                int addedThisPage = 0;
+                foreach (var row in pageList.OfType<JObject>())
                 {
                     long id = (long?)row["id"] ?? 0L;
-                    if (id <= 0) continue;
-                    favoriteFolders.Add(new BilibiliFavFolder
+                    if (id <= 0 || !seenIds.Add(id)) continue;
+                    fetched.Add(new BilibiliFavFolder
                     {
                         Id = id,
                         Title = ((string)row["title"] ?? "默认收藏夹").Trim(),
                         MediaCount = (int?)row["media_count"] ?? 0
                     });
+                    addedThisPage++;
                 }
+
+                bool hasMore = (bool?)pageData["has_more"] == true;
+                if (declaredCount >= 0 && fetched.Count >= declaredCount)
+                {
+                    primaryComplete = true;
+                    break;
+                }
+                if (!hasMore)
+                {
+                    // Guard against contradictory pagination (missing/false has_more while count declares more folders).
+                    if (declaredCount < 0 || fetched.Count >= declaredCount || pageList.Count == 0)
+                        primaryComplete = true;
+                    break;
+                }
+                if (addedThisPage == 0)
+                {
+                    // Stalled/duplicate page while Bilibili still reports has_more: fall back to list-all instead of caching partial data.
+                    break;
+                }
+            }
+
+            if (primaryComplete)
+            {
+                if (AuthVersion != authSnap || Mid != midSnap || !LoggedIn)
+                {
+                    done?.Invoke(false);
+                    yield break;
+                }
+                favoriteFolders.Clear();
+                favoriteFolders.AddRange(fetched);
                 favFoldersLoaded = true;
-                favFoldersAuthVersion = AuthVersion;
+                favFoldersAuthVersion = authSnap;
+                done?.Invoke(true);
+                yield break;
+            }
+
+            // Fallback: /x/v3/fav/folder/created/list-all (also covers incomplete primary pagination or null data)
+            string fallbackUrl = $"{ApiOrigin}/x/v3/fav/folder/created/list-all?up_mid={midSnap}";
+            JObject json = null;
+            yield return SendJsonGet(fallbackUrl, (j, _, __, ___) => json = j);
+            if (AuthVersion != authSnap || Mid != midSnap || !LoggedIn)
+            {
+                done?.Invoke(false);
+                yield break;
+            }
+
+            int code = TryReadInt(json?["code"], out int fbCode) ? fbCode : -1;
+            if (code == -101)
+            {
+                yield return ConfirmUnauthenticatedAndClear("fav_folders_list_all", authSnap, verifiedSnap, null);
+                done?.Invoke(false);
+                yield break;
+            }
+
+            if (code == 0)
+            {
+                var fbFetched = new List<BilibiliFavFolder>();
+                var fbSeen = new HashSet<long>();
+                var fbData = json["data"] as JObject;
+                var list = fbData?["list"] as JArray;
+                if (list != null)
+                {
+                    foreach (var row in list.OfType<JObject>())
+                    {
+                        long id = (long?)row["id"] ?? 0L;
+                        if (id <= 0 || !fbSeen.Add(id)) continue;
+                        fbFetched.Add(new BilibiliFavFolder
+                        {
+                            Id = id,
+                            Title = ((string)row["title"] ?? "默认收藏夹").Trim(),
+                            MediaCount = (int?)row["media_count"] ?? 0
+                        });
+                    }
+                }
+                if (fbFetched.Count > 0 || fetched.Count == 0)
+                {
+                    favoriteFolders.Clear();
+                    favoriteFolders.AddRange(fbFetched);
+                    favFoldersLoaded = true;
+                    favFoldersAuthVersion = authSnap;
+                    done?.Invoke(true);
+                    yield break;
+                }
+            }
+
+            // If fallback also failed or returned empty while primary loaded page 1+, return partial items without caching as complete.
+            if (fetched.Count > 0)
+            {
+                favoriteFolders.Clear();
+                favoriteFolders.AddRange(fetched);
+                favFoldersLoaded = false;
                 done?.Invoke(true);
                 yield break;
             }
@@ -682,16 +868,25 @@ namespace ABPlayer
             done?.Invoke(false);
         }
 
-        IEnumerator BrowseAccountFavorites(string favFolderId, int pageNum, CatalogPage page)
+        IEnumerator BrowseAccountFavorites(string favFolderId, int pageNum, CatalogPage page, string keyword = "")
         {
-            if (!LoggedIn || Mid <= 0)
+            if (!LoggedIn)
             {
                 page.Message = "请到设置登录 B站后查看 B站账号收藏";
                 yield break;
             }
 
+            int authSnap = AuthVersion;
+            long midSnap = Mid;
             bool foldersOk = false;
             yield return EnsureFavoriteFolders(ok => foldersOk = ok);
+            if (midSnap <= 0 && Mid > 0)
+            {
+                authSnap = AuthVersion;
+                midSnap = Mid;
+            }
+            if (AuthVersion != authSnap || Mid != midSnap)
+                yield break;
             if (!LoggedIn)
             {
                 page.Message = "B站登录已过期，请到设置重新扫码";
@@ -715,26 +910,32 @@ namespace ABPlayer
                 mediaId = favoriteFolders[0].Id;
             }
 
-            string url = $"{ApiOrigin}/x/v3/fav/resource/list?media_id={mediaId}&pn={pageNum}&ps=20&platform=web";
+            int verifiedSnap = navVerifiedEpoch;
+            string url = $"{ApiOrigin}/x/v3/fav/resource/list?media_id={mediaId}&pn={pageNum}&ps=20&order=mtime&type=0&tid=0&platform=web";
+            if (!string.IsNullOrWhiteSpace(keyword))
+                url += "&keyword=" + Uri.EscapeDataString(keyword.Trim());
             JObject json = null;
             long httpCode = 0;
             yield return SendJsonGet(url, (j, c, _, __) => { json = j; httpCode = c; });
+            if (AuthVersion != authSnap || Mid != midSnap)
+                yield break;
 
             if (json == null)
             {
                 page.Message = FormatNetworkError(httpCode, "读取 B站账号收藏失败，点此重试");
                 yield break;
             }
-            int code = (int?)json["code"] ?? -1;
+            int code = TryReadInt(json["code"], out int favResCode) ? favResCode : -1;
             if (code == -101)
             {
-                ClearAuthState(clearPersistentStore: true);
-                page.Message = "B站登录已过期，请到设置重新扫码";
+                bool revoked = false;
+                yield return ConfirmUnauthenticatedAndClear("fav_resource_list", authSnap, verifiedSnap, r => revoked = r);
+                page.Message = revoked ? "B站登录已过期，请到设置重新扫码" : "B站登录态校验波动，点此重试";
                 yield break;
             }
             if (code != 0)
             {
-                page.Message = (string)json["message"] ?? "读取 B站账号收藏失败";
+                page.Message = TryReadString(json["message"], "读取 B站账号收藏失败");
                 yield break;
             }
 
@@ -752,17 +953,180 @@ namespace ABPlayer
                     var upper = row["upper"] as JObject;
                     string title = StripHtmlTags((string)row["title"] ?? bvid);
                     string author = ((string)upper?["name"] ?? "B站UP主").Trim();
+                    long authorMid = TryReadLong(upper?["mid"], out long parsedFavMid) ? parsedFavMid : 0L;
                     string cover = NormalizeImageUrl((string)row["cover"]);
                     string avatar = NormalizeImageUrl((string)upper?["face"] ?? (string)row["cover"]);
                     double dur = ParseDuration(row["duration"]);
                     string intro = (string)row["intro"] ?? "";
                     page.Items.Add(BuildCatalogMedia(
-                        bvid, "https://www.bilibili.com/video/" + bvid, title, author, cover, avatar, dur, intro));
+                        bvid, "https://www.bilibili.com/video/" + bvid, title, author, cover, avatar, dur, intro, authorMid));
                 }
             }
 
             // Preserve pagination whenever Bilibili reports has_more, even if every item on this page was attr == 9.
             bool hasMore = (bool?)data?["has_more"] == true;
+            page.Next = hasMore ? (pageNum + 1).ToString(CultureInfo.InvariantCulture) : "";
+        }
+
+        public IEnumerator ResolveAuthorIdentity(CatalogMedia media, Action<long, string, string, string> done)
+        {
+            if (media == null || !string.Equals(media.Source, "bilibili", StringComparison.OrdinalIgnoreCase))
+            {
+                done?.Invoke(0L, "", "", "仅支持查看 B站 UP主主页");
+                yield break;
+            }
+            if (media.AuthorMid > 0)
+            {
+                done?.Invoke(media.AuthorMid, CleanAuthorDisplayName(media.Author), media.Avatar ?? "", "");
+                yield break;
+            }
+            if (IsPgcUri(media.Uri))
+            {
+                done?.Invoke(0L, "", "", "番剧/影视内容无 UP主投稿主页");
+                yield break;
+            }
+
+            ViewInfo info = null;
+            string error = null;
+            yield return FetchViewInfo(media.Uri, (v, e) => { info = v; error = e; });
+            if (info != null && (info.IsPgc || info.RedirectEpId > 0))
+            {
+                done?.Invoke(0L, "", "", "番剧/影视内容无 UP主投稿主页");
+                yield break;
+            }
+            if (info != null && info.AuthorMid > 0)
+            {
+                media.AuthorMid = info.AuthorMid;
+                if (string.IsNullOrEmpty(media.Avatar) && !string.IsNullOrEmpty(info.AvatarUrl))
+                    media.Avatar = info.AvatarUrl;
+                string resolvedName = !string.IsNullOrEmpty(info.Author) ? info.Author : CleanAuthorDisplayName(media.Author);
+                string resolvedAvatar = !string.IsNullOrEmpty(info.AvatarUrl) ? info.AvatarUrl : (media.Avatar ?? "");
+                done?.Invoke(info.AuthorMid, resolvedName, resolvedAvatar, "");
+                yield break;
+            }
+            done?.Invoke(0L, "", "", string.IsNullOrEmpty(error) ? "无法识别该视频的 UP主信息" : error);
+        }
+
+        public IEnumerator FetchUploaderCard(long mid, Action<BilibiliUploaderCard> done)
+        {
+            if (mid <= 0)
+            {
+                done?.Invoke(null);
+                yield break;
+            }
+            yield return EnsureVisitorCookies();
+            string url = $"{ApiOrigin}/x/web-interface/card?mid={mid}";
+            string spaceReferer = $"https://space.bilibili.com/{mid}/video";
+            JObject json = null;
+            yield return SendJsonGet(url, (j, _, __, ___) => json = j, timeoutSec: 8, refererOverride: spaceReferer);
+
+            if (json == null || !TryReadInt(json["code"], out int code) || code != 0)
+            {
+                done?.Invoke(null);
+                yield break;
+            }
+            var data = json["data"] as JObject;
+            var cardObj = data?["card"] as JObject;
+            if (cardObj == null)
+            {
+                done?.Invoke(null);
+                yield break;
+            }
+            var card = new BilibiliUploaderCard
+            {
+                Mid = mid,
+                Name = TryReadString(cardObj["name"]).Trim(),
+                Avatar = NormalizeImageUrl(TryReadString(cardObj["face"])),
+                ArchiveCount = TryReadInt(data["archive_count"], out int ac) ? ac : -1,
+                Fans = TryReadLong(cardObj["fans"], out long fans) ? fans : -1L
+            };
+            done?.Invoke(card);
+        }
+
+        IEnumerator BrowseUploaderVideos(CatalogBrowseState state, int pageNum, CatalogPage page)
+        {
+            long mid = state.UploaderMid;
+            if (mid <= 0)
+            {
+                page.Message = "未指定 UP主信息";
+                yield break;
+            }
+
+            string order = state.UploaderOrder switch
+            {
+                "click" => "click",
+                "stow" => "stow",
+                _ => "pubdate"
+            };
+            const int pageSize = 24;
+            var qParams = new Dictionary<string, string>
+            {
+                ["mid"] = mid.ToString(CultureInfo.InvariantCulture),
+                ["ps"] = pageSize.ToString(CultureInfo.InvariantCulture),
+                ["pn"] = pageNum.ToString(CultureInfo.InvariantCulture),
+                ["tid"] = "0",
+                ["order"] = order,
+                ["platform"] = "web",
+                ["web_location"] = "1550101"
+            };
+            string spaceReferer = $"https://space.bilibili.com/{mid}/video";
+
+            JObject json = null;
+            long httpCode = 0;
+            yield return GetWbiJson("/x/space/wbi/arc/search", null, qParams,
+                (j, c) => { json = j; httpCode = c; }, timeoutSec: 10, refererOverride: spaceReferer);
+
+            int apiCode = TryReadInt(json?["code"], out int parsedCode) ? parsedCode : -1;
+            if (!LoggedIn && (httpCode == 412 || apiCode == -352 || apiCode == -412))
+            {
+                page.Message = "查看 UP主投稿请先登录 B站账号";
+                yield break;
+            }
+            if (json == null)
+            {
+                page.Message = FormatNetworkError(httpCode, "UP主投稿加载失败，点此重试");
+                yield break;
+            }
+            if (apiCode != 0)
+            {
+                if (apiCode == -799 || apiCode == -352 || apiCode == -412)
+                    page.Message = LoggedIn ? "请求触发 B站风控限流，请稍后重试" : "查看 UP主投稿请先登录 B站账号";
+                else
+                    page.Message = TryReadString(json["message"], "UP主投稿加载失败");
+                yield break;
+            }
+
+            var data = json["data"] as JObject;
+            var listObj = data?["list"] as JObject;
+            var vlist = listObj?["vlist"] as JArray;
+            string fallbackAvatar = NormalizeImageUrl(state.UploaderAvatar);
+            if (vlist != null)
+            {
+                foreach (var row in vlist.OfType<JObject>())
+                {
+                    string bvid = TryReadString(row["bvid"]).Trim();
+                    if (string.IsNullOrEmpty(bvid)) continue;
+                    string title = StripHtmlTags(TryReadString(row["title"], bvid));
+                    string author = TryReadString(row["author"], state.UploaderName).Trim();
+                    if (string.IsNullOrEmpty(author)) author = string.IsNullOrEmpty(state.UploaderName) ? "B站UP主" : state.UploaderName;
+                    long rowMid = TryReadLong(row["mid"], out long parsedMid) && parsedMid > 0 ? parsedMid : mid;
+                    string cover = NormalizeImageUrl(TryReadString(row["pic"]));
+                    double dur = ParseDuration(row["length"]);
+                    string desc = TryReadString(row["description"]);
+                    page.Items.Add(BuildCatalogMedia(
+                        bvid, "https://www.bilibili.com/video/" + bvid, title, author,
+                        cover, !string.IsNullOrEmpty(fallbackAvatar) ? fallbackAvatar : cover,
+                        dur, desc, rowMid));
+                }
+            }
+
+            var pageObj = data?["page"] as JObject;
+            int totalCount = TryReadInt(pageObj?["count"], out int parsedCount) ? parsedCount : -1;
+            if (totalCount >= 0)
+                state.UploaderArchiveCount = totalCount;
+            bool hasMore = totalCount >= 0
+                ? (pageNum * pageSize < totalCount)
+                : (vlist != null && vlist.Count >= pageSize);
             page.Next = hasMore ? (pageNum + 1).ToString(CultureInfo.InvariantCulture) : "";
         }
     }

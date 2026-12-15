@@ -68,6 +68,7 @@ namespace ABPlayer
         private Transform _centerEyeTransform;
         SelfManagedFloorProjection floorProjection;
         MrukRoomRelight roomRelight;
+        internal MrukRoomRelight RoomProvider => roomRelight;
         VirtualEnvironmentManager virtualEnvironments;
         Material runtimeGlowMaterial;
         Material runtimeScreenMaterial;
@@ -99,6 +100,10 @@ namespace ABPlayer
         private void Awake()
         {
             _instance = this;
+            _externalIntensity = PlayerPrefs.GetFloat(BrightnessController.BRIGHTNESS_PREFS_KEY, BrightnessController.DEFAULT_BRIGHTNESS);
+            _immersiveRelightMode = PlayerPrefs.GetInt(IMMERSIVE_RELIGHT_PREFS_KEY, 0) != 0;
+            _outwardFeatherMode = PlayerPrefs.GetInt(OUTWARD_FEATHER_PREFS_KEY, 0) != 0;
+            _featherLink3D = PlayerPrefs.GetInt(FEATHER_LINK_3D_PREFS_KEY, 0) != 0;
 #if UNITY_EDITOR
             bool clonedEditorMaterial = false;
             if (nearSampleBarTexture && nearSampleBarTexture.material)

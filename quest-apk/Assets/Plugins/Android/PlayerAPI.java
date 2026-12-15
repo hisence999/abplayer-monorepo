@@ -210,6 +210,79 @@ public final class PlayerAPI implements VideoOutput.Events {
         return "127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host) || "::1".equals(host);
     }
 
+    private static final long HIGH_BITRATE_BPS = 25_000_000L;
+    private static final long LOCAL_HIGH_BITRATE_BPS = 18_000_000L;
+    private static final long MEDIUM_BITRATE_BPS = 10_000_000L;
+    private static final int HIGH_BITRATE_TARGET_BYTES = 96 * 1024 * 1024;
+    private static final int LOCAL_TARGET_BYTES = 64 * 1024 * 1024;
+
+    private static boolean isLocalNetworkUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        String trimmed = rawUrl.trim();
+        if (trimmed.regionMatches(true, 0, "file://", 0, 7)) return true;
+        HttpUrl url = HttpUrl.parse(trimmed);
+        if (url == null) return false;
+        String host = url.host().toLowerCase(Locale.ROOT);
+        if ("localhost".equals(host) || "::1".equals(host) || host.endsWith(".local")
+                || host.startsWith("127.") || host.startsWith("10.") || host.startsWith("192.168.")) {
+            return true;
+        }
+        if (host.startsWith("172.")) {
+            String[] parts = host.split("\\.");
+            if (parts.length == 4) {
+                try {
+                    int second = Integer.parseInt(parts[1]);
+                    return second >= 16 && second <= 31;
+                } catch (NumberFormatException ignored) {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static DefaultLoadControl buildLoadControl(Descriptor d) {
+        long bw = (d != null && d.videoTrack != null) ? Math.max(0L, d.videoTrack.bandwidth) : 0L;
+        boolean isLocal = d != null && ("local".equalsIgnoreCase(d.source) || isLocalNetworkUrl(d.primaryUrl()));
+        int minMs;
+        int maxMs;
+        int playMs;
+        int rebufferMs;
+        int targetBytes;
+        boolean prioritizeTime;
+        if (bw >= HIGH_BITRATE_BPS || (isLocal && bw >= LOCAL_HIGH_BITRATE_BPS)) {
+            minMs = 8000;
+            maxMs = 25000;
+            playMs = 1200;
+            rebufferMs = 3000;
+            targetBytes = HIGH_BITRATE_TARGET_BYTES;
+            prioritizeTime = false;
+        } else if (isLocal || bw >= MEDIUM_BITRATE_BPS) {
+            minMs = 5000;
+            maxMs = 18000;
+            playMs = 1000;
+            rebufferMs = 2500;
+            targetBytes = LOCAL_TARGET_BYTES;
+            prioritizeTime = false;
+        } else {
+            minMs = 2500;
+            maxMs = 10000;
+            playMs = 800;
+            rebufferMs = 2000;
+            targetBytes = C.LENGTH_UNSET;
+            prioritizeTime = true;
+        }
+        Log.i("PlayerAPI", "buffer_profile bw=" + bw + " local=" + isLocal
+            + " minMs=" + minMs + " maxMs=" + maxMs + " targetMB=" + (targetBytes > 0 ? targetBytes / (1024 * 1024) : -1));
+        DefaultLoadControl.Builder builder = new DefaultLoadControl.Builder()
+            .setBufferDurationsMs(minMs, maxMs, playMs, rebufferMs)
+            .setPrioritizeTimeOverSizeThresholds(prioritizeTime);
+        if (targetBytes > 0) {
+            builder.setTargetBufferBytes(targetBytes);
+        }
+        return builder.build();
+    }
+
     private static boolean isHttpUri(Uri uri) {
         if (uri == null) return false;
         String scheme = uri.getScheme();
@@ -225,6 +298,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         boolean strictOriginHeaders = false;
         String headerScopeOrigin = "";
         long durationMs = 0L;
+        long bandwidth = 0L;
 
         String urlAt(int idx) {
             if (urls.isEmpty()) return "";
@@ -385,6 +459,7 @@ public final class PlayerAPI implements VideoOutput.Events {
             t.strictOriginHeaders = obj.optBoolean("strictOriginHeaders", false);
             t.headerScopeOrigin = obj.optString("headerScopeOrigin", "");
             t.durationMs = obj.optLong("durationMs", 0L);
+            t.bandwidth = obj.optLong("bandwidth", 0L);
             return t;
         }
     }
@@ -932,14 +1007,33 @@ public final class PlayerAPI implements VideoOutput.Events {
         };
     }
 
+    private static String normalizePlayableMimeType(String mimeType) {
+        String trimmed = mimeType == null ? "" : mimeType.trim();
+        int semi = trimmed.indexOf(';');
+        if (semi >= 0) trimmed = trimmed.substring(0, semi).trim();
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.equals("application/vnd.apple.mpegurl")
+                || lower.equals("application/x-mpegurl")
+                || lower.equals("audio/mpegurl")
+                || lower.equals("audio/x-mpegurl")
+                || lower.equals("application/mpegurl")) {
+            return MimeTypes.APPLICATION_M3U8;
+        }
+        if (lower.equals("application/dash+xml")) {
+            return MimeTypes.APPLICATION_MPD;
+        }
+        // Only apply concrete container/manifest MIME hints; ignore wildcards and generic octet-stream.
+        if (trimmed.isEmpty() || trimmed.endsWith("/*") || lower.equals("application/octet-stream")) {
+            return "";
+        }
+        return trimmed;
+    }
+
     private static MediaItem buildMediaItem(String url, String mimeType) {
         MediaItem.Builder b = new MediaItem.Builder().setUri(Uri.parse(url));
-        if (mimeType != null && !mimeType.trim().isEmpty()) {
-            String trimmed = mimeType.trim();
-            // Only apply concrete container/manifest MIME hints; ignore wildcards like video/*
-            if (!trimmed.endsWith("/*")) {
-                b.setMimeType(trimmed);
-            }
+        String normalized = normalizePlayableMimeType(mimeType);
+        if (!normalized.isEmpty()) {
+            b.setMimeType(normalized);
         }
         return b.build();
     }
@@ -1347,10 +1441,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         main.post(() -> {
             Slot s = find(input); if (s == null) return;
             try {
-                DefaultLoadControl load = new DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(2500, 10000, 800, 2000)
-                    .setPrioritizeTimeOverSizeThresholds(true)
-                    .build();
+                DefaultLoadControl load = buildLoadControl(s.descriptor);
                 s.player = new ExoPlayer.Builder(context)
                     .setLoadControl(load)
                     .setRenderersFactory(SpatialAudio.renderersFactory(context))
@@ -1365,6 +1456,27 @@ public final class PlayerAPI implements VideoOutput.Events {
                 });
                 s.player.addListener(new Player.Listener() {
                     @Override public void onPlayerError(PlaybackException e) {
+                        Format vf = s.player != null ? s.player.getVideoFormat() : null;
+                        String fmtInfo = vf == null ? "none" : (
+                            (vf.sampleMimeType != null ? vf.sampleMimeType : "")
+                            + " codecs=" + (vf.codecs != null ? vf.codecs : "")
+                            + " " + vf.width + "x" + vf.height + "@" + vf.frameRate
+                            + (vf.colorInfo != null ? " color=" + vf.colorInfo.toLogString() : "")
+                        );
+                        StringBuilder causes = new StringBuilder();
+                        int depth = 0;
+                        for (Throwable t = e; t != null && depth < 6; t = t.getCause(), depth++) {
+                            if (causes.length() > 0) causes.append("->");
+                            causes.append(t.getClass().getSimpleName());
+                        }
+                        // Never log raw Throwable message/stack (Media3 parsers may echo signed playlist URI lines).
+                        Log.e("PlayerAPI", "player_error slot=" + (s == active ? "active" : "bg")
+                            + " reason=" + formatPlaybackErrorReason(s, e)
+                            + " code=" + e.errorCode
+                            + " failover=" + s.failoverAttempts
+                            + " videoIdx=" + s.videoUrlIndex + " audioIdx=" + s.audioUrlIndex
+                            + " fmt=[" + fmtInfo + "]"
+                            + " causes=[" + causes + "]");
                         if (!tryBackupUrlFailover(s, e)) {
                             failSlot(s, formatPlaybackErrorReason(s, e));
                         }
@@ -1441,7 +1553,9 @@ public final class PlayerAPI implements VideoOutput.Events {
                         if (s == spare && !s.ready && Math.abs(s.player.getCurrentPosition() - targetMs) > 150) {
                             s.player.seekTo(targetMs);
                             syncSlotPeriodMapping(s, true);
-                        } else if (s == active && !(s.firstFlat || s.firstPano) && s.player.getCurrentPosition() < targetMs - 1000) {
+                        } else if (s == active && s.player.getCurrentPosition() < targetMs - 1000) {
+                            // Progressive EVENT HLS can reach targetMs only after early frames at t=0 rendered.
+                            s.initialSeekMs = 0L;
                             s.player.seekTo(targetMs);
                             syncSlotPeriodMapping(s, true);
                         }
@@ -1520,9 +1634,21 @@ public final class PlayerAPI implements VideoOutput.Events {
                 }
             }
             Slot s = active; if (s == null || s.input != i) return;
-            if (!spherical && !unityOnly && !s.firstFlat && !pano) { s.firstFlat = true; s.initialSeekMs = 0L; send(s, "OnTrackedFlatFrame", Long.toString(pts)); }
-            if (unityOnly && !s.firstUnityRgb && !pano) { s.firstUnityRgb = true; s.initialSeekMs = 0L; send(s, "OnTrackedUnityFrame", Long.toString(pts)); }
-            if (spherical && !s.firstPano && pano) { s.firstPano = true; s.initialSeekMs = 0L; send(s, "OnPanoModeEnabled", Integer.toString(routeVersion)); }
+            if (!spherical && !unityOnly && !s.firstFlat && !pano) {
+                s.firstFlat = true;
+                if (s.initialSeekMs <= 0L || pts >= s.initialSeekMs - 1500L) s.initialSeekMs = 0L;
+                send(s, "OnTrackedFlatFrame", Long.toString(pts));
+            }
+            if (unityOnly && !s.firstUnityRgb && !pano) {
+                s.firstUnityRgb = true;
+                if (s.initialSeekMs <= 0L || pts >= s.initialSeekMs - 1500L) s.initialSeekMs = 0L;
+                send(s, "OnTrackedUnityFrame", Long.toString(pts));
+            }
+            if (spherical && !s.firstPano && pano) {
+                s.firstPano = true;
+                if (s.initialSeekMs <= 0L || pts >= s.initialSeekMs - 1500L) s.initialSeekMs = 0L;
+                send(s, "OnPanoModeEnabled", Integer.toString(routeVersion));
+            }
             if (s.resumeMs >= 0 && s.player != null && s.player.getDuration() > 0 && Math.abs(pts - s.resumeMs) <= 250) {
                 s.resumeMs = -1;
                 send(s, "OnResumeSeekFrameRendered", Double.toString((double) pts / s.player.getDuration()));

@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from . import store
+from . import quest_compat, store
 from .config import ensure_access_token, ffmpeg_path, load_config
 from .db import db, library_id, query_one
 from .folders import pc_file
@@ -80,6 +80,47 @@ def _verify(ticket: str) -> dict:
         raise HTTPException(401, "播放凭证无效或已过期，请重新打开影片") from None
 
 
+def _part_playback_fields(
+    path: str,
+    filename: str,
+    signed_ticket: str,
+    player: str,
+    cfg: dict,
+    *,
+    cache_only: bool = False,
+) -> dict:
+    base_media_path = f"/api/quest/media/{signed_ticket}"
+    preview_path = f"{base_media_path}/preview.jpg"
+    default_mime = mimetypes.guess_type(filename)[0] or "video/*"
+    if player != "internal":
+        return {
+            "media_path": base_media_path,
+            "preview_path": preview_path,
+            "compat_status_path": "",
+            "compat_ready": False,
+            "mime_type": default_mime,
+            "compat_mode": "direct",
+            "compat_reason": "",
+            "hdr": False,
+            "bitrate_bps": 0,
+            "duration": 0.0,
+        }
+    plan = quest_compat.plan_playback(path, cfg, cache_only=cache_only)
+    use_compat = plan.mode != "direct"
+    return {
+        "media_path": f"{base_media_path}/compat/index.m3u8" if use_compat else base_media_path,
+        "preview_path": preview_path,
+        "compat_status_path": f"{base_media_path}/compat/status" if use_compat else "",
+        "compat_ready": quest_compat.is_compat_cached(path, plan) if use_compat else False,
+        "mime_type": "application/vnd.apple.mpegurl" if use_compat else default_mime,
+        "compat_mode": plan.mode,
+        "compat_reason": plan.reason,
+        "hdr": plan.is_hdr,
+        "bitrate_bps": plan.bit_rate,
+        "duration": round(plan.duration, 3) if plan.duration > 0 else 0.0,
+    }
+
+
 @router.post("/playback/{movie_id}")
 def create_playback(movie_id: int, body: PlaybackRequest):
     if body.player not in ("internal", "skybox"):
@@ -99,23 +140,44 @@ def create_playback(movie_id: int, body: PlaybackRequest):
             resume_file == target["id"] or (resume_file is None and not body.file_id))
         position = body.start_at if body.start_at is not None else (progress.get("position", 0) if resume_here else 0)
         sid = store.start_session(conn, movie_id, position, "quest" if body.player == "internal" else "skybox")
+    cfg = load_config()
     scope = {"movie": movie_id, "session": sid, "exp": int(time.time()) + TICKET_TTL,
-             "library_id": library_id(), "files": [f["id"] for f in playlist]}
+             "library_id": library_id(), "files": [f["id"] for f in playlist],
+             "compat_epoch": quest_compat.process_epoch(),
+             "compat_seq": quest_compat.next_selection_seq()}
     tickets = [_ticket({**scope, "file": f["id"]}) for f in playlist]
     start_index = playlist.index(target)
-    ticket = tickets[start_index]
+    # Probe only the requested target synchronously (keeps cold playback well below Quest's 8s timeout).
+    part_meta = [
+        _part_playback_fields(f["path"], f["filename"], signed, body.player, cfg, cache_only=(idx != start_index))
+        for idx, (f, signed) in enumerate(zip(playlist, tickets))
+    ]
+    if body.player == "internal" and len(playlist) > 1:
+        siblings = [f["path"] for idx, f in enumerate(playlist) if idx != start_index]
+        quest_compat.warm_probe_async(siblings, cfg)
+    current = part_meta[start_index]
     return {
         "library_id": scope["library_id"], "version_key": target["version_key"], "start_index": start_index,
         "movie_id": movie_id, "file_id": target["id"], "session_id": sid,
         "title": movie.get("title") or target["filename"], "filename": target["filename"],
-        "media_path": f"/api/quest/media/{ticket}", "state_path": f"/api/quest/state/{ticket}",
+        "media_path": current["media_path"], "preview_path": current["preview_path"],
+        "compat_status_path": current["compat_status_path"],
+        "compat_ready": current["compat_ready"],
+        "state_path": f"/api/quest/state/{tickets[start_index]}",
         "scrub_preview": True,
-        "mime_type": mimetypes.guess_type(target["filename"])[0] or "video/*",
+        "mime_type": current["mime_type"],
+        "compat_mode": current["compat_mode"], "compat_reason": current["compat_reason"],
+        "hdr": current["hdr"], "bitrate_bps": current["bitrate_bps"], "duration": current["duration"],
         "position": position, "vr": bool(movie.get("vr")),
         "files": [{"file_id": f["id"], "filename": f["filename"], "size": f["size"] or 0,
                    "resolution": f["resolution"], "part_number": f["part_number"],
-                   "media_path": "/api/quest/media/" + signed}
-                  for f, signed in zip(playlist, tickets)],
+                   "media_path": meta["media_path"], "preview_path": meta["preview_path"],
+                   "compat_status_path": meta["compat_status_path"],
+                   "compat_ready": meta["compat_ready"],
+                   "mime_type": meta["mime_type"], "compat_mode": meta["compat_mode"],
+                   "compat_reason": meta["compat_reason"], "hdr": meta["hdr"],
+                   "bitrate_bps": meta["bitrate_bps"], "duration": meta["duration"]}
+                  for f, meta in zip(playlist, part_meta)],
     }
 
 
@@ -131,22 +193,37 @@ def create_folder_playback(file_id: int, body: PlaybackRequest):
         position = row["position"] if body.start_at is None else body.start_at
         conn.execute("UPDATE pc_entries SET session=?,position=?,watched_sec=0,closed=0 WHERE id=?",
                      (session, position, row["id"]))
+    cfg = load_config()
     scope = {"pc": True, "movie": file_id, "file": file_id, "files": [file_id], "session": session,
-             "library_id": library_id(), "exp": int(time.time()) + TICKET_TTL}
+             "library_id": library_id(), "exp": int(time.time()) + TICKET_TTL,
+             "compat_epoch": quest_compat.process_epoch(),
+             "compat_seq": quest_compat.next_selection_seq()}
     signed = _ticket(scope)
     filename = Path(row["path"]).name
-    media_path = "/api/quest/media/" + signed
+    meta = _part_playback_fields(row["path"], filename, signed, body.player, cfg)
     return {"library_id": scope["library_id"], "movie_id": file_id, "file_id": file_id,
             "version_key": f"pc-{file_id}", "session_id": session, "start_index": 0,
-            "filename": filename, "title": filename, "media_path": media_path,
+            "filename": filename, "title": filename,
+            "media_path": meta["media_path"], "preview_path": meta["preview_path"],
+            "compat_status_path": meta["compat_status_path"],
+            "compat_ready": meta["compat_ready"],
             "scrub_preview": True,
-            "mime_type": mimetypes.guess_type(filename)[0] or "video/*",
+            "mime_type": meta["mime_type"],
+            "compat_mode": meta["compat_mode"], "compat_reason": meta["compat_reason"],
+            "hdr": meta["hdr"], "bitrate_bps": meta["bitrate_bps"], "duration": meta["duration"],
             "state_path": "/api/quest/state/" + signed, "position": position,
             "files": [{"file_id": file_id, "filename": filename, "size": row["size"],
-                       "part_number": 1, "media_path": media_path}]}
+                       "part_number": 1, "media_path": meta["media_path"],
+                       "preview_path": meta["preview_path"],
+                       "compat_status_path": meta["compat_status_path"],
+                       "compat_ready": meta["compat_ready"],
+                       "mime_type": meta["mime_type"],
+                       "compat_mode": meta["compat_mode"], "compat_reason": meta["compat_reason"],
+                       "hdr": meta["hdr"], "bitrate_bps": meta["bitrate_bps"],
+                       "duration": meta["duration"]}]}
 
 
-def _media_path(ticket: str) -> str:
+def _media_path_and_ticket(ticket: str) -> tuple[str, dict]:
     data = _verify(ticket)
     with db() as conn:
         if data.get("pc"):
@@ -155,7 +232,12 @@ def _media_path(ticket: str) -> str:
             row = query_one(conn, "SELECT path FROM movie_files WHERE id=? AND movie_id=? AND missing=0", (data["file"], data["movie"]))
     if not row or not Path(row["path"]).is_file():
         raise HTTPException(404, "原文件已不可用")
-    return row["path"]
+    return row["path"], data
+
+
+def _media_path(ticket: str) -> str:
+    path, _ = _media_path_and_ticket(ticket)
+    return path
 
 
 @router.get("/media/{ticket}")
@@ -165,6 +247,54 @@ def media(ticket: str):
     # FileResponse handles Range/If-Range; never substitute the browser remux cache.
     return FileResponse(path, media_type=mimetypes.guess_type(path)[0] or "application/octet-stream",
                         headers={"Cache-Control": "private, no-store"})
+
+
+@router.get("/media/{ticket}/compat/index.m3u8")
+@router.head("/media/{ticket}/compat/index.m3u8")
+def compat_playlist(ticket: str):
+    path, data = _media_path_and_ticket(ticket)
+    selection_seq = int(data.get("compat_seq") or 0)
+    selection_epoch = str(data.get("compat_epoch") or "")
+    try:
+        playlist_bytes, _ = quest_compat.ensure_compat_playlist(
+            path, load_config(), selection_seq=selection_seq, selection_epoch=selection_epoch,
+        )
+    except quest_compat.CompatReadOnlyError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except quest_compat.CompatStaleRequestError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except quest_compat.CompatDiskFullError as exc:
+        raise HTTPException(507, str(exc)) from None
+    except quest_compat.CompatStreamError as exc:
+        raise HTTPException(503, str(exc)) from None
+    return Response(
+        content=playlist_bytes,
+        media_type="application/vnd.apple.mpegurl",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@router.get("/media/{ticket}/compat/status")
+def compat_status(ticket: str):
+    path = _media_path(ticket)
+    return quest_compat.get_compat_status(path, load_config())
+
+
+@router.get("/media/{ticket}/compat/{segment}")
+@router.head("/media/{ticket}/compat/{segment}")
+def compat_segment(ticket: str, segment: str):
+    path = _media_path(ticket)
+    try:
+        seg_path = quest_compat.resolve_compat_segment(path, segment, load_config())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from None
+    return FileResponse(
+        str(seg_path),
+        media_type="video/mp2t",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 @router.get("/media/{ticket}/preview.jpg")

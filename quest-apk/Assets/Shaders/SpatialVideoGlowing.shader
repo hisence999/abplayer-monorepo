@@ -13,11 +13,19 @@ Shader "Unlit/SpatialVideoGlowing"
         _OutwardPadMetres ("Outward Pad Metres", Float) = 0
         _UIParentSize ("Panel scale", Float) = 1
         _ResolutionPaywallAlpha ("Resolution Paywall Alpha", Range(0, 1)) = 1
+        [HideInInspector] _GlowSrcBlend ("Glow Src Blend", Float) = 1
+        [HideInInspector] _GlowDstBlend ("Glow Dst Blend", Float) = 0
+        [HideInInspector] _GlowZWrite ("Glow ZWrite", Float) = 1
+        [HideInInspector] _PortalMask ("Portal Stencil Mask", Float) = 0
+        [HideInInspector] _PortalComp ("Portal Stencil Comp", Float) = 8
     }
     SubShader
     {
         Tags { "Queue"="Geometry" "RenderType"="Opaque" }
-        Cull Back ZWrite On Blend One Zero
+        Cull Back
+        ZWrite [_GlowZWrite]
+        Blend [_GlowSrcBlend] [_GlowDstBlend], [_GlowSrcBlend] [_GlowDstBlend]
+        Stencil { Ref 64 ReadMask [_PortalMask] WriteMask 0 Comp [_PortalComp] }
         Pass
         {
             CGPROGRAM

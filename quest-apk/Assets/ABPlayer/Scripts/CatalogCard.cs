@@ -38,6 +38,9 @@ namespace ABPlayer
         float layoutW = -1f, layoutH = -1f;
         bool layoutCustom, layoutHideAvatar, layoutShowVr, holdingVisual;
         Image rim, hold;
+        Image authorHitSurface;
+        Button authorButton;
+        Color defaultAuthorColor;
         TMP_Text status;
         Image badge;
         PointerEventData pointer;
@@ -51,6 +54,7 @@ namespace ABPlayer
         public RawImage Avatar => avatar;
         public TMP_Text Title => title;
         public Button OpenButton => shortPress;
+        public Button AuthorButton => authorButton;
         string previousState;
         float fadeStart;
         public static CatalogCard Create(Transform parent,CatalogHomeView owner)
@@ -84,6 +88,28 @@ namespace ABPlayer
             defaultAvatar=avatar.texture as Texture2D;
             foreach(var graphic in GetComponentsInChildren<Graphic>(true))
                 if(graphic!=shortPress.targetGraphic) graphic.raycastTarget=false;
+            defaultAuthorColor = author.color;
+            var authorHitRect = Rect(userData, "AuthorHit");
+            authorHitRect.SetAsFirstSibling();
+            Stretch(authorHitRect);
+            authorHitRect.offsetMin = new Vector2(-6f, -3f);
+            authorHitRect.offsetMax = new Vector2(4f, 3f);
+            authorHitSurface = RoundedSurface(authorHitRect, Color.clear, 10f, true);
+            authorButton = AttachButton(authorHitRect, authorHitSurface);
+            var authorHoverFx = authorHitRect.gameObject.AddComponent<ButtonHoverColorEffect>();
+            authorHoverFx.normalColor = Color.clear;
+            authorHoverFx.hoverColor = new Color(1f, 1f, 1f, 0.14f);
+            authorHoverFx.fadeDuration = 0.08f;
+            authorHitRect.gameObject.AddComponent<CatalogHover>().Change = over =>
+            {
+                if (!author) return;
+                author.color = (over && authorButton && authorButton.interactable) ? Color.white : defaultAuthorColor;
+            };
+            authorButton.onClick.AddListener(() =>
+            {
+                if (media != null && CanOpenUploader(media))
+                    home.OpenBilibiliUploader(media);
+            });
             shortPress.gameObject.AddComponent<CatalogCardPress>().Card=this;
             shortPress.onClick.AddListener(() => { if (!consumed && media!=null) home.Open(media); consumed=false; });
             var frame=Rect(root,"Optical frame");
@@ -185,8 +211,12 @@ namespace ABPlayer
             title.rectTransform.anchoredPosition=Vector2.zero;
             title.text=media.Title ?? "";
             author.text=media.Author ?? "";
+            author.color=defaultAuthorColor;
             if(!same){ CancelHold(); consumed=false; previousState=null; fadeStart=0f; }
             bool group=media.Group!=null;
+            bool canOpenUploader = CanOpenUploader(media);
+            if (authorButton) authorButton.interactable = canOpenUploader;
+            if (authorHitSurface) authorHitSurface.raycastTarget = canOpenUploader;
             bool custom=home.IsAvmGrid && !group;
             bool isVr360=!group && string.Equals(media.Projection,"VR360",StringComparison.OrdinalIgnoreCase);
             bool showVr=isVr360 || (!group && string.Equals(media.Projection,"VR180",StringComparison.OrdinalIgnoreCase));
@@ -274,7 +304,13 @@ namespace ABPlayer
             pointer=e; started=Time.unscaledTime;
         }
         public void OnPointerUp(PointerEventData e) { CancelHold(); }
-        void OnDisable(){ titleMarquee?.ResetImmediate(); CancelHold(); }
+        bool CanOpenUploader(CatalogMedia m) =>
+            m != null && m.Group == null &&
+            string.Equals(m.Source, "bilibili", StringComparison.OrdinalIgnoreCase) &&
+            !BilibiliClient.IsPgcUri(m.Uri) &&
+            !(home && home.InUploaderSpace && m.AuthorMid > 0 && m.AuthorMid == home.ActiveUploaderMid);
+
+        void OnDisable(){ titleMarquee?.ResetImmediate(); CancelHold(); if (author) author.color = defaultAuthorColor; }
         void Update()
         {
             if(!holdingVisual)

@@ -23,6 +23,7 @@ namespace ABPlayer
         public static readonly (string id,string label)[] ShortTags={("129","舞蹈"),("3","音乐"),("119","搞笑鬼畜"),("4","游戏"),("1","动画"),("217","萌宠"),("36","知识科技"),("160","生活美食")};
         static readonly (string id,string label)[] TaskFilters={("all","全部"),("active","进行中"),("rotating","自动回收"),("retained","已固定"),("error","失败")};
         static readonly (string id,string label)[] TaskSources={("all","全部来源"),("bilibili","B站"),("pc_folder","PC 文件夹"),("local","AVM 片匣")};
+        static readonly (string id,string label)[] UploaderOrders={("pubdate","最新"),("click","最多播放"),("stow","最多收藏")};
 
         string[] pinnedTags;
         JObject Facets;
@@ -131,10 +132,18 @@ namespace ABPlayer
 #if ABPLAYER_FIELD_DEBUG
             debugReserve=FieldDebug.FieldDebugTopBarWidget.BrowseRightReserve;
 #endif
+            uploaderHeaderAvatar = null;
+            uploaderHeaderTitle = null;
             if (InPcFolders)
             {
                 search = null;
                 BuildFolderToolbar(y, height, debugReserve);
+                return;
+            }
+            if (InUploaderSpace)
+            {
+                search = null;
+                BuildUploaderToolbar(y, height, debugReserve);
                 return;
             }
             float searchW=local ? Style.searchSize.x*2/3 : Style.searchSize.x;
@@ -322,6 +331,76 @@ namespace ABPlayer
             FieldDebug.FieldDebugTopBarWidget.AttachBrowse(header,Style,y,height);
 #endif
         }
+
+        static string FormatUploaderHeaderText(CatalogBrowseState state)
+        {
+            string name = string.IsNullOrWhiteSpace(state?.UploaderName)
+                ? (state != null && state.UploaderMid > 0 ? $"UP主 {state.UploaderMid}" : "UP主投稿")
+                : state.UploaderName.Trim();
+            int count = state != null ? state.UploaderArchiveCount : -1;
+            return count >= 0 ? $"{name}  ·  共 {count} 个投稿" : name;
+        }
+
+        void UpdateUploaderToolbarHeader()
+        {
+            if (!InUploaderSpace) return;
+            if (uploaderHeaderTitle)
+                uploaderHeaderTitle.text = FormatUploaderHeaderText(State);
+            if (uploaderHeaderAvatar && !string.IsNullOrEmpty(State.UploaderAvatar))
+                Network.BindCover(uploaderHeaderAvatar, State.UploaderAvatar, Style.cardTemplate.Avatar.texture as Texture2D);
+        }
+
+        void BuildUploaderToolbar(float y, float height, float reserve)
+        {
+            float left = Style.inset;
+            float right = Style.panel.x - Style.inset - reserve;
+
+            var backBtn = At(header, "← 返回", ExitUploaderSpace, left, y, 118f, height, false);
+            backBtn.name = "返回UP主列表";
+            left += 134f;
+
+            const float avatarSize = 42f;
+            var avatarRect = Rect(header, "Uploader avatar");
+            Box(avatarRect, left, Style.toolbarCenterY - avatarSize * 0.5f, avatarSize, avatarSize);
+            uploaderHeaderAvatar = avatarRect.gameObject.AddComponent<RawImage>();
+            uploaderHeaderAvatar.raycastTarget = false;
+            if (Style.cardTemplate && Style.cardTemplate.Avatar)
+                uploaderHeaderAvatar.material = Style.cardTemplate.Avatar.material;
+            Network.BindCover(uploaderHeaderAvatar, State.UploaderAvatar, Style.cardTemplate ? Style.cardTemplate.Avatar.texture as Texture2D : null);
+            left += avatarSize + 14f;
+
+            const float sortGap = 12f;
+            float[] sortWidths = { 94f, 126f, 126f };
+            float sortTotalW = sortWidths[0] + sortWidths[1] + sortWidths[2] + sortGap * 2f;
+            float sortX = right - sortTotalW;
+
+            uploaderHeaderTitle = PanelText(header, "Uploader header", FormatUploaderHeaderText(State), Style.headingSize, Style.ink);
+            if (Style.cardTemplate && Style.cardTemplate.Title)
+                uploaderHeaderTitle.font = Style.cardTemplate.Title.font;
+            uploaderHeaderTitle.textWrappingMode = TextWrappingModes.NoWrap;
+            uploaderHeaderTitle.overflowMode = SafeEllipsis(uploaderHeaderTitle.font);
+            Box(uploaderHeaderTitle.rectTransform, left, y - 4f, Mathf.Max(180f, sortX - left - 18f), height + 8f);
+
+            string activeOrder = string.IsNullOrEmpty(State.UploaderOrder) ? "pubdate" : State.UploaderOrder;
+            float sx = sortX;
+            for (int i = 0; i < UploaderOrders.Length; i++)
+            {
+                var ord = UploaderOrders[i];
+                float w = sortWidths[i];
+                var btn = At(header, ord.label, () =>
+                {
+                    if (!InUploaderSpace || State.UploaderOrder == ord.id) return;
+                    State.UploaderOrder = ord.id;
+                    State.Invalidate();
+                    Show();
+                }, sx, y, w, height, activeOrder == ord.id);
+                btn.name = "排序_" + ord.label;
+                sx += w + sortGap;
+            }
+#if ABPLAYER_FIELD_DEBUG
+            FieldDebug.FieldDebugTopBarWidget.AttachBrowse(header, Style, y, height);
+#endif
+        }
         IEnumerator LoadTags()
         {
             int stamp=reconnectVersion;
@@ -351,7 +430,11 @@ namespace ABPlayer
             {
                 state.Invalidate();
                 if (tab == "partition") state.Partition = value;
-                else state.FavFolderId = value;
+                else
+                {
+                    state.FavFolderId = value;
+                    state.Search = "";
+                }
                 if (state == State) { ClosePopup(); Show(); return; }
             }
             SelectTab(tab);

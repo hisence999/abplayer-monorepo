@@ -1,7 +1,10 @@
 dependencies {
     // 1.4.1's H265Reader finalized the last two samples of a TS chunk
     // with the same presentation time. Keep the corrected HEVC reader.
-    def media3Version = '1.6.1'
+    // 1.6.1/1.7.1's NalUnitUtil.parseH265Sei3dRefDisplayInfo forgot to skip
+    // non-176 PREFIX_SEI payloads, misreading BILIHEVC 4.x user_data_unregistered
+    // UUID byte 0xb0 as 3D SEI and crashing HevcConfig.parse on single-layer HEVC.
+    def media3Version = '1.8.1'
     implementation "androidx.media3:media3-exoplayer:${media3Version}"
     implementation "androidx.media3:media3-exoplayer-dash:${media3Version}"
     implementation "androidx.media3:media3-exoplayer-hls:${media3Version}"

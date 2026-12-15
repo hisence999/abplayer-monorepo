@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import hashlib
 import json
 import logging
+import random
 import re
+import string
 import subprocess
 import sys
 import tempfile
@@ -324,6 +327,33 @@ class BilibiliMedia:
             logger.debug("Bilibili WBI nav key fetch failed: %s", type(exc).__name__)
         return None
 
+    @staticmethod
+    def _random_dm_str(min_len: int, max_len: int) -> str:
+        alphabet = string.ascii_letters + string.digits + " ,.-_/"
+        length = random.randint(min_len, max_len)
+        raw = "".join(random.choice(alphabet) for _ in range(length)).encode("ascii")
+        return base64.b64encode(raw).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _is_pcdn_url(raw_url: str) -> bool:
+        try:
+            host = (urllib.parse.urlsplit(raw_url).hostname or "").lower()
+        except ValueError:
+            return False
+        return (
+            "mcdn.bilivideo." in host
+            or host == "szbdyd.com"
+            or host.endswith(".szbdyd.com")
+            or ".pcdn." in host
+        )
+
+    @staticmethod
+    def _is_dolby_vision_track(v: dict[str, Any]) -> bool:
+        if int(v.get("id") or 0) == 126:
+            return True
+        codecs = str(v.get("codecs") or "").strip().lower()
+        return codecs.startswith(("dvh1", "dvhe", "dav1"))
+
     def sign_wbi_params(self, params: dict[str, Any], cookies: dict[str, str]) -> dict[str, Any]:
         mixin_key = self._get_wbi_mixin_key(cookies)
         if not mixin_key:
@@ -334,9 +364,9 @@ class BilibiliMedia:
             k: "".join(c for c in str(v) if c not in "!'()*")
             for k, v in sorted(signed.items())
         }
-        query_str = urllib.parse.urlencode(filtered)
-        signed["w_rid"] = hashlib.md5((query_str + mixin_key).encode("utf-8")).hexdigest()
-        return signed
+        query_str = urllib.parse.urlencode(filtered, quote_via=urllib.parse.quote)
+        filtered["w_rid"] = hashlib.md5((query_str + mixin_key).encode("utf-8")).hexdigest()
+        return filtered
 
     def _resolve_short_url(self, uri: str) -> str:
         return bili_http.expand_short_url(uri)
@@ -404,6 +434,161 @@ class BilibiliMedia:
             "canonical_uri": f"https://www.bilibili.com/video/{bvid}" + (f"?p={page}" if page > 1 else ""),
         }
 
+    def _fetch_playurl_once(
+        self,
+        bvid: str,
+        cid: int,
+        cookies: dict[str, str],
+        *,
+        dash: bool,
+        qn: int | None = None,
+    ) -> dict[str, Any]:
+        is_logged_in = bool((cookies or {}).get("SESSDATA"))
+        req_qn = int(qn) if qn is not None else ((127 if is_logged_in else 120) if dash else 80)
+        base_params: dict[str, Any] = {
+            "bvid": bvid,
+            "cid": cid,
+            "qn": req_qn,
+            "fourk": 1 if dash else 0,
+        }
+        if dash:
+            # Align with PiliPlus / Bilibili web: fnval=4048 enables DASH + 4K/HDR/AV1;
+            # try_look=1 is strictly for guest 1080P trial and must be omitted when logged in.
+            base_params.update(
+                {
+                    "fnval": 4048,
+                    "fnver": 0,
+                    "voice_balance": 0,
+                    "gaia_source": "pre-load",
+                    "isGaiaAvoided": "true",
+                    "web_location": 1315873,
+                    "dm_img_list": "[]",
+                    "dm_img_str": self._random_dm_str(16, 64),
+                    "dm_cover_img_str": self._random_dm_str(32, 128),
+                    "dm_img_inter": '{"ds":[],"wh":[0,0,0],"of":[0,0,0]}',
+                }
+            )
+            if not is_logged_in:
+                base_params["try_look"] = 1
+        else:
+            # Direct single-file MP4 (`durl`) fallback for legacy / guest single-file playback.
+            base_params.update({"fnval": 1, "platform": "html5", "high_quality": 1})
+
+        last_err = "B 站 playurl 接口无响应"
+        for attempt in range(2):
+            signed = self.sign_wbi_params(base_params, cookies)
+            try:
+                resp = requests.get(
+                    "https://api.bilibili.com/x/player/wbi/playurl",
+                    params=signed,
+                    headers=self._headers(),
+                    cookies=cookies,
+                    timeout=6.0,
+                )
+            except requests.RequestException as exc:
+                last_err = f"B 站取流接口异常 ({type(exc).__name__})"
+                break
+            status = getattr(resp, "status_code", 200)
+            if status in (403, 412):
+                last_err = f"B 站取流签名被拒 (HTTP {status})"
+                if attempt == 0:
+                    with self._lock:
+                        self._wbi_keys = None
+                    continue
+                break
+            try:
+                payload = resp.json() or {}
+            except ValueError as exc:
+                last_err = f"B 站取流接口异常 ({type(exc).__name__})"
+                break
+            api_code = payload.get("code")
+            if api_code == 0 and isinstance(payload.get("data"), dict):
+                return payload["data"]
+            last_err = f"B 站取流返回错误 ({api_code}: {payload.get('message', '')})"
+            if attempt == 0 and api_code in (-403, -352):
+                with self._lock:
+                    self._wbi_keys = None
+                continue
+            break
+
+        try:
+            resp = requests.get(
+                "https://api.bilibili.com/x/player/playurl",
+                params=base_params,
+                headers=self._headers(),
+                cookies=cookies,
+                timeout=6.0,
+            )
+            payload = resp.json() or {}
+            if payload.get("code") == 0 and isinstance(payload.get("data"), dict):
+                return payload["data"]
+            last_err = f"B 站取流返回错误 ({payload.get('code')}: {payload.get('message', '')})"
+        except (requests.RequestException, ValueError) as exc:
+            last_err = f"B 站取流接口异常 ({type(exc).__name__})"
+        raise MediaRouteError(last_err)
+
+    @classmethod
+    def _is_playable_dash_video(cls, v: Any) -> bool:
+        return isinstance(v, dict) and not cls._is_dolby_vision_track(v) and bool(cls._collect_urls(v))
+
+    @classmethod
+    def _find_missing_4k_supplement_qns(cls, data: dict[str, Any]) -> list[int]:
+        dash = data.get("dash")
+        if not isinstance(dash, dict):
+            return []
+        videos = [v for v in (dash.get("video") or []) if isinstance(v, dict)]
+        if not videos:
+            return []
+        present_playable_ids = {int(v.get("id") or 0) for v in videos if cls._is_playable_dash_video(v)}
+        highest_id = max((int(v.get("id") or 0) for v in videos), default=0)
+        supported_ids: set[int] = set()
+        for sf in data.get("support_formats") or []:
+            if isinstance(sf, dict) and sf.get("quality"):
+                supported_ids.add(int(sf["quality"]))
+        accept_ids = {int(q) for q in (data.get("accept_quality") or []) if isinstance(q, int) or str(q).isdigit()}
+        advertised = supported_ids | accept_ids
+        missing: list[int] = []
+        for candidate in (120, 116, 112):
+            if candidate in advertised and candidate not in present_playable_ids:
+                # Always allow a targeted 4K SDR (120) check when logged in and advertised,
+                # plus PiliPlus missingVideoQualityBelowHighest / accept_quality supplementation.
+                if candidate == 120 or candidate < highest_id or candidate in accept_ids:
+                    missing.append(candidate)
+        return missing[:2]
+
+    @classmethod
+    def _merge_dash_videos(cls, target_data: dict[str, Any], extra_data: dict[str, Any]) -> None:
+        t_dash = target_data.get("dash")
+        e_dash = extra_data.get("dash")
+        if not isinstance(t_dash, dict) or not isinstance(e_dash, dict):
+            return
+        t_videos = t_dash.setdefault("video", [])
+        if not isinstance(t_videos, list):
+            return
+        index_by_key: dict[tuple[int, int], int] = {}
+        for idx, v in enumerate(t_videos):
+            if isinstance(v, dict):
+                key = (int(v.get("id") or 0), int(v.get("codecid") or 0))
+                if key not in index_by_key or not cls._is_playable_dash_video(t_videos[index_by_key[key]]):
+                    index_by_key[key] = idx
+        for v in e_dash.get("video") or []:
+            if not isinstance(v, dict):
+                continue
+            key = (int(v.get("id") or 0), int(v.get("codecid") or 0))
+            if key not in index_by_key:
+                index_by_key[key] = len(t_videos)
+                t_videos.append(v)
+                continue
+            existing_idx = index_by_key[key]
+            existing = t_videos[existing_idx]
+            if not cls._is_playable_dash_video(existing) and cls._is_playable_dash_video(v):
+                t_videos[existing_idx] = v
+            elif cls._is_playable_dash_video(existing) and cls._is_playable_dash_video(v):
+                extra_urls = [u for u in cls._collect_urls(v) if u not in cls._collect_urls(existing)]
+                if extra_urls:
+                    backups = existing.get("backupUrl") if isinstance(existing.get("backupUrl"), list) else []
+                    existing["backupUrl"] = list(dict.fromkeys([*backups, *extra_urls]))
+
     def _fetch_playurl(
         self,
         bvid: str,
@@ -412,42 +597,15 @@ class BilibiliMedia:
         *,
         dash: bool,
     ) -> dict[str, Any]:
-        base_params: dict[str, Any] = {
-            "bvid": bvid,
-            "cid": cid,
-            "qn": 120 if dash else 80,
-            "fourk": 1 if dash else 0,
-        }
-        if dash:
-            # fnval=4048 enables DASH + 4K/HDR/AV1 metadata; Bilibili returns every tier allowed by the account.
-            base_params.update({"fnval": 4048, "fnver": 0, "try_look": 1})
-        else:
-            # Direct single-file MP4 (`durl`) fallback for legacy / guest single-file playback.
-            base_params.update({"fnval": 1, "platform": "html5", "high_quality": 1})
-
-        signed = self.sign_wbi_params(base_params, cookies)
-        endpoints = (
-            ("https://api.bilibili.com/x/player/wbi/playurl", signed),
-            ("https://api.bilibili.com/x/player/playurl", base_params),
-        )
-        last_err = "B 站 playurl 接口无响应"
-        for endpoint, query in endpoints:
-            try:
-                resp = requests.get(
-                    endpoint,
-                    params=query,
-                    headers=self._headers(),
-                    cookies=cookies,
-                    timeout=6.0,
-                )
-                payload = resp.json() or {}
-            except (requests.RequestException, ValueError) as exc:
-                last_err = f"B 站取流接口异常 ({type(exc).__name__})"
-                continue
-            if payload.get("code") == 0 and isinstance(payload.get("data"), dict):
-                return payload["data"]
-            last_err = f"B 站取流返回错误 ({payload.get('code')}: {payload.get('message', '')})"
-        raise MediaRouteError(last_err)
+        data = self._fetch_playurl_once(bvid, cid, cookies, dash=dash)
+        if dash and (cookies or {}).get("SESSDATA") and isinstance(data.get("dash"), dict):
+            for missing_qn in self._find_missing_4k_supplement_qns(data):
+                try:
+                    extra = self._fetch_playurl_once(bvid, cid, cookies, dash=True, qn=missing_qn)
+                    self._merge_dash_videos(data, extra)
+                except MediaRouteError:
+                    continue
+        return data
 
     def _get_cached_video_info(
         self,
@@ -498,8 +656,8 @@ class BilibiliMedia:
                 return
             self._dash_cache = {k: v for k, v in self._dash_cache.items() if k[0] != bvid or (cid and k[1] != cid)}
 
-    @staticmethod
-    def _collect_urls(entry: dict[str, Any]) -> list[str]:
+    @classmethod
+    def _collect_urls(cls, entry: dict[str, Any]) -> list[str]:
         raw: list[str] = []
         for key in ("url", "baseUrl", "base_url"):
             val = entry.get(key)
@@ -511,7 +669,9 @@ class BilibiliMedia:
                 for item in b_list:
                     if isinstance(item, str) and item.strip():
                         raw.append(item.strip())
-        return list(dict.fromkeys(u for u in raw if is_allowed_bilibili_media_url(u)))
+        allowed = list(dict.fromkeys(u for u in raw if is_allowed_bilibili_media_url(u)))
+        allowed.sort(key=lambda u: 1 if cls._is_pcdn_url(u) else 0)
+        return allowed
 
     @staticmethod
     def _parse_fps(raw_fps: Any) -> float:
@@ -545,14 +705,17 @@ class BilibiliMedia:
         return "avc1" if cid == 7 else ("hevc" if cid == 12 else ("av01" if cid == 13 else "unknown"))
 
     @classmethod
-    def _video_rank(cls, v: dict[str, Any]) -> tuple[int, int, int, int]:
+    def _video_rank(cls, v: dict[str, Any]) -> tuple[int, int, int, int, int]:
         h = int(v.get("height") or 0)
         fps = int(round(cls._parse_fps(v.get("frameRate") or v.get("frame_rate"))))
+        qn = int(v.get("id") or 0)
+        # Prefer SDR over HDR/HDR Vivid/Dolby Vision at the same resolution so Quest/SDR pipelines avoid PQ/DV tinting.
+        sdr_pref = 0 if (cls._is_dolby_vision_track(v) or qn in (125, 129)) else 1
         # Prefer AVC (codecid=7) > HEVC (codecid=12) > AV1 (codecid=13) for universal HW decode
         cid = int(v.get("codecid") or 0)
         codec_pref = 3 if cid == 7 else (2 if cid == 12 else 1)
         bw = int(v.get("bandwidth") or 0)
-        return (h, 1 if fps >= 48 else 0, codec_pref, bw)
+        return (h, sdr_pref, 1 if fps >= 48 else 0, codec_pref, bw)
 
     @classmethod
     def _pick_dash_entry(
@@ -563,8 +726,12 @@ class BilibiliMedia:
         dash = data.get("dash")
         if not isinstance(dash, dict):
             return None
-        videos = [v for v in (dash.get("video") or []) if isinstance(v, dict) and cls._collect_urls(v)]
+        all_videos = [v for v in (dash.get("video") or []) if isinstance(v, dict) and cls._collect_urls(v)]
         audios = [a for a in (dash.get("audio") or []) if isinstance(a, dict) and cls._collect_urls(a)]
+        if not all_videos:
+            return None
+        # Never feed Dolby Vision (dvh1/dvhe/dav1, qn=126) into SDR/FFmpeg pipelines.
+        videos = [v for v in all_videos if not cls._is_dolby_vision_track(v)]
         if not videos:
             return None
 
@@ -573,7 +740,7 @@ class BilibiliMedia:
         if capped:
             best_v = max(capped, key=cls._video_rank)
         else:
-            best_v = min(videos, key=lambda v: (int(v.get("height") or 99999), -cls._video_rank(v)[2]))
+            best_v = min(videos, key=lambda v: (int(v.get("height") or 99999), -cls._video_rank(v)[3]))
         best_a = max(audios, key=lambda a: int(a.get("bandwidth") or 0), default=None) if audios else None
         return (best_v, best_a)
 
@@ -600,9 +767,8 @@ class BilibiliMedia:
         try:
             dash_data = self._get_cached_dash_playurl(info["bvid"], info["cid"], cookies)
             dash = dash_data.get("dash") or {}
-            for v in dash.get("video") or []:
-                if not isinstance(v, dict) or not self._collect_urls(v):
-                    continue
+            raw_videos = [v for v in (dash.get("video") or []) if isinstance(v, dict) and self._collect_urls(v)]
+            for v in (v for v in raw_videos if not self._is_dolby_vision_track(v)):
                 h = int(v.get("height") or 0)
                 if h <= 0:
                     continue
@@ -764,9 +930,10 @@ class BilibiliMedia:
         info = self._get_cached_video_info(uri, page, cookies)
         eff_cap = int(max_height) if max_height and int(max_height) > 0 else 4320
 
-        # 0. Fast hit on 2D seekable disk cache (instant 200/206 Range seeking at full 1080P+)
+        auth_scope = self._auth_tag(cookies)
+        # 0. Fast hit on 2D seekable disk cache (instant 200/206 Range seeking at full 1080P+, scoped by auth)
         if preview_cache is not None:
-            cached = preview_cache.get_existing("bilibili", info["canonical_uri"], max_height)
+            cached = preview_cache.get_existing("bilibili", info["canonical_uri"], max_height, auth_scope=auth_scope)
             if cached is not None:
                 return {
                     "source": "bilibili",
@@ -831,7 +998,7 @@ class BilibiliMedia:
         #    so ExoPlayer ProgressiveMediaSource gets instant Range seeking + resume + zero re-work on replay.
         disable_tee = False
         if preview_cache is not None and 0 < est_bytes <= 65 * 1024 * 1024:
-            cache_key = preview_cache.key_for("bilibili", info["canonical_uri"], max_height)
+            cache_key = preview_cache.key_for("bilibili", info["canonical_uri"], max_height, auth_scope=auth_scope)
             dest = preview_cache.path_for(cache_key)
             with preview_cache.lock_for(cache_key):
                 if not (dest.is_file() and dest.stat().st_size > 1024):
@@ -854,7 +1021,7 @@ class BilibiliMedia:
         # 3. Stream live 1080P+ DASH remuxed into fragmented MP4 with duration header patched.
         #    Large videos (> 65 MB) are teed write-through to disk on playback and promoted on clean EOF,
         #    without spawning an unsolicited background full-download if the user exits early.
-        cache_key = preview_cache.key_for("bilibili", info["canonical_uri"], max_height) if preview_cache is not None else None
+        cache_key = preview_cache.key_for("bilibili", info["canonical_uri"], max_height, auth_scope=auth_scope) if preview_cache is not None else None
         tracks = [v_urls, a_urls] if a_urls else [v_urls]
         if len(tracks) == 1:
             media = _open_bili_track(v_urls, headers, byte_range)

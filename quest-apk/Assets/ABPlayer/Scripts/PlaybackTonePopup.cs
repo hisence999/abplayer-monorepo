@@ -45,6 +45,7 @@ namespace ABPlayer
         readonly List<Button> qualityButtons = new();
         readonly List<string> qualityKeys = new();
         readonly List<string> qualityDisplayLabels = new();
+        readonly List<bool> qualityAvailabilities = new();
         string lastQualitySignature = "";
         TMP_Text qualityHint;
         readonly Button[] speedButtons = new Button[6];
@@ -226,12 +227,16 @@ namespace ABPlayer
             RefreshVisuals();
         }
 
-        void SelectQualityKey(string key, string label, bool available, bool requiresLogin)
+        void SelectQualityKey(string key, string label, bool available, bool requiresLogin, bool requiresVip)
         {
             Haptics.Click();
             if (!available)
             {
-                feedbackSink?.Invoke(requiresLogin ? $"{label} 需要先在设置扫码登录" : $"当前片源暂不支持 {label}");
+                feedbackSink?.Invoke(requiresLogin
+                    ? $"{label} 需要先在设置登录 B站"
+                    : requiresVip
+                        ? $"{label} 需要 B站大会员"
+                        : $"当前片源暂不支持 {label}");
                 return;
             }
             string prevKey = player ? player.CurrentQualityKey : "auto";
@@ -266,27 +271,44 @@ namespace ABPlayer
             if (!qualityPillsHost || cachedStyle == null) return;
             if (!manager) manager = PlayerApp.GetVideoPlayerManager();
             var dynamicList = manager != null ? manager.AvailableQualities : null;
-            var entries = new List<(string key, string label, bool available, bool requiresLogin)>(7)
+            var entries = new List<(string key, string label, bool available, bool requiresLogin, bool requiresVip)>(7)
             {
-                ("auto", "自动", true, false)
+                ("auto", "自动", true, false, false)
             };
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "auto" };
 
             if (dynamicList != null && dynamicList.Count > 0)
             {
-                for (int i = 0; i < dynamicList.Count && entries.Count < 7; i++)
+                // Prioritize playable tiers so unavailable VIP placeholders never evict actual playable lower qualities.
+                var candidates = new List<(string key, string label, bool available, bool requiresLogin, bool requiresVip)>();
+                for (int i = 0; i < dynamicList.Count; i++)
                 {
                     var opt = dynamicList[i];
                     if (opt == null) continue;
                     string normKey = MyVulkanSurfacePlugin.NormalizeQualityKey(opt.Key);
                     if (string.IsNullOrEmpty(normKey) || !seen.Add(normKey)) continue;
-                    entries.Add((normKey, FormatQualityLabel(normKey, opt.Label), opt.Available, opt.RequiresLogin));
+                    candidates.Add((normKey, FormatQualityLabel(normKey, opt.Label), opt.Available, opt.RequiresLogin, opt.RequiresVip));
+                }
+                int availableCount = 0;
+                for (int i = 0; i < candidates.Count; i++) if (candidates[i].available) availableCount++;
+                int unavailableBudget = Math.Max(0, 6 - availableCount);
+                for (int i = 0; i < candidates.Count && entries.Count < 7; i++)
+                {
+                    if (candidates[i].available)
+                    {
+                        entries.Add(candidates[i]);
+                    }
+                    else if (unavailableBudget > 0)
+                    {
+                        entries.Add(candidates[i]);
+                        unavailableBudget--;
+                    }
                 }
             }
             else
             {
                 for (int i = 1; i < DefaultQualities.Length; i++)
-                    entries.Add((DefaultQualities[i].key, DefaultQualities[i].label, true, false));
+                    entries.Add((DefaultQualities[i].key, DefaultQualities[i].label, true, false, false));
             }
 
             var sigSb = new System.Text.StringBuilder();
@@ -295,7 +317,8 @@ namespace ABPlayer
                 if (i > 0) sigSb.Append('|');
                 sigSb.Append(entries[i].key).Append(':').Append(entries[i].label)
                      .Append(':').Append(entries[i].available ? '1' : '0')
-                     .Append(':').Append(entries[i].requiresLogin ? '1' : '0');
+                     .Append(':').Append(entries[i].requiresLogin ? '1' : '0')
+                     .Append(':').Append(entries[i].requiresVip ? '1' : '0');
             }
             string sig = sigSb.ToString();
             if (sig == lastQualitySignature && qualityButtons.Count == entries.Count)
@@ -306,6 +329,7 @@ namespace ABPlayer
             qualityButtons.Clear();
             qualityKeys.Clear();
             qualityDisplayLabels.Clear();
+            qualityAvailabilities.Clear();
 
             int count = entries.Count;
             float gap = count >= 7 ? 5f : (count >= 6 ? 6f : 10f);
@@ -315,7 +339,7 @@ namespace ABPlayer
             {
                 var entry = entries[i];
                 var btn = PillButton(qualityPillsHost, entry.label,
-                    () => SelectQualityKey(entry.key, entry.label, entry.available, entry.requiresLogin),
+                    () => SelectQualityKey(entry.key, entry.label, entry.available, entry.requiresLogin, entry.requiresVip),
                     cachedStyle, false, false, fontSize);
                 btn.name = "清晰度_" + entry.label;
                 if (!entry.available)
@@ -327,6 +351,7 @@ namespace ABPlayer
                 qualityButtons.Add(btn);
                 qualityKeys.Add(entry.key);
                 qualityDisplayLabels.Add(entry.label);
+                qualityAvailabilities.Add(entry.available);
             }
         }
 
@@ -444,9 +469,18 @@ namespace ABPlayer
                 string activePrefLabel = FormatQualityLabel(qualityKey, "");
                 for (int i = 0; i < qualityButtons.Count && i < qualityKeys.Count; i++)
                 {
-                    bool selected = string.Equals(qualityKeys[i], qualityKey, StringComparison.OrdinalIgnoreCase);
+                    bool available = i >= qualityAvailabilities.Count || qualityAvailabilities[i];
+                    bool selected = available && string.Equals(qualityKeys[i], qualityKey, StringComparison.OrdinalIgnoreCase);
                     if (selected && i < qualityDisplayLabels.Count) activePrefLabel = qualityDisplayLabels[i];
-                    if (qualityButtons[i]) SetPillSelected(qualityButtons[i], selected);
+                    if (qualityButtons[i])
+                    {
+                        SetPillSelected(qualityButtons[i], selected);
+                        if (!available)
+                        {
+                            var txt = qualityButtons[i].GetComponentInChildren<TMP_Text>(true);
+                            if (txt) txt.color = new Color(1f, 1f, 1f, 0.45f);
+                        }
+                    }
                 }
                 if (qualityHint)
                 {

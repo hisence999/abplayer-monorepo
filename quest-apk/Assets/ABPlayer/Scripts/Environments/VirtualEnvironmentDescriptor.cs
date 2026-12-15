@@ -13,6 +13,8 @@ namespace ABPlayer
         public string displayName = "透视空间";
         public string subtitle = "真实房间与 MR 染光";
         public bool isPassthrough;
+        // A windowed environment has a prefab and a live passthrough background.
+        public bool usesRoomWindows;
         public int sortOrder;
 
         [Header("Visuals & Transition")]

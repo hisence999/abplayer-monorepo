@@ -659,6 +659,8 @@ namespace ABPlayer.FieldDebug
             AddStr("ABPlayer.Catalog.ResumeIndex");
             AddFloat("ABPlayer.EnvironmentBrightness");
             AddInt(Relighted.IMMERSIVE_RELIGHT_PREFS_KEY);
+            AddInt(Relighted.OUTWARD_FEATHER_PREFS_KEY);
+            AddInt(Relighted.FEATHER_LINK_3D_PREFS_KEY);
             AddStr("ABPlayer.Picture.Settings");
 
             if (PlayerPrefs.HasKey(CatalogFavorites.DefaultPrefsKey))

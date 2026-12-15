@@ -78,7 +78,7 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 		questShort = dev.Model
 	}
 
-	ui.Scroll(c.Key("sync-page-scroll")).Fill().Children(func() {
+	ui.Scroll(c.Key("sync-page-scroll")).Fill().Scrollbars(false).Children(func() {
 		ui.Column(c.Key("page-sync")).FillWidth().Gap(14).Padding(0, 0, 20, 0).Children(func() {
 			renderPageHeader(c, pal, "sync-head", "头显", "用数据线连接 Quest，安装应用并同步连接信息；配对后即可拔线无线看片", nil)
 

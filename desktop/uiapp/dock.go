@@ -73,40 +73,21 @@ func (a *App) renderTopDock(c *ui.Context, pal Palette) {
 		AlignItems(ui.Center).
 		DragWindow().
 		Children(func() {
-			ui.Row(c.Key("top-brand")).Width(brandW).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key("top-brand")).Width(brandW).Height(39).Padding(0, 9).Gap(6).AlignItems(ui.Center).Children(func() {
 				qCol := pal.StatusIdle
 				if questOn || wirelessReady {
 					qCol = pal.StatusOK
 				}
-				qPill := ui.ButtonBase(c.Key("top-quest-pill")).
-					Height(39).Grow(1).
-					Padding(0, 9).
-					Gap(6).
-					Radius(12).
-					AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).
-					Tooltip("头显 " + questLabel + " · 进入头显页安装与同步")
-				hov := clamp01(qPill.AnimateTo("hov", boolFloat(qPill.Hovered()), hoverEase))
-				qPill.Draw(func(p *ui.Painter, r ui.Rect) {
-					if hov > 0.01 {
-						p.Fill(r, pal.HoverFill.Alpha(float32(pal.HoverFill.A)/255.0*hov), 12)
-					}
-				})
-				qPill.Children(func() {
-					ui.Image(c, brandDesktopSVG).Size(24, 24)
-					ui.Column(c).Grow(1).Gap(1).Children(func() {
-						ui.Text(c, "ABPlayer").FontSize(12.5).FontWeight(600).TextColor(pal.TextPrimary).SingleLine()
-						ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-							ui.Box(c).Size(6, 6).Draw(func(p *ui.Painter, r ui.Rect) {
-								p.Fill(r, qCol, 3)
-							})
-							ui.Text(c, questLabel).FontSize(10.5).TextColor(pal.TextSecondary).SingleLine()
+				ui.Image(c, brandDesktopSVG).Size(24, 24)
+				ui.Column(c).Grow(1).Gap(1).Children(func() {
+					ui.Text(c, "ABPlayer").FontSize(12.5).FontWeight(600).TextColor(pal.TextPrimary).SingleLine()
+					ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
+						ui.Box(c).Size(6, 6).Draw(func(p *ui.Painter, r ui.Rect) {
+							p.Fill(r, qCol, 3)
 						})
+						ui.Text(c, questLabel).FontSize(10.5).TextColor(pal.TextSecondary).SingleLine()
 					})
 				})
-				if qPill.Clicked() {
-					a.switchTab(TabSync)
-				}
 			})
 
 			ui.Spacer(c)

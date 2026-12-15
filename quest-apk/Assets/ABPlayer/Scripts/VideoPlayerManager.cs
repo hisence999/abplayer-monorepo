@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Text;
 using System.Text.RegularExpressions;
+using Newtonsoft.Json.Linq;
 using UnityEngine;
 using ABPlayer.Models;
 
@@ -64,6 +65,9 @@ namespace ABPlayer
         bool reachedEnd;
         NetworkManager.AvmPlayback ticket;
         double watchedSeconds, nextSave, nextHeartbeatAt, resumeSeconds;
+        Coroutine compatMonitor;
+        double pendingCompatResumeSeconds;
+        bool activeCompatProgressive;
         TopBarPanelView topBar;
         IDisposable viewSubscription;
         readonly Dictionary<string, double> recentPositions = new();
@@ -307,7 +311,7 @@ namespace ABPlayer
                 retriedOriginal = autoFallback2DUsed = true;
                 resumeSeconds = requestedResume = RecoveryMs / 1000d;
                 ClearLocalConversion();
-                if (originalDescriptor?.HasVideo == true) OpenDescriptorDecoder(originalDescriptor);
+                if (originalDescriptor?.HasVideo == true) OpenOriginalDescriptorWithCompat();
                 else OpenDecoder(originalUrl);
                 return;
             }
@@ -317,6 +321,7 @@ namespace ABPlayer
                 switching = converting = false;
                 ClearJumpStartHint();
                 if (monitor != null) { StopCoroutine(monitor); monitor = null; }
+                StopCompatMonitor();
                 plugin.CancelSecondaryTrack();
                 double resumeAt = RecoveryMs / 1000d;
                 PlayerApp.GetNetworkManager()?.Catalog?.Bilibili?.InvalidateDashCache(originalDescriptor?.Bvid ?? "", CurrentPartCid);
@@ -333,7 +338,12 @@ namespace ABPlayer
                 switching = converting = false;
                 ClearJumpStartHint();
                 if (monitor != null) { StopCoroutine(monitor); monitor = null; }
+                StopCompatMonitor();
                 plugin.CancelSecondaryTrack();
+            }
+            else if (plugin && plugin.PlaybackError != null && activeCompatProgressive)
+            {
+                StopCompatMonitor();
             }
             else if (switching && !IsCurrentMediaNative && plugin && plugin.SecondaryError != null)
             {
@@ -439,6 +449,16 @@ namespace ABPlayer
             if (persist) PlayerPrefs.Save();
             resumePrefsDirty = false;
         }
+        double ResolveAvmPositionForSave()
+        {
+            if (resumeSeconds > 0 || pendingCompatResumeSeconds > 0 ||
+                (plugin && (plugin.resumeTransitionActive ||
+                    plugin.LastResumeOutcome == "failed" ||
+                    plugin.LastResumeOutcome == "timeout")))
+                return requestedResume;
+            return plugin ? plugin.PositionMs / 1000d : 0d;
+        }
+
         void SaveProgress(bool ended = false, bool finished = false, bool flushDisk = true)
         {
             if (ticket == null)
@@ -481,8 +501,7 @@ namespace ABPlayer
                 }
                 return;
             }
-            double position = (resumeSeconds > 0 || plugin.resumeTransitionActive || plugin.LastResumeOutcome == "failed" ||
-                plugin.LastResumeOutcome == "timeout") ? requestedResume : plugin.PositionMs / 1000d;
+            double position = ResolveAvmPositionForSave();
             double watched = watchedSeconds > 0 ? watchedSeconds : (ended && position > 1 ? 0.2 : 0);
             PlayerApp.GetNetworkManager()?.SavePlayback(ticket, position,
                 plugin.currentTrackedDurationMs / 1000d, watched, ended, finished);
@@ -496,8 +515,7 @@ namespace ABPlayer
         void CloseCurrentAvmPartSession(bool finishedPart)
         {
             if (ticket == null || ticket.SessionClosed) return;
-            double position = (resumeSeconds > 0 || plugin.resumeTransitionActive || plugin.LastResumeOutcome == "failed" ||
-                plugin.LastResumeOutcome == "timeout") ? requestedResume : (plugin ? plugin.PositionMs / 1000d : 0d);
+            double position = ResolveAvmPositionForSave();
             double duration = plugin ? plugin.currentTrackedDurationMs / 1000d : 0d;
             if (finishedPart && duration > 0d) position = duration;
             double watched = watchedSeconds > 0 ? watchedSeconds : (position > 1 ? 0.2 : 0);
@@ -719,6 +737,7 @@ namespace ABPlayer
 
         void OnDestroy()
         {
+            StopCompatMonitor();
             FlushPendingPrefs();
             viewSubscription?.Dispose();
             if (plugin) plugin.TrackSwitchCommitted -= OnTrackCommitted;
@@ -878,6 +897,8 @@ namespace ABPlayer
             if (!InLibrary(partCache, plan)) partCache = null;
             feed.spatialCache = partCache;
             feed.avmFileId = fileId;
+            if (part != null && part.DurationSeconds > 0d)
+                feed.duration = (float)part.DurationSeconds;
             originalUrl = partUrl;
             originalDescriptor = BuildAvmDescriptor(feed, plan, partUrl);
 
@@ -895,16 +916,26 @@ namespace ABPlayer
             if (string.IsNullOrEmpty(partUrl)) return null;
             var network = PlayerApp.GetNetworkManager();
             var headers = network ? network.Connections.MediaHeaders(network.avmOrigin, partUrl) : null;
+            var part = plan?.CurrentPart;
             int fileId = plan?.CurrentFileId ?? 0;
+            bool isCompatHls = (!string.IsNullOrWhiteSpace(part?.CompatMode) &&
+                !string.Equals(part.CompatMode, "direct", StringComparison.OrdinalIgnoreCase)) ||
+                partUrl.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase);
+            string mimeType = !string.IsNullOrWhiteSpace(part?.MimeType)
+                ? part.MimeType
+                : (isCompatHls ? "application/vnd.apple.mpegurl" : "");
             var desc = PlaybackSourceDescriptor.FromSingleUrl(
                 contentKey: CatalogMedia.AvmPartUri(feed.avmMovieId, fileId),
                 source: "local",
                 url: partUrl,
                 headers: headers,
                 seekable: true,
-                bypassCache: false,
+                bypassCache: isCompatHls,
                 cacheKey: "",
-                strictOriginHeaders: true);
+                strictOriginHeaders: true,
+                mimeType: mimeType);
+            if (desc.VideoTrack != null && part != null && part.BitrateBps > 0)
+                desc.VideoTrack.Bandwidth = part.BitrateBps;
             desc.AvmMovieId = feed.avmMovieId;
             desc.AvmFileId = fileId;
             desc.Title = feed.title ?? "";
@@ -915,12 +946,175 @@ namespace ABPlayer
         void OpenConvertedCacheDecoder(SpatialCacheItem item)
         {
             if (item == null) return;
+            StopCompatMonitor();
             if (!item.Full && observedCache?.Spatial != null)
                 StartCoroutine(observedCache.Spatial.Focus(item));
             OpenDecoder(item.PlaybackHls);
             realtimeTrack = item.Realtime ? plugin.CurrentTrackId : null;
             ApplyPartialOrFullSeekLimit(item);
             if (stereo && !item.Full) monitor = StartCoroutine(WatchFull(item, selection));
+        }
+
+        public static float ComputeCompatSeekCap(double readySeconds, double totalSeconds, bool complete)
+        {
+            if (complete) return 1f;
+            if (totalSeconds <= 0.5d) return 0f;
+            double safeEnd = Math.Max(0d, readySeconds - 2.0d);
+            return Mathf.Clamp((float)(safeEnd / totalSeconds), 0f, 0.99f);
+        }
+
+        void StopCompatMonitor()
+        {
+            if (compatMonitor != null) { StopCoroutine(compatMonitor); compatMonitor = null; }
+            pendingCompatResumeSeconds = 0d;
+            activeCompatProgressive = false;
+        }
+
+        bool IsActiveCompatProgressivePart(NetworkManager.AvmPlayback.Part part) =>
+            !stereoFromConvertedTrack && part != null && !string.IsNullOrEmpty(part.CompatStatusUrl) && !part.CompatReady;
+
+        internal bool EnsureCompatMonitorAfter2DCommit()
+        {
+            var part = ticket?.CurrentPart;
+            if (!IsActiveCompatProgressivePart(part) || originalDescriptor == null || !originalDescriptor.HasVideo ||
+                !string.Equals(part.Url, originalDescriptor.PrimaryVideoUrl, StringComparison.Ordinal))
+                return false;
+            StopCompatMonitor();
+            activeCompatProgressive = true;
+            if (part.DurationSeconds > 0d && CurrentPlayingFeed != null)
+                CurrentPlayingFeed.duration = (float)Math.Max(CurrentPlayingFeed.duration, part.DurationSeconds);
+            plugin?.SetSeekLimit(true, ComputeCompatSeekCap(
+                plugin != null ? plugin.NativeReportedDurationMs / 1000d : 0d,
+                CurrentPlayingFeed != null ? CurrentPlayingFeed.duration : part.DurationSeconds,
+                complete: false));
+            compatMonitor = StartCoroutine(WatchCompatProgress(part, selection));
+            return true;
+        }
+
+        void OpenOriginalDescriptorWithCompat()
+        {
+            StopCompatMonitor();
+            var part = ticket?.CurrentPart;
+            bool progressiveCompat = IsActiveCompatProgressivePart(part) &&
+                originalDescriptor != null && originalDescriptor.HasVideo &&
+                string.Equals(part.Url, originalDescriptor.PrimaryVideoUrl, StringComparison.Ordinal);
+            if (!progressiveCompat)
+            {
+                OpenDescriptorDecoder(originalDescriptor);
+                return;
+            }
+            // Hold resume outside OpenDescriptorDecoder so an ungenerated progressive HLS range
+            // never triggers the 12s black-screen resume failure timeout.
+            double deferredResume = resumeSeconds > 0.5d ? resumeSeconds : 0d;
+            resumeSeconds = 0d;
+            OpenDescriptorDecoder(originalDescriptor);
+            activeCompatProgressive = true;
+            pendingCompatResumeSeconds = deferredResume;
+            plugin.SetSeekLimit(true, 0f);
+            compatMonitor = StartCoroutine(WatchCompatProgress(part, selection));
+        }
+
+        IEnumerator WatchCompatProgress(NetworkManager.AvmPlayback.Part part, int stamp)
+        {
+            var net = PlayerApp.GetNetworkManager();
+            if (!net || part == null || string.IsNullOrEmpty(part.CompatStatusUrl))
+            {
+                if (stamp == selection) { compatMonitor = null; activeCompatProgressive = false; }
+                yield break;
+            }
+            // Single-headset UX: strictly enforce the 4s resume grace deadline BEFORE any auto-jump,
+            // wait for both server segments and Media3's local timeline to cover the target, and only
+            // unlock normalized full-range seek once Media3 has caught up to the full duration.
+            double resumeGraceUntil = pendingCompatResumeSeconds > 0.5d ? Time.realtimeSinceStartupAsDouble + 4.0d : -1d;
+            int startManualSeeks = plugin ? plugin.ManualSeekCount : 0;
+            bool notifiedFallbackFromStart = false;
+            double lastResumeSeekAt = -1d;
+            bool serverComplete = false;
+            double lastReadySec = 0d;
+            double lastTotalSec = part.DurationSeconds;
+            while (stamp == selection && inFeed && activeCompatProgressive && !stereoFromConvertedTrack &&
+                   plugin && plugin.PlaybackError == null)
+            {
+                JObject json = null;
+                bool ok = false;
+                if (!serverComplete)
+                {
+                    yield return net.ReadAvmCompatStatus(part.CompatStatusUrl, (j, success) => { json = j; ok = success; });
+                    if (stamp != selection || !inFeed || !activeCompatProgressive || stereoFromConvertedTrack ||
+                        !plugin || plugin.PlaybackError != null)
+                        yield break;
+                }
+
+                double now = Time.realtimeSinceStartupAsDouble;
+                double playerDurSec = plugin.NativeReportedDurationMs / 1000d;
+
+                // Evaluate grace deadline and manual user interaction first so a slow HTTP response
+                // or paused playback at 00:00 can never trigger a late jump after the 4s window.
+                if (pendingCompatResumeSeconds > 0.5d)
+                {
+                    long targetMs = (long)Math.Round(pendingCompatResumeSeconds * 1000d);
+                    if (lastResumeSeekAt > 0d && plugin.HasFrame && Math.Abs(plugin.PositionMs - targetMs) <= 2500L)
+                    {
+                        pendingCompatResumeSeconds = 0d;
+                    }
+                    else if (plugin.ManualSeekCount != startManualSeeks || (lastResumeSeekAt < 0d && plugin.PositionMs >= 8000L))
+                    {
+                        pendingCompatResumeSeconds = 0d;
+                    }
+                    else if (resumeGraceUntil > 0d && now >= resumeGraceUntil)
+                    {
+                        pendingCompatResumeSeconds = 0d;
+                        if (lastResumeSeekAt < 0d && !notifiedFallbackFromStart)
+                        {
+                            notifiedFallbackFromStart = true;
+                            topBar?.ShowFeedback("兼容流后台生成中，暂从头播放，生成到达后可拖动", 3.2f);
+                        }
+                    }
+                }
+
+                if (ok && json != null)
+                {
+                    serverComplete = CatalogMedia.Flag(json["complete"]);
+                    lastReadySec = Math.Max(lastReadySec, (double?)json["ready_seconds"] ?? 0d);
+                    lastTotalSec = Math.Max(lastTotalSec, (double?)json["total_seconds"] ?? 0d);
+                    if (lastTotalSec > 0.5d && CurrentPlayingFeed != null)
+                        CurrentPlayingFeed.duration = (float)Math.Max(CurrentPlayingFeed.duration, lastTotalSec);
+                }
+
+                if (serverComplete || (ok && json != null))
+                {
+                    // Attempt deferred resume only inside the grace window once BOTH server and local
+                    // player timeline cover the target position (prevents ExoPlayer clamping to 3.75s).
+                    if (pendingCompatResumeSeconds > 0.5d && plugin.HasFrame)
+                    {
+                        double targetSec = pendingCompatResumeSeconds;
+                        bool serverCovers = serverComplete || lastReadySec >= targetSec + 1.5d;
+                        bool playerCovers = playerDurSec >= targetSec + 0.5d ||
+                            (serverComplete && lastTotalSec > 0.5d && playerDurSec >= lastTotalSec - 2.0d);
+                        if (serverCovers && playerCovers && (lastResumeSeekAt < 0d || now - lastResumeSeekAt >= 0.8d))
+                        {
+                            lastResumeSeekAt = now;
+                            plugin.SeekToPositionMs((long)Math.Round(targetSec * 1000d));
+                        }
+                    }
+
+                    // Only unlock normalized full-range seek once Media3's local HLS timeline confirms
+                    // the full duration; never prematurely unlock on a wall-clock timeout while short.
+                    bool localTimelineFull = lastTotalSec <= 1.0d || playerDurSec >= lastTotalSec - 5.0d;
+                    if (serverComplete && pendingCompatResumeSeconds <= 0.5d && localTimelineFull)
+                    {
+                        part.CompatReady = true;
+                        activeCompatProgressive = false;
+                        plugin.SetSeekAvailable(true);
+                        break;
+                    }
+
+                    double effectiveReady = playerDurSec > 0.5d ? Math.Min(lastReadySec, playerDurSec) : lastReadySec;
+                    plugin.SetSeekLimit(true, ComputeCompatSeekCap(effectiveReady, lastTotalSec, complete: false));
+                }
+                yield return new WaitForSecondsRealtime(pendingCompatResumeSeconds > 0.5d ? 0.35f : (serverComplete ? 0.5f : 1.0f));
+            }
+            if (stamp == selection) compatMonitor = null;
         }
 
         void OpenAvmPartUrl(string urlToOpen)
@@ -933,10 +1127,11 @@ namespace ABPlayer
             if (!stereoFromConvertedTrack && originalDescriptor != null && originalDescriptor.HasVideo &&
                 string.Equals(urlToOpen, originalDescriptor.PrimaryVideoUrl, StringComparison.Ordinal))
             {
-                OpenDescriptorDecoder(originalDescriptor);
+                OpenOriginalDescriptorWithCompat();
             }
             else
             {
+                StopCompatMonitor();
                 OpenDecoder(urlToOpen);
             }
         }
@@ -976,6 +1171,13 @@ namespace ABPlayer
             feed.seekable = desc.Seekable;
             if (desc.DurationSeconds > 0) feed.duration = (float)desc.DurationSeconds;
             if (!string.IsNullOrEmpty(desc.Title) && string.IsNullOrEmpty(feed.title)) feed.title = desc.Title;
+            if (feed.catalogMedia != null)
+            {
+                if (desc.AuthorMid > 0 && feed.catalogMedia.AuthorMid <= 0)
+                    feed.catalogMedia.AuthorMid = desc.AuthorMid;
+                if (!string.IsNullOrEmpty(desc.AuthorAvatarUrl) && string.IsNullOrEmpty(feed.catalogMedia.Avatar))
+                    feed.catalogMedia.Avatar = desc.AuthorAvatarUrl;
+            }
 
             if (!manualProjectionOverride && !string.IsNullOrWhiteSpace(desc.ViewType))
             {
@@ -1026,6 +1228,14 @@ namespace ABPlayer
             SetOnlineParts(parts, activeCid, activePage);
         }
 
+        static bool IsDescriptorFreshForCurrentAuth(PlaybackSourceDescriptor desc)
+        {
+            if (desc == null || !string.Equals(desc.Source, "bilibili", StringComparison.OrdinalIgnoreCase))
+                return true;
+            var bili = PlayerApp.GetNetworkManager()?.Catalog?.Bilibili;
+            return bili == null || desc.AuthVersion == bili.AuthVersion;
+        }
+
         IEnumerator OpenSelected(Feed feed, int version, bool forceRefresh = false)
         {
             // A detached PC cache is encoded SBS/OU, but its source was ordinary flat.
@@ -1047,7 +1257,8 @@ namespace ABPlayer
                 yield break;
             }
             // 1. Pre-built descriptor (external launch or pre-resolved multi-track source).
-            if (!forceRefresh && feed.sourceDescriptor != null && feed.sourceDescriptor.HasVideo)
+            if (!forceRefresh && feed.sourceDescriptor != null && feed.sourceDescriptor.HasVideo &&
+                IsDescriptorFreshForCurrentAuth(feed.sourceDescriptor))
             {
                 ApplyResolvedDescriptor(feed, feed.sourceDescriptor);
                 double extStartSec = feed.sourceDescriptor.StartPositionMs > 500L
@@ -1082,6 +1293,17 @@ namespace ABPlayer
                 if (onlineDesc == null)
                     yield return resolver.ResolveOnlineSource(feed.catalogMedia, reqPage, desiredQuality, d => onlineDesc = d, forceRefresh: forceRefresh);
                 if (version != selection || !inFeed) yield break;
+                if (onlineDesc != null && !IsDescriptorFreshForCurrentAuth(onlineDesc))
+                {
+                    onlineDesc = null;
+                    yield return resolver.ResolveOnlineSource(feed.catalogMedia, reqPage, desiredQuality, d => onlineDesc = d, forceRefresh: true);
+                    if (version != selection || !inFeed) yield break;
+                    if (onlineDesc != null && !IsDescriptorFreshForCurrentAuth(onlineDesc))
+                    {
+                        resolving = false;
+                        yield break;
+                    }
+                }
                 if (onlineDesc != null && string.IsNullOrEmpty(onlineDesc.Error) && onlineDesc.HasVideo)
                 {
                     ApplyResolvedDescriptor(feed, onlineDesc);

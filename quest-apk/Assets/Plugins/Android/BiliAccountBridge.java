@@ -3,23 +3,36 @@ package com.abplayer.xr;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.CookieHandler;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.Key;
 import java.security.KeyStore;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import javax.crypto.AEADBadTagException;
+import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -38,6 +51,7 @@ import org.json.JSONObject;
  * - Enforces HTTPS for real *.bilibili.com hosts.
  */
 public final class BiliAccountBridge {
+    private static final String TAG = "BiliAccountBridge";
     private static final String KEYSTORE_PROVIDER = "AndroidKeyStore";
     private static final String COOKIE_ALIAS = "com.abplayer.xr.bili.cookies.v1";
     private static final String AVM_ALIAS = "com.abplayer.vr.avm.token.v1";
@@ -49,19 +63,31 @@ public final class BiliAccountBridge {
     private static final int GCM_TAG_BITS = 128;
     private static final int CONNECT_TIMEOUT_MS = 8000;
     private static final int READ_TIMEOUT_MS = 10000;
-    private static final int MAX_BODY_BYTES = 1024 * 1024;
+    private static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_BINARY_BODY_BYTES = 4 * 1024 * 1024;
 
     private static final Object KEY_LOCK = new Object();
     private static final AtomicLong NEXT_REQ_ID = new AtomicLong(1L);
+    private static final AtomicBoolean WARNED_COOKIE_HANDLER = new AtomicBoolean(false);
     private static final long RESULT_TTL_MS = 60_000L;
-    private static final class PendingEntry {
-        final String json;
+    private static final class RequestState {
         final long createdAtMs;
-        PendingEntry(String json, long createdAtMs) { this.json = json; this.createdAtMs = createdAtMs; }
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        volatile Future<?> future;
+        volatile HttpURLConnection activeConn;
+        volatile String resultJson;
+        volatile boolean done;
+        RequestState(long createdAtMs) { this.createdAtMs = createdAtMs; }
     }
-    private static final ConcurrentHashMap<Long, PendingEntry> PENDING_RESULTS = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Long, Long> CANCELLED_REQS = new ConcurrentHashMap<>();
-    private static final ExecutorService HTTP_POOL = Executors.newFixedThreadPool(2);
+    private static final ConcurrentHashMap<Long, RequestState> REQUESTS = new ConcurrentHashMap<>();
+    private static final ExecutorService HTTP_POOL = new ThreadPoolExecutor(
+            6, 6, 30L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(64),
+            r -> {
+                Thread t = new Thread(r, "bili-http");
+                t.setDaemon(true);
+                return t;
+            });
 
     private BiliAccountBridge() {}
 
@@ -70,7 +96,24 @@ public final class BiliAccountBridge {
     }
 
     public static String loadCookieJarJson(Context context) {
-        return loadSecret(context, PREFS_KEY_JAR, COOKIE_ALIAS);
+        SecretLoadResult res = loadSecretWithStatus(context, PREFS_KEY_JAR, COOKIE_ALIAS);
+        return "ok".equals(res.status) ? res.value : "";
+    }
+
+    /**
+     * Loads the encrypted cookie jar with an explicit status ("ok", "empty", "transient_error", "corrupt")
+     * so callers never overwrite an unread valid vault with guest visitor cookies after a transient keystore glitch.
+     */
+    public static String loadCookieJarStatusJson(Context context) {
+        SecretLoadResult res = loadSecretWithStatus(context, PREFS_KEY_JAR, COOKIE_ALIAS);
+        JSONObject out = new JSONObject();
+        try {
+            out.put("status", res.status);
+            out.put("json", res.value != null ? res.value : "");
+            return out.toString();
+        } catch (Exception ignored) {
+            return "{\"status\":\"transient_error\",\"json\":\"\"}";
+        }
     }
 
     public static boolean clearCookieJar(Context context) {
@@ -84,7 +127,8 @@ public final class BiliAccountBridge {
     }
 
     public static String loadAvmCredential(Context context) {
-        return loadSecret(context, PREFS_KEY_AVM, AVM_ALIAS);
+        SecretLoadResult res = loadSecretWithStatus(context, PREFS_KEY_AVM, AVM_ALIAS);
+        return "ok".equals(res.status) ? res.value : "";
     }
 
     private static boolean saveSecret(Context context, String entry, String alias, String plainJson) {
@@ -103,7 +147,17 @@ public final class BiliAccountBridge {
                 if (iv == null || iv.length != GCM_IV_LENGTH) {
                     return false;
                 }
-                byte[] cipherBytes = cipher.doFinal(plainJson.getBytes(StandardCharsets.UTF_8));
+                byte[] plainBytes = plainJson.getBytes(StandardCharsets.UTF_8);
+                byte[] cipherBytes = cipher.doFinal(plainBytes);
+                // Verify immediate AES-GCM decrypt round-trip (full content equality) before persisting.
+                Cipher verifyCipher = Cipher.getInstance(TRANSFORMATION);
+                verifyCipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
+                byte[] verifiedPlain = verifyCipher.doFinal(cipherBytes);
+                if (!Arrays.equals(verifiedPlain, plainBytes)) {
+                    Log.w(TAG, "saveSecret_verify_mismatch entry=" + entry);
+                    return false;
+                }
+
                 byte[] combined = new byte[GCM_IV_LENGTH + cipherBytes.length];
                 System.arraycopy(iv, 0, combined, 0, GCM_IV_LENGTH);
                 System.arraycopy(cipherBytes, 0, combined, GCM_IV_LENGTH, cipherBytes.length);
@@ -111,52 +165,118 @@ public final class BiliAccountBridge {
                 String encoded = Base64.encodeToString(combined, Base64.NO_WRAP);
                 SharedPreferences prefs = context.getApplicationContext()
                         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-                return prefs.edit().putString(entry, encoded).commit();
-            } catch (Exception ignored) {
-                // Recover from AndroidKeyStore key invalidation/corruption by regenerating the alias once.
-                if (attempt == 0) {
-                    deleteSecretKey(alias);
+                if (!prefs.edit().putString(entry, encoded).commit()) {
+                    Log.w(TAG, "saveSecret_commit_false entry=" + entry);
+                    return false;
                 }
+                return encoded.equals(prefs.getString(entry, null));
+            } catch (Exception ex) {
+                Log.w(TAG, "saveSecret_failed entry=" + entry + " attempt=" + attempt + " err=" + ex.getClass().getSimpleName());
+                // Only regenerate the alias on explicit permanent key invalidation; never destroy a valid existing key on transient keystore errors.
+                if (attempt == 0 && isPermanentKeyInvalidation(ex)) {
+                    deleteSecretKey(alias);
+                    continue;
+                }
+                return false;
             }
         }
         return false;
     }
 
-    private static String loadSecret(Context context, String entry, String alias) {
+    private static boolean isPermanentKeyInvalidation(Throwable ex) {
+        for (Throwable cur = ex; cur != null; cur = cur.getCause()) {
+            if (cur instanceof KeyPermanentlyInvalidatedException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isPermanentCipherCorruption(Throwable ex) {
+        for (Throwable cur = ex; cur != null; cur = cur.getCause()) {
+            if (cur instanceof AEADBadTagException
+                    || cur instanceof BadPaddingException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final class SecretLoadResult {
+        final String status; // ok | empty | transient_error | corrupt
+        final String value;
+        SecretLoadResult(String status, String value) {
+            this.status = status;
+            this.value = value;
+        }
+    }
+
+    private static SecretLoadResult loadSecretWithStatus(Context context, String entry, String alias) {
         if (context == null) {
-            return "";
+            return new SecretLoadResult("transient_error", "");
         }
         SharedPreferences prefs = context.getApplicationContext()
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         String encoded = prefs.getString(entry, null);
         if (encoded == null || encoded.isEmpty()) {
-            return "";
+            return new SecretLoadResult("empty", "");
         }
+        byte[] combined;
         try {
-            byte[] combined = Base64.decode(encoded, Base64.NO_WRAP);
-            if (combined.length <= GCM_IV_LENGTH + 16) {
-                clearSecret(context, entry);
-                return "";
-            }
-            byte[] iv = new byte[GCM_IV_LENGTH];
-            byte[] cipherBytes = new byte[combined.length - GCM_IV_LENGTH];
-            System.arraycopy(combined, 0, iv, 0, GCM_IV_LENGTH);
-            System.arraycopy(combined, GCM_IV_LENGTH, cipherBytes, 0, cipherBytes.length);
-
-            SecretKey key = loadExistingSecretKey(alias);
-            if (key == null) {
-                clearSecret(context, entry);
-                return "";
-            }
-            Cipher cipher = Cipher.getInstance(TRANSFORMATION);
-            cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
-            byte[] plainBytes = cipher.doFinal(cipherBytes);
-            return new String(plainBytes, StandardCharsets.UTF_8);
-        } catch (Exception ignored) {
+            combined = Base64.decode(encoded, Base64.NO_WRAP);
+        } catch (IllegalArgumentException ex) {
+            Log.w(TAG, "loadSecret_bad_base64 entry=" + entry + " err=" + ex.getClass().getSimpleName());
             clearSecret(context, entry);
-            deleteSecretKey(alias);
-            return "";
+            return new SecretLoadResult("corrupt", "");
         }
+        if (combined.length <= GCM_IV_LENGTH + 16) {
+            Log.w(TAG, "loadSecret_short_payload entry=" + entry + " len=" + combined.length);
+            clearSecret(context, entry);
+            return new SecretLoadResult("corrupt", "");
+        }
+        byte[] iv = new byte[GCM_IV_LENGTH];
+        byte[] cipherBytes = new byte[combined.length - GCM_IV_LENGTH];
+        System.arraycopy(combined, 0, iv, 0, GCM_IV_LENGTH);
+        System.arraycopy(combined, GCM_IV_LENGTH, cipherBytes, 0, cipherBytes.length);
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                SecretKey key = loadExistingSecretKey(alias);
+                if (key == null) {
+                    // Android 14 keystore2 transient metadata failures can surface as missing alias;
+                    // retry once and preserve ciphertext instead of wiping valid credentials.
+                    Log.w(TAG, "loadSecret_key_unavailable entry=" + entry + " attempt=" + attempt);
+                } else {
+                    Cipher cipher = Cipher.getInstance(TRANSFORMATION);
+                    cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
+                    byte[] plainBytes = cipher.doFinal(cipherBytes);
+                    return new SecretLoadResult("ok", new String(plainBytes, StandardCharsets.UTF_8));
+                }
+            } catch (Exception ex) {
+                if (isPermanentKeyInvalidation(ex)) {
+                    Log.w(TAG, "loadSecret_key_invalidated entry=" + entry + " err=" + ex.getClass().getSimpleName());
+                    clearSecret(context, entry);
+                    deleteSecretKey(alias);
+                    return new SecretLoadResult("corrupt", "");
+                }
+                if (isPermanentCipherCorruption(ex)) {
+                    Log.w(TAG, "loadSecret_corrupt entry=" + entry + " err=" + ex.getClass().getSimpleName());
+                    clearSecret(context, entry);
+                    return new SecretLoadResult("corrupt", "");
+                }
+                Log.w(TAG, "loadSecret_transient entry=" + entry + " attempt=" + attempt + " err=" + ex.getClass().getSimpleName());
+            }
+            if (attempt == 0) {
+                try {
+                    Thread.sleep(40L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return new SecretLoadResult("transient_error", "");
+                }
+            }
+        }
+        // Preserve stored ciphertext and key across transient keystore2 glitches (e.g. cold boot / wake).
+        return new SecretLoadResult("transient_error", "");
     }
 
     private static boolean clearSecret(Context context, String entry) {
@@ -174,80 +294,141 @@ public final class BiliAccountBridge {
 
     /**
      * Starts a non-blocking HTTP(S) GET request on a background thread so Unity's main
-     * render loop never stalls, capturing every Set-Cookie header individually.
+     * render loop never stalls, capturing every Set-Cookie header individually and
+     * bypassing Unity's libcurl CurlCookieCache (which can prepend a guest sid Cookie header).
      */
     public static long startHttpGet(String urlStr, String cookieHeader, String userAgent, String referer) {
-        pruneExpiredPendingResults();
-        final long reqId = NEXT_REQ_ID.getAndIncrement();
-        HTTP_POOL.execute(() -> {
-            if (CANCELLED_REQS.remove(reqId) != null) {
-                return;
-            }
-            String resultJson = executeHttpGet(urlStr, cookieHeader, userAgent, referer);
-            if (CANCELLED_REQS.remove(reqId) != null) {
-                return;
-            }
-            PENDING_RESULTS.put(reqId, new PendingEntry(resultJson, System.currentTimeMillis()));
-        });
-        return reqId;
+        return startHttpRequest("GET", urlStr, cookieHeader, userAgent, referer, "", "", false, READ_TIMEOUT_MS);
     }
 
     /**
-     * Polls and removes the completed result for a prior startHttpGet call.
+     * Unified non-blocking HTTP(S) request (GET/POST/HEAD, text or binary) for all on-device
+     * Bilibili API / subtitle / danmaku / short-link calls on Android.
+     * Bypasses UnityWebRequest's libcurl CurlCookieCache and writes a single Cookie header
+     * (assumes no global java.net.CookieHandler is installed; logs once if one is detected).
+     */
+    public static long startHttpRequest(
+            String method,
+            String urlStr,
+            String cookieHeader,
+            String userAgent,
+            String referer,
+            String origin,
+            String formBody,
+            boolean binaryResponse,
+            int timeoutMs) {
+        pruneExpiredRequests();
+        final long reqId = NEXT_REQ_ID.getAndIncrement();
+        final RequestState state = new RequestState(System.currentTimeMillis());
+        REQUESTS.put(reqId, state);
+        try {
+            state.future = HTTP_POOL.submit(() -> {
+                if (state.cancelled.get()) {
+                    REQUESTS.remove(reqId, state);
+                    return;
+                }
+                String resultJson = executeHttpRequest(
+                        state, method, urlStr, cookieHeader, userAgent, referer, origin, formBody, binaryResponse, timeoutMs);
+                synchronized (state) {
+                    if (state.cancelled.get()) {
+                        REQUESTS.remove(reqId, state);
+                        return;
+                    }
+                    state.resultJson = resultJson;
+                    state.done = true;
+                }
+            });
+            return reqId;
+        } catch (RejectedExecutionException ex) {
+            REQUESTS.remove(reqId, state);
+            Log.w(TAG, "http_queue_full");
+            return 0L;
+        }
+    }
+
+    /**
+     * Polls and removes the completed result for a prior startHttpGet/startHttpRequest call.
      * Always returns "" (never null) while still in flight so Unity JNI CallStatic<string> is safe.
      */
     public static String pollHttpGetResult(long reqId) {
-        PendingEntry entry = PENDING_RESULTS.remove(reqId);
-        return entry != null && entry.json != null ? entry.json : "";
+        RequestState state = REQUESTS.get(reqId);
+        if (state == null) {
+            return "";
+        }
+        synchronized (state) {
+            if (!state.done || state.cancelled.get()) {
+                return "";
+            }
+            REQUESTS.remove(reqId, state);
+            String res = state.resultJson;
+            state.resultJson = null;
+            return res != null ? res : "";
+        }
     }
 
-    /** Discards any completed or in-flight result so secrets are never retained after timeout/cancel. */
+    /** Atomically cancels queued or in-flight requests and discards any completed result. */
     public static void cancelHttpGet(long reqId) {
         if (reqId <= 0) return;
+        RequestState state = REQUESTS.remove(reqId);
+        if (state == null) return;
+        HttpURLConnection connToClose;
+        Future<?> futToCancel;
+        synchronized (state) {
+            state.cancelled.set(true);
+            state.resultJson = null;
+            connToClose = state.activeConn;
+            state.activeConn = null;
+            futToCancel = state.future;
+        }
+        if (futToCancel != null) {
+            futToCancel.cancel(true);
+        }
+        if (connToClose != null) {
+            try {
+                connToClose.disconnect();
+            } catch (Exception ignored) { }
+        }
+    }
+
+    private static void pruneExpiredRequests() {
         long now = System.currentTimeMillis();
-        PENDING_RESULTS.remove(reqId);
-        CANCELLED_REQS.put(reqId, now);
-        pruneCancelledReqs(now);
-    }
-
-    private static void pruneExpiredPendingResults() {
-        long now = System.currentTimeMillis();
-        for (Map.Entry<Long, PendingEntry> entry : PENDING_RESULTS.entrySet()) {
-            PendingEntry val = entry.getValue();
-            if (val == null || (now - val.createdAtMs) > RESULT_TTL_MS) {
-                PENDING_RESULTS.remove(entry.getKey());
+        for (Map.Entry<Long, RequestState> entry : REQUESTS.entrySet()) {
+            RequestState st = entry.getValue();
+            if (st == null || (now - st.createdAtMs) > RESULT_TTL_MS) {
+                cancelHttpGet(entry.getKey());
             }
-        }
-        pruneCancelledReqs(now);
-    }
-
-    private static void pruneCancelledReqs(long now) {
-        for (Map.Entry<Long, Long> entry : CANCELLED_REQS.entrySet()) {
-            Long ts = entry.getValue();
-            if (ts == null || (now - ts) > RESULT_TTL_MS) {
-                CANCELLED_REQS.remove(entry.getKey());
-            }
-        }
-        // If still over cap after TTL pruning, evict only the oldest entries instead of clearing recent cancellations.
-        while (CANCELLED_REQS.size() > 64) {
-            Long oldestKey = null;
-            long oldestTs = Long.MAX_VALUE;
-            for (Map.Entry<Long, Long> entry : CANCELLED_REQS.entrySet()) {
-                long ts = entry.getValue() != null ? entry.getValue() : 0L;
-                if (oldestKey == null || ts < oldestTs || (ts == oldestTs && entry.getKey() < oldestKey)) {
-                    oldestTs = ts;
-                    oldestKey = entry.getKey();
-                }
-            }
-            if (oldestKey == null) break;
-            CANCELLED_REQS.remove(oldestKey);
         }
     }
 
-    private static String executeHttpGet(String urlStr, String cookieHeader, String userAgent, String referer) {
+    private static String executeHttpRequest(
+            RequestState state,
+            String rawMethod,
+            String urlStr,
+            String cookieHeader,
+            String userAgent,
+            String referer,
+            String origin,
+            String formBody,
+            boolean binaryResponse,
+            int timeoutMs) {
         JSONObject out = new JSONObject();
         HttpURLConnection conn = null;
         try {
+            if (state.cancelled.get()) {
+                return "{\"ok\":false,\"statusCode\":0,\"error\":\"cancelled\",\"body\":\"\",\"setCookies\":[]}";
+            }
+            if (CookieHandler.getDefault() != null && WARNED_COOKIE_HANDLER.compareAndSet(false, true)) {
+                Log.w(TAG, "unexpected_global_cookie_handler class=" + CookieHandler.getDefault().getClass().getSimpleName());
+            }
+            String method = rawMethod == null ? "GET" : rawMethod.trim().toUpperCase(Locale.ROOT);
+            if (!"GET".equals(method) && !"POST".equals(method) && !"HEAD".equals(method)) {
+                out.put("ok", false);
+                out.put("statusCode", 0);
+                out.put("error", "method_not_allowed");
+                out.put("body", "");
+                out.put("setCookies", new JSONArray());
+                return out.toString();
+            }
             if (!isAllowedEndpointUrl(urlStr)) {
                 out.put("ok", false);
                 out.put("statusCode", 0);
@@ -256,11 +437,21 @@ public final class BiliAccountBridge {
                 out.put("setCookies", new JSONArray());
                 return out.toString();
             }
+            int clampedReadMs = Math.max(2000, Math.min(30000, timeoutMs > 0 ? timeoutMs : READ_TIMEOUT_MS));
+            int clampedConnectMs = Math.min(clampedReadMs, CONNECT_TIMEOUT_MS);
+
             URL url = new URL(urlStr);
             conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
+            synchronized (state) {
+                if (state.cancelled.get()) {
+                    conn.disconnect();
+                    return "{\"ok\":false,\"statusCode\":0,\"error\":\"cancelled\",\"body\":\"\",\"setCookies\":[]}";
+                }
+                state.activeConn = conn;
+            }
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(clampedConnectMs);
+            conn.setReadTimeout(clampedReadMs);
             conn.setInstanceFollowRedirects(false);
             conn.setUseCaches(false);
             if (userAgent != null && !userAgent.isEmpty()) {
@@ -269,13 +460,36 @@ public final class BiliAccountBridge {
             if (referer != null && !referer.isEmpty()) {
                 conn.setRequestProperty("Referer", referer);
             }
-            if (cookieHeader != null && !cookieHeader.isEmpty()) {
+            if (origin != null && !origin.isEmpty()) {
+                conn.setRequestProperty("Origin", origin);
+            }
+            if (cookieHeader != null && !cookieHeader.isEmpty() && isAllowedCookieHost(urlStr)) {
                 conn.setRequestProperty("Cookie", cookieHeader);
+            }
+            if ("POST".equals(method)) {
+                if (state.cancelled.get()) {
+                    return "{\"ok\":false,\"statusCode\":0,\"error\":\"cancelled\",\"body\":\"\",\"setCookies\":[]}";
+                }
+                byte[] postBytes = (formBody != null ? formBody : "").getBytes(StandardCharsets.UTF_8);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+                conn.setFixedLengthStreamingMode(postBytes.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(postBytes);
+                    os.flush();
+                }
             }
 
             int status = conn.getResponseCode();
-            InputStream stream = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
-            String body = readStreamBounded(stream);
+            boolean truncated = false;
+            byte[] rawBytes = null;
+            if (!"HEAD".equals(method)) {
+                InputStream stream = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
+                int limit = binaryResponse ? MAX_BINARY_BODY_BYTES : MAX_BODY_BYTES;
+                BoundedBytes bounded = readStreamBytesBounded(stream, limit);
+                rawBytes = bounded.bytes;
+                truncated = bounded.truncated;
+            }
 
             JSONArray setCookies = new JSONArray();
             Map<String, List<String>> headers = conn.getHeaderFields();
@@ -291,9 +505,23 @@ public final class BiliAccountBridge {
                 }
             }
 
-            out.put("ok", status >= 200 && status < 300);
+            boolean ok = status >= 200 && status < 300 && !truncated;
+            out.put("ok", ok);
             out.put("statusCode", status);
-            out.put("body", body);
+            if (truncated) {
+                out.put("error", "body_too_large");
+                out.put("body", "");
+                if (binaryResponse) {
+                    out.put("bodyBase64", "");
+                }
+            } else if (binaryResponse) {
+                out.put("body", "");
+                out.put("bodyBase64", rawBytes != null && rawBytes.length > 0
+                        ? Base64.encodeToString(rawBytes, Base64.NO_WRAP) : "");
+            } else {
+                out.put("body", rawBytes != null && rawBytes.length > 0
+                        ? new String(rawBytes, StandardCharsets.UTF_8) : "");
+            }
             out.put("setCookies", setCookies);
             String location = conn.getHeaderField("Location");
             if (location != null) {
@@ -304,7 +532,7 @@ public final class BiliAccountBridge {
             try {
                 out.put("ok", false);
                 out.put("statusCode", 0);
-                out.put("error", ex.getClass().getSimpleName());
+                out.put("error", state.cancelled.get() ? "cancelled" : ex.getClass().getSimpleName());
                 out.put("body", "");
                 out.put("setCookies", new JSONArray());
                 return out.toString();
@@ -312,8 +540,15 @@ public final class BiliAccountBridge {
                 return "{\"ok\":false,\"statusCode\":0,\"error\":\"io\",\"body\":\"\",\"setCookies\":[]}";
             }
         } finally {
+            synchronized (state) {
+                if (state.activeConn == conn) {
+                    state.activeConn = null;
+                }
+            }
             if (conn != null) {
-                conn.disconnect();
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) { }
             }
         }
     }
@@ -337,6 +572,8 @@ public final class BiliAccountBridge {
             }
             return "bilibili.com".equals(host)
                     || host.endsWith(".bilibili.com")
+                    || "hdslb.com".equals(host)
+                    || host.endsWith(".hdslb.com")
                     || "b23.tv".equals(host)
                     || host.endsWith(".b23.tv")
                     || "bili2233.cn".equals(host)
@@ -346,24 +583,56 @@ public final class BiliAccountBridge {
         }
     }
 
-    private static String readStreamBounded(InputStream in) throws IOException {
+    private static boolean isAllowedCookieHost(String urlStr) {
+        if (urlStr == null || urlStr.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(urlStr.trim());
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+            if ("127.0.0.1".equals(host) || "localhost".equals(host) || "::1".equals(host)) {
+                return "http".equals(scheme) || "https".equals(scheme);
+            }
+            return "https".equals(scheme) && ("bilibili.com".equals(host) || host.endsWith(".bilibili.com"));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static final class BoundedBytes {
+        final byte[] bytes;
+        final boolean truncated;
+        BoundedBytes(byte[] bytes, boolean truncated) {
+            this.bytes = bytes;
+            this.truncated = truncated;
+        }
+    }
+
+    private static BoundedBytes readStreamBytesBounded(InputStream in, int maxBytes) throws IOException {
         if (in == null) {
-            return "";
+            return new BoundedBytes(new byte[0], false);
         }
         try (InputStream stream = in; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buf = new byte[4096];
             int total = 0;
+            boolean truncated = false;
             int read;
             while ((read = stream.read(buf)) != -1) {
-                int remaining = MAX_BODY_BYTES - total;
+                int remaining = maxBytes - total;
                 if (remaining <= 0) {
+                    truncated = true;
                     break;
                 }
                 int count = Math.min(read, remaining);
                 out.write(buf, 0, count);
                 total += count;
+                if (count < read) {
+                    truncated = true;
+                    break;
+                }
             }
-            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+            return new BoundedBytes(out.toByteArray(), truncated);
         }
     }
 
@@ -383,14 +652,8 @@ public final class BiliAccountBridge {
         synchronized (KEY_LOCK) {
             KeyStore ks = KeyStore.getInstance(KEYSTORE_PROVIDER);
             ks.load(null);
-            if (!ks.containsAlias(alias)) {
-                return null;
-            }
-            KeyStore.Entry entry = ks.getEntry(alias, null);
-            if (entry instanceof KeyStore.SecretKeyEntry) {
-                return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
-            }
-            return null;
+            Key key = ks.getKey(alias, null);
+            return (key instanceof SecretKey) ? (SecretKey) key : null;
         }
     }
 

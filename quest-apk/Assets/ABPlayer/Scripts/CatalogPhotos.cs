@@ -63,6 +63,7 @@ namespace ABPlayer
         public Transform PhotoScreenTransform => photo != null && photo.Screen ? photo.Screen.transform : null;
         internal bool IsPhotoFeedbackPeeking => photoToolbar != null && photoToolbar.IsFeedbackPeeking;
         internal Material PhotoMaterial => photo?.Material;
+        public GameObject PhotoBackdropObject => photo?.Backdrop;
         public GameObject PhotoEnvSkirtObject => photo?.EnvSkirt;
         public Material PhotoEnvSkirtMaterial => photo?.EnvSkirtMaterial;
         internal float PhotoAspect => photo != null && photo.Aspect > 0f ? photo.Aspect : 16f / 9f;
@@ -610,8 +611,7 @@ namespace ABPlayer
             bool showBackdrop = !seated && !virtualEnv && featherEnabled &&
                 !photoFloatingSuppressed &&
                 photo.Screen.activeSelf && photo.Mono != null &&
-                photo.Backdrop && photo.BackdropMaterial &&
-                (rawImm > 0.002f || outward > 0.5f);
+                photo.Backdrop && photo.BackdropMaterial;
             if (photo.Backdrop)
             {
                 bool becameVisible = !photo.Backdrop.activeSelf && showBackdrop;

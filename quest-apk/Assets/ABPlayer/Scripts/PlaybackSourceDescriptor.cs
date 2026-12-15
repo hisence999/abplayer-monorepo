@@ -74,6 +74,7 @@ namespace ABPlayer
         public float Fps;
         public bool Available = true;
         public bool RequiresLogin;
+        public bool RequiresVip;
     }
 
     [Serializable]
@@ -176,6 +177,8 @@ namespace ABPlayer
         public int AvmFileId;
         public string Title = "";
         public string Author = "";
+        public long AuthorMid;
+        public string AuthorAvatarUrl = "";
         public string CoverUrl = "";
         public string ViewType = "";
         public string StereoMode = "";
@@ -364,6 +367,59 @@ namespace ABPlayer
             var sb = new StringBuilder(16);
             for (int i = 0; i < 8; i++) sb.Append(bytes[i].ToString("x2"));
             return sb.ToString();
+        }
+
+        public readonly struct LoadControlProfile
+        {
+            public readonly int MinBufferMs;
+            public readonly int MaxBufferMs;
+            public readonly int PlaybackBufferMs;
+            public readonly int RebufferMs;
+            public readonly int TargetBufferBytes;
+            public readonly bool PrioritizeTimeOverSize;
+
+            public LoadControlProfile(int minMs, int maxMs, int playMs, int rebufferMs, int targetBytes, bool prioritizeTime)
+            {
+                MinBufferMs = minMs;
+                MaxBufferMs = maxMs;
+                PlaybackBufferMs = playMs;
+                RebufferMs = rebufferMs;
+                TargetBufferBytes = targetBytes;
+                PrioritizeTimeOverSize = prioritizeTime;
+            }
+        }
+
+        public static bool IsLocalNetworkUrl(string rawUrl)
+        {
+            if (string.IsNullOrWhiteSpace(rawUrl)) return false;
+            if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri)) return false;
+            if (string.Equals(uri.Scheme, "file", StringComparison.OrdinalIgnoreCase)) return true;
+            string host = (uri.Host ?? "").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(host)) return false;
+            if (host == "localhost" || host == "::1" || host.EndsWith(".local", StringComparison.Ordinal) ||
+                host.StartsWith("127.", StringComparison.Ordinal) ||
+                host.StartsWith("10.", StringComparison.Ordinal) ||
+                host.StartsWith("192.168.", StringComparison.Ordinal))
+                return true;
+            if (host.StartsWith("172.", StringComparison.Ordinal))
+            {
+                string[] parts = host.Split('.');
+                if (parts.Length == 4 && int.TryParse(parts[1], out int second) && second >= 16 && second <= 31)
+                    return true;
+            }
+            return false;
+        }
+
+        // Mirrors PlayerAPI.java buildLoadControl so dynamic high-bitrate buffer tiers stay verified cross-platform.
+        public static LoadControlProfile ComputeLoadControlProfile(string source, string primaryUrl, long bandwidthBps)
+        {
+            long bw = Math.Max(0L, bandwidthBps);
+            bool isLocal = string.Equals(source, "local", StringComparison.OrdinalIgnoreCase) || IsLocalNetworkUrl(primaryUrl);
+            if (bw >= 25_000_000L || (isLocal && bw >= 18_000_000L))
+                return new LoadControlProfile(8000, 25000, 1200, 3000, 96 * 1024 * 1024, false);
+            if (isLocal || bw >= 10_000_000L)
+                return new LoadControlProfile(5000, 18000, 1000, 2500, 64 * 1024 * 1024, false);
+            return new LoadControlProfile(2500, 10000, 800, 2000, -1, true);
         }
     }
 

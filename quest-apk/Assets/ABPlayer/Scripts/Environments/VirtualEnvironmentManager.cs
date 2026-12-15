@@ -41,6 +41,7 @@ namespace ABPlayer
         EnvironmentScreenHole screenHole;
         VirtualEnvironmentTransition transition;
         VirtualEnvironmentGlassCapture glassCapture;
+        bool glassSuppressedForWindows;
 
         MyVulkanSurfacePlugin player;
         PassThroughRelight passthroughRelight;
@@ -78,9 +79,14 @@ namespace ABPlayer
             replacingScreen = active;
             if (Relighted.Instance) Relighted.Instance.ApplyFlatVideoVisualAlpha();
         }
+        internal static bool RoomWindowsRequested => IsVirtualEnvironmentEffectivelyVisible &&
+            instance.activeDescriptor.usesRoomWindows;
+        internal static bool RoomWindowsVisible => RoomWindowsRequested &&
+            (instance.activeAdapter is not PelagicAdapter sea || sea.WindowsVisible);
         internal static bool KeepPassthroughVisible => instance && !instance.hiddenForPano &&
-            ((instance.transition && instance.transition.NeedsPassthrough) ||
-             (instance.targetDescriptor && instance.targetDescriptor.isPassthrough));
+            (RoomWindowsVisible || (instance.transition && instance.transition.NeedsPassthrough) ||
+             (instance.targetDescriptor && (instance.targetDescriptor.isPassthrough ||
+                (instance.targetDescriptor != instance.activeDescriptor && instance.targetDescriptor.usesRoomWindows))));
         public bool FilmLinkEnabled => filmLinkEnabled;
         public bool IsHiddenForPano => hiddenForPano;
         public GameObject ActiveEnvironmentInstance => activeEnvironmentInstance;
@@ -140,7 +146,7 @@ namespace ABPlayer
             out int version)
         {
             if (instance != null &&
-                IsVirtualEnvironmentEffectivelyVisible &&
+                IsVirtualEnvironmentEffectivelyVisible && !RoomWindowsVisible &&
                 instance.glassCapture)
             {
                 instance.lastGlassConsumerFrame = Time.frameCount;
@@ -320,7 +326,7 @@ namespace ABPlayer
                 return false;
             }
 
-            if (!next.isPassthrough && !activeDescriptor.isPassthrough &&
+            if (!next.isPassthrough && !activeDescriptor.isPassthrough && !activeDescriptor.usesRoomWindows &&
                 !transition.PrepareSource(glassCapture, ResolveEyePosition())) return true;
 
             RequestPrefab(null);
@@ -403,7 +409,7 @@ namespace ABPlayer
         {
             if (!activeEnvironmentInstance) return;
             PositionEnvironmentUnderViewer(activeEnvironmentInstance.transform, useViewerForward: true);
-            if (glassCapture && IsVirtualEnvironmentEffectivelyVisible && activeDescriptor)
+            if (glassCapture && IsVirtualEnvironmentEffectivelyVisible && !RoomWindowsVisible && activeDescriptor)
                 glassCapture.BeginRefresh(ResolveEyePosition());
         }
 
@@ -472,8 +478,11 @@ namespace ABPlayer
             else
                 SpatialAudioBridge.ClearEnvironmentReverb();
 
-            if (!hiddenForPano && glassCapture)
+            glassSuppressedForWindows = RoomWindowsVisible;
+            if (!hiddenForPano && glassCapture && !glassSuppressedForWindows)
                 glassCapture.BeginEnvironmentCapture(ResolveEyePosition());
+            else if (glassCapture && glassSuppressedForWindows)
+                glassCapture.ReleaseRenderTextures();
         }
 
         void UnloadActiveInstance()
@@ -517,7 +526,7 @@ namespace ABPlayer
                     filmSampler?.ReleaseMirror();
                     glassCapture?.ReleaseRenderTextures();
                 }
-                else if (IsVirtualEnvironmentEffectivelyVisible && glassCapture && activeDescriptor)
+                else if (IsVirtualEnvironmentEffectivelyVisible && !RoomWindowsVisible && glassCapture && activeDescriptor)
                 {
                     glassCapture.BeginEnvironmentCapture(ResolveEyePosition());
                 }
@@ -608,7 +617,15 @@ namespace ABPlayer
             if (activeAdapter)
                 activeAdapter.OnEnvironmentFrame(in frame);
 
-            if (glassCapture && !captureBusy)
+            // A delayed room scan can swap the dome and passthrough without an environment change.
+            bool showingWindows = RoomWindowsVisible;
+            if (glassCapture && showingWindows != glassSuppressedForWindows)
+            {
+                glassSuppressedForWindows = showingWindows;
+                if (showingWindows) glassCapture.ReleaseRenderTextures();
+                else glassCapture.BeginEnvironmentCapture(ResolveEyePosition());
+            }
+            if (glassCapture && !captureBusy && !showingWindows)
             {
                 var fixedRoom = activeAdapter as FixedVenueAdapter;
                 if (fixedRoom && IsTransitioning) return;

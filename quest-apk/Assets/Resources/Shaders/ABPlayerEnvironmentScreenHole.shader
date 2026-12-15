@@ -11,6 +11,8 @@ Shader "Hidden/ABPlayer/EnvironmentScreenHole"
         _FilteredSmooth32Tex ("Filtered Smooth 32 Tex", 2D) = "black" {}
         _GlowStrength ("Ambient Halo Strength", Range(0, 2)) = 0.18
         _GlowReach ("Ambient Halo Reach", Range(0.05, 0.85)) = 0.38
+        [HideInInspector] _PortalMask ("Portal Stencil Mask", Float) = 0
+        [HideInInspector] _PortalComp ("Portal Stencil Comp", Float) = 8
     }
     SubShader
     {
@@ -148,6 +150,7 @@ Shader "Hidden/ABPlayer/EnvironmentScreenHole"
         {
             Blend One OneMinusSrcAlpha
             ColorMask RGB
+            Stencil { Ref 64 ReadMask [_PortalMask] WriteMask 0 Comp [_PortalComp] }
 
             CGPROGRAM
             #pragma vertex vert
@@ -205,6 +208,7 @@ Shader "Hidden/ABPlayer/EnvironmentScreenHole"
         {
             Blend One One
             ColorMask RGB
+            Stencil { Ref 64 ReadMask [_PortalMask] WriteMask 0 Comp [_PortalComp] }
 
             CGPROGRAM
             #pragma vertex vert

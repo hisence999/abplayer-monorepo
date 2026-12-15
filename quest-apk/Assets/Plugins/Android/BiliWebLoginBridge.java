@@ -397,13 +397,13 @@ public final class BiliWebLoginBridge {
             collectCookiesInto(jar, REDIRECT_AUTH_COOKIES.get());
 
             String sess = jar.get("SESSDATA");
-            String uid = jar.get("DedeUserID");
-            if (sess == null || sess.isEmpty() || uid == null || uid.isEmpty()) {
+            if (sess == null || sess.isEmpty()) {
                 PARTIAL_AUTH_FIRST_SEEN_MS.set(0L);
                 return "";
             }
+            String uid = jar.get("DedeUserID");
             String csrf = jar.get("bili_jct");
-            if (csrf == null || csrf.isEmpty()) {
+            if (uid == null || uid.isEmpty() || csrf == null || csrf.isEmpty()) {
                 long now = SystemClock.uptimeMillis();
                 long first = PARTIAL_AUTH_FIRST_SEEN_MS.get();
                 if (first == 0L) {
@@ -444,15 +444,17 @@ public final class BiliWebLoginBridge {
         if (uri == null || uri.getEncodedQuery() == null) return;
         try {
             String sess = uri.getQueryParameter("SESSDATA");
-            String uid = uri.getQueryParameter("DedeUserID");
-            if (sess == null || sess.isEmpty() || uid == null || uid.isEmpty()) {
+            if (sess == null || sess.isEmpty()) {
                 return;
             }
             // RFC 6265 / Bilibili SESSDATA requires commas to remain percent-encoded (%2C).
             String normalizedSess = sess.replace(",", "%2C");
             StringBuilder sb = new StringBuilder();
             sb.append("SESSDATA=").append(normalizedSess);
-            sb.append("; DedeUserID=").append(uid.trim());
+            String uid = uri.getQueryParameter("DedeUserID");
+            if (uid != null && !uid.trim().isEmpty()) {
+                sb.append("; DedeUserID=").append(uid.trim());
+            }
             String[] extraKeys = {"bili_jct", "DedeUserID__ckMd5", "sid"};
             for (String key : extraKeys) {
                 String val = uri.getQueryParameter(key);

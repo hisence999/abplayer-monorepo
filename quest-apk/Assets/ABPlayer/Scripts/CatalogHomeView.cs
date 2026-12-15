@@ -21,6 +21,8 @@ namespace ABPlayer
         bool IsGroupTab => Source=="local" && (State.Tab=="actresses" || (State.Tab=="collections" && string.IsNullOrEmpty(State.Collection)));
         public bool IsAvmGrid => Source=="local" && !InTasks && !IsGroupTab;
         public bool InPcFolders => Source == AvmFolderBrowser.Tab && !InTasks;
+        public bool InUploaderSpace => !InTasks && Source == "bilibili" && State.Tab == "uploader" && State.UploaderMid > 0;
+        public long ActiveUploaderMid => InUploaderSpace ? State.UploaderMid : 0L;
         bool InPhotos => InPcFolders && State.Tab == AvmFolderBrowser.Photos;
         bool InPcRecent => InPcFolders && State.Tab == AvmFolderBrowser.Recent;
         bool UsesAvm => Source == "local" || Source == AvmFolderBrowser.Tab;
@@ -60,6 +62,11 @@ namespace ABPlayer
         int lastBiliAuthVersion = -1;
         bool lastBiliLoggedIn;
         long lastBiliMid;
+        string uploaderReturnTab = "recommend";
+        float uploaderReturnOffset;
+        int uploaderResolveVersion;
+        RawImage uploaderHeaderAvatar;
+        TMP_Text uploaderHeaderTitle;
         IDisposable viewSubscription;
         bool visible, ready, rebuildOnReturn, pendingAutoStartShortRandom;
         int pendingSource;
@@ -151,7 +158,23 @@ namespace ABPlayer
             else rail.Tick();
             if(toastBox.gameObject.activeSelf && Time.unscaledTime>toastUntil) toastBox.gameObject.SetActive(false);
         }
-        void EnsureState() { string key=Source+"/"+tabs[Source]; if(!states.ContainsKey(key)) states[key]=new CatalogBrowseState { Tab=tabs[Source] }; }
+        void EnsureState()
+        {
+            string tabKey = tabs[Source];
+            string key = Source + "/" + tabKey;
+            if (!states.ContainsKey(key))
+            {
+                bool isUploader = Source == "bilibili" && tabKey.StartsWith("uploader:", StringComparison.Ordinal);
+                long upMid = 0L;
+                if (isUploader)
+                    long.TryParse(tabKey.Substring("uploader:".Length), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out upMid);
+                states[key] = new CatalogBrowseState
+                {
+                    Tab = isUploader ? "uploader" : tabKey,
+                    UploaderMid = upMid
+                };
+            }
+        }
         void Remember()
         {
             CloseSearchSuggestions();
@@ -183,6 +206,11 @@ namespace ABPlayer
         }
         public void Navigate(string route)
         {
+            if (visible && route == "bilibili" && InUploaderSpace)
+            {
+                ExitUploaderSpace();
+                return;
+            }
             pendingAutoStartShortRandom = false;
             Remember();
             var vm=PlayerApp.GetViewModel();
@@ -518,7 +546,7 @@ namespace ABPlayer
                 InPcRecent ? "暂无 PC 文件夹最近播放记录\n在「视频查看」中播放 PC 视频后会自动记录在这里" :
                 InPcFolders ? State.Folders.EmptyMessage :
                 hasMorePages ? "前几页暂无匹配内容" :
-                State.Tab=="favorites" ? "头显本地收藏为空" : State.Tab=="favorite" ? "当前 B站账号收藏夹为空" : State.Tab=="history" ? "暂无观看历史" : State.Tab=="toview" ? "稍后再看为空" : IsCacheTab ? "暂无可用缓存" : "没有匹配内容";
+                State.Tab=="favorites" ? "头显本地收藏为空" : State.Tab=="favorite" ? "当前 B站账号收藏夹为空" : State.Tab=="history" ? "暂无观看历史" : State.Tab=="toview" ? "稍后再看为空" : State.Tab=="uploader" ? "该 UP主暂无公开投稿" : IsCacheTab ? "暂无可用缓存" : "没有匹配内容";
             if(retryButton)
             {
                 bool showRetry=empty && !State.Loading && !string.IsNullOrEmpty(State.Message);
@@ -602,6 +630,10 @@ namespace ABPlayer
                         Clear(header);
                         BuildToolbar();
                     }
+                    if (source == "bilibili" && category == "uploader")
+                    {
+                        UpdateUploaderToolbarHeader();
+                    }
                     if (source == AvmFolderBrowser.Tab)
                     {
                         Clear(header);
@@ -636,6 +668,155 @@ namespace ABPlayer
                 if(state.Selected("flags","favorite")) state.Invalidate();
             if(visible && Source=="local" && !State.Loaded && !State.Loading) Fetch(false);
         }
+        public void OpenBilibiliUploader(CatalogMedia media)
+        {
+            if (media == null || media.Group != null ||
+                !string.Equals(media.Source, "bilibili", StringComparison.OrdinalIgnoreCase))
+                return;
+            CloseSearchSuggestions();
+            if (media.AuthorMid > 0)
+            {
+                OpenBilibiliUploader(media.AuthorMid, BilibiliClient.CleanAuthorDisplayName(media.Author), media.Avatar);
+                return;
+            }
+            if (BilibiliClient.IsPgcUri(media.Uri))
+            {
+                Feedback("番剧/影视内容无 UP主投稿主页");
+                return;
+            }
+            int resolveVer = ++uploaderResolveVersion;
+            if (visible) Feedback("正在获取 UP主信息…");
+            StartCoroutine(ResolveAndOpenUploader(media, resolveVer));
+        }
+
+        IEnumerator ResolveAndOpenUploader(CatalogMedia media, int resolveVer)
+        {
+            long mid = 0L;
+            string name = "", avatar = "", err = "";
+            yield return Repository.Bilibili.ResolveAuthorIdentity(media, (m, n, a, e) => { mid = m; name = n; avatar = a; err = e; });
+            if (resolveVer != uploaderResolveVersion) yield break;
+            if (mid <= 0)
+            {
+                Feedback(string.IsNullOrEmpty(err) ? "无法识别该视频的 UP主信息" : err);
+                yield break;
+            }
+            OpenBilibiliUploader(mid, name, avatar);
+        }
+
+        public void OpenBilibiliUploader(long mid, string authorName, string avatarUrl)
+        {
+            if (mid <= 0) return;
+            uploaderResolveVersion++;
+            pendingAutoStartShortRandom = false;
+
+            if (!InUploaderSpace)
+            {
+                if (Source == "bilibili" && !InTasks &&
+                    tabs.TryGetValue("bilibili", out var curTab) && !string.IsNullOrEmpty(curTab) &&
+                    !curTab.StartsWith("uploader:", StringComparison.Ordinal))
+                {
+                    uploaderReturnTab = curTab;
+                    uploaderReturnOffset = visible && Grid ? Offset : (states.TryGetValue("bilibili/" + curTab, out var ps) ? ps.Offset : 0f);
+                }
+                else if (tabs.TryGetValue("bilibili", out var savedBiliTab) && !string.IsNullOrEmpty(savedBiliTab) &&
+                         !savedBiliTab.StartsWith("uploader:", StringComparison.Ordinal))
+                {
+                    uploaderReturnTab = savedBiliTab;
+                    uploaderReturnOffset = states.TryGetValue("bilibili/" + savedBiliTab, out var ps) ? ps.Offset : 0f;
+                }
+                else
+                {
+                    uploaderReturnTab = "recommend";
+                    uploaderReturnOffset = 0f;
+                }
+            }
+
+            Remember();
+            InTasks = false;
+            Source = "bilibili";
+            string tabKey = "uploader:" + mid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            tabs["bilibili"] = tabKey;
+            EnsureState();
+            var upState = State;
+            upState.Tab = "uploader";
+            upState.UploaderMid = mid;
+            if (string.IsNullOrEmpty(upState.UploaderOrder))
+                upState.UploaderOrder = "pubdate";
+            string cleanName = BilibiliClient.CleanAuthorDisplayName(authorName);
+            if (!string.IsNullOrEmpty(cleanName) && string.IsNullOrEmpty(upState.UploaderName))
+                upState.UploaderName = cleanName;
+            if (!string.IsNullOrEmpty(avatarUrl) && string.IsNullOrEmpty(upState.UploaderAvatar))
+                upState.UploaderAvatar = avatarUrl;
+
+            var vm = PlayerApp.GetViewModel();
+            if (vm != null && vm.CurrentView.Value?.ViewType != ViewModel.PlayerViewType.Search)
+            {
+                rebuildOnReturn = true;
+                if (vm.CurrentView.Value?.IsFeedStream == true)
+                {
+                    vm.NavigateBack();
+                    if (vm.CurrentView.Value?.ViewType != ViewModel.PlayerViewType.Search)
+                        vm.SwitchToSearchView();
+                }
+                else
+                {
+                    vm.SwitchToSearchView();
+                }
+            }
+            else
+            {
+                Show();
+            }
+
+            StartCoroutine(FetchUploaderCardForState(upState));
+        }
+
+        IEnumerator FetchUploaderCardForState(CatalogBrowseState upState)
+        {
+            if (upState == null || upState.UploaderMid <= 0) yield break;
+            long mid = upState.UploaderMid;
+            BilibiliUploaderCard card = null;
+            yield return Repository.Bilibili.FetchUploaderCard(mid, c => card = c);
+            if (card == null || upState.UploaderMid != mid) yield break;
+
+            if (!string.IsNullOrEmpty(card.Name))
+                upState.UploaderName = card.Name;
+            if (!string.IsNullOrEmpty(card.Avatar))
+            {
+                upState.UploaderAvatar = card.Avatar;
+                for (int i = 0; i < upState.Items.Count; i++)
+                {
+                    if (upState.Items[i] != null && upState.Items[i].AuthorMid == mid)
+                        upState.Items[i].Avatar = card.Avatar;
+                }
+            }
+            if (card.ArchiveCount >= 0)
+                upState.UploaderArchiveCount = card.ArchiveCount;
+
+            if (visible && InUploaderSpace && State == upState)
+            {
+                UpdateUploaderToolbarHeader();
+                foreach (var c in VisibleCards)
+                    if (c && c.Media != null && c.Media.AuthorMid == mid)
+                        Network.BindCover(c.Avatar, upState.UploaderAvatar, Style.cardTemplate.Avatar.texture as Texture2D);
+            }
+        }
+
+        public void ExitUploaderSpace()
+        {
+            if (!InUploaderSpace) return;
+            uploaderResolveVersion++;
+            Remember();
+            string targetTab = string.IsNullOrEmpty(uploaderReturnTab) ||
+                               uploaderReturnTab.StartsWith("uploader:", StringComparison.Ordinal)
+                ? "recommend"
+                : uploaderReturnTab;
+            tabs["bilibili"] = targetTab;
+            EnsureState();
+            State.Offset = uploaderReturnOffset;
+            Show();
+        }
+
         public void Open(CatalogMedia media)
         {
             CloseSearchSuggestions();
@@ -748,6 +929,11 @@ namespace ABPlayer
             {
                 State.Collection="";
                 Reload();
+                return true;
+            }
+            if (visible && InUploaderSpace)
+            {
+                ExitUploaderSpace();
                 return true;
             }
             if(visible && InTasks)

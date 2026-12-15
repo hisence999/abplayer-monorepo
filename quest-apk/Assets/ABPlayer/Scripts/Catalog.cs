@@ -232,7 +232,22 @@ namespace ABPlayer
 
         public sealed class AvmPlayback
         {
-            public sealed class Part { public int Id; public string Url; public string Filename; public string ScrubUrl; }
+            public sealed class Part
+            {
+                public int Id;
+                public string Url;
+                public string Filename;
+                public string ScrubUrl;
+                public string PreviewUrl;
+                public string CompatStatusUrl;
+                public bool CompatReady;
+                public double DurationSeconds;
+                public string MimeType;
+                public string CompatMode;
+                public string CompatReason;
+                public bool IsHdr;
+                public long BitrateBps;
+            }
             public readonly List<Part> Parts = new List<Part>();
             public string StateUrl;
             public string VersionKey;
@@ -298,7 +313,16 @@ namespace ABPlayer
                         {
                             Id = (int?)item["file_id"] ?? (int?)item["id"] ?? 0,
                             Url = MediaUrl(avmOrigin, (string)item["media_path"]),
-                            Filename = (string)item["filename"] ?? ""
+                            Filename = (string)item["filename"] ?? "",
+                            PreviewUrl = MediaUrl(avmOrigin, (string)item["preview_path"]),
+                            CompatStatusUrl = MediaUrl(avmOrigin, (string)item["compat_status_path"]),
+                            CompatReady = CatalogMedia.Flag(item["compat_ready"]),
+                            DurationSeconds = Math.Max(0d, (double?)item["duration"] ?? 0d),
+                            MimeType = (string)item["mime_type"] ?? "",
+                            CompatMode = (string)item["compat_mode"] ?? "",
+                            CompatReason = (string)item["compat_reason"] ?? "",
+                            IsHdr = CatalogMedia.Flag(item["hdr"]),
+                            BitrateBps = Math.Max(0L, (long?)item["bitrate_bps"] ?? 0L)
                         });
                 }
                 if (plan.Parts.Count == 0)
@@ -306,15 +330,30 @@ namespace ABPlayer
                     {
                         Id = (int?)json["file_id"] ?? 0,
                         Url = MediaUrl(avmOrigin, (string)json["media_path"]),
-                        Filename = plan.Filename
+                        Filename = plan.Filename,
+                        PreviewUrl = MediaUrl(avmOrigin, (string)json["preview_path"]),
+                        CompatStatusUrl = MediaUrl(avmOrigin, (string)json["compat_status_path"]),
+                        CompatReady = CatalogMedia.Flag(json["compat_ready"]),
+                        DurationSeconds = Math.Max(0d, (double?)json["duration"] ?? 0d),
+                        MimeType = (string)json["mime_type"] ?? "",
+                        CompatMode = (string)json["compat_mode"] ?? "",
+                        CompatReason = (string)json["compat_reason"] ?? "",
+                        IsHdr = CatalogMedia.Flag(json["hdr"]),
+                        BitrateBps = Math.Max(0L, (long?)json["bitrate_bps"] ?? 0L)
                     });
                 if (CatalogMedia.Flag(json["scrub_preview"]) && Uri.TryCreate(avmOrigin, UriKind.Absolute, out var origin))
                     foreach (var part in plan.Parts)
-                        if (Uri.TryCreate(part.Url, UriKind.Absolute, out var media) &&
+                    {
+                        string candidate = !string.IsNullOrWhiteSpace(part.PreviewUrl)
+                            ? part.PreviewUrl
+                            : BuildCompatSafePreviewUrl(part.Url);
+                        if (Uri.TryCreate(candidate, UriKind.Absolute, out var media) &&
                             ConnectionSettingsStore.SameMediaOrigin(origin, media) &&
                             media.AbsolutePath.StartsWith("/api/quest/media/", StringComparison.Ordinal) &&
+                            media.AbsolutePath.EndsWith("/preview.jpg", StringComparison.Ordinal) &&
                             media.Query.Length == 0 && media.Fragment.Length == 0)
-                            part.ScrubUrl = part.Url + "/preview.jpg";
+                            part.ScrubUrl = candidate;
+                    }
                 plan.Index = (int?)json["start_index"] ?? 0;
                 if (!string.IsNullOrEmpty(feed.catalogMedia?.LibraryId) && feed.catalogMedia.LibraryId != plan.LibraryId)
                     plan.Error = pcFile ? "电脑连接已切换，请刷新 PC 文件夹再播放" : "AVM 片匣已切换，请刷新后再播放";
@@ -358,6 +397,31 @@ namespace ABPlayer
             }
 
             done(plan ?? new AvmPlayback { Error = pcFile ? "PC 文件夹播放请求失败" : "AVM 片匣播放请求失败" });
+        }
+
+        public IEnumerator ReadAvmCompatStatus(string statusUrl, Action<JObject, bool> done)
+        {
+            if (string.IsNullOrWhiteSpace(statusUrl) ||
+                !Uri.TryCreate(avmOrigin, UriKind.Absolute, out var origin) ||
+                !Uri.TryCreate(statusUrl, UriKind.Absolute, out var target) ||
+                !ConnectionSettingsStore.SameMediaOrigin(origin, target) ||
+                !target.AbsolutePath.StartsWith("/api/quest/media/", StringComparison.Ordinal) ||
+                !target.AbsolutePath.EndsWith("/compat/status", StringComparison.Ordinal))
+            {
+                done?.Invoke(null, false);
+                yield break;
+            }
+            yield return ReadJson(avmOrigin, target.AbsolutePath, true, null, (json, ok) => done?.Invoke(json, ok));
+        }
+
+        public static string BuildCompatSafePreviewUrl(string partUrl)
+        {
+            if (string.IsNullOrWhiteSpace(partUrl)) return "";
+            const string compatSuffix = "/compat/index.m3u8";
+            string baseUrl = partUrl.EndsWith(compatSuffix, StringComparison.Ordinal)
+                ? partUrl.Substring(0, partUrl.Length - compatSuffix.Length)
+                : partUrl;
+            return baseUrl + "/preview.jpg";
         }
 
         public void SavePlayback(AvmPlayback plan, double position, double duration, double watched, bool ended, bool finished)

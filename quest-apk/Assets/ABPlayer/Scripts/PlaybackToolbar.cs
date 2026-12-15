@@ -24,6 +24,8 @@ namespace ABPlayer
         readonly PlaybackDanmakuPopup danmakuPopup;
         readonly PlaybackPartsPopup partsPopup;
         readonly Button depthButton, upgradePcButton, formatButton, toneButton, subtitleButton, danmakuButton, favorite, partButton;
+        readonly Button creatorAvatarButton, creatorNameButton;
+        readonly Image creatorNameHitSurface;
         readonly ButtonHoverColorEffect depthHover, upgradePcHover, formatHover, toneHover, subtitleHover, danmakuHover, partHover;
         readonly RawImage depthIcon, toneIcon, subtitleIcon, formatChevron;
         readonly Image depthRing, upgradePcSurface, toneActiveDot, subtitleActiveDot, danmakuActiveDot, modeSurface, favoriteIcon, seekLock;
@@ -128,6 +130,9 @@ namespace ABPlayer
             avatar.localScale = Vector3.one;
             Box(avatar, 74, 10, 38, 38);
             view.TopBarCreatorAvatar.raycastTarget = false;
+            creatorAvatarButton = AttachButton(avatar, view.TopBarCreatorAvatar);
+            creatorAvatarButton.onClick.AddListener(OnCreatorClicked);
+            avatar.gameObject.AddComponent<CatalogHover>().Change = OnCreatorHoverChanged;
             var titleMask = (RectTransform)view.TopBarTittle.transform.parent;
             titleMaskRect = titleMask;
             titleMask.SetParent(transport, false);
@@ -153,6 +158,10 @@ namespace ABPlayer
             var authorLine = Rect(transport, "Author line");
             authorLineRect = authorLine;
             InfoLine(authorLine, titleStart, 35, initialTitleRight, 22);
+            creatorNameHitSurface = Surface(authorLine, Color.clear, false, null);
+            creatorNameButton = AttachButton(authorLine, creatorNameHitSurface);
+            creatorNameButton.onClick.AddListener(OnCreatorClicked);
+            authorLine.gameObject.AddComponent<CatalogHover>().Change = OnCreatorHoverChanged;
             view.TopBarCreatorName = (TextMeshProUGUI)PanelText(authorLine, "CreatorName", "", style.playerCaptionSize, style.muted);
             Stretch(view.TopBarCreatorName.rectTransform);
             var creatorBg = root.Find("CreatorProfileBackground");
@@ -776,6 +785,8 @@ namespace ABPlayer
                 view.TopBarTittle.rectTransform.anchoredPosition = Vector2.zero;
                 view.TopBarTittle.text = feed.title ?? "";
                 view.TopBarCreatorName.text = string.IsNullOrEmpty(feed.author) ? feed.user_name ?? "" : feed.author;
+                view.TopBarCreatorName.color = style.muted;
+                UpdateCreatorClickability();
                 BindVisibleAvatar();
                 ReflowRightControls(showFavorite, showFormat, showDepth, showUpgradePc, lastPartCount > 1 && lastPartIndex >= 0);
             }
@@ -1107,8 +1118,53 @@ namespace ABPlayer
             }
         }
 
+        bool CanOpenCurrentUploader()
+        {
+            var media = feed?.catalogMedia;
+            return home != null && media != null && media.Group == null &&
+                   string.Equals(media.Source, "bilibili", StringComparison.OrdinalIgnoreCase) &&
+                   !BilibiliClient.IsPgcUri(media.Uri);
+        }
+
+        void UpdateCreatorClickability()
+        {
+            bool canOpen = CanOpenCurrentUploader();
+            if (view && view.TopBarCreatorAvatar) view.TopBarCreatorAvatar.raycastTarget = canOpen;
+            if (creatorAvatarButton) creatorAvatarButton.interactable = canOpen;
+            if (creatorNameHitSurface) creatorNameHitSurface.raycastTarget = canOpen;
+            if (creatorNameButton) creatorNameButton.interactable = canOpen;
+            if (!canOpen && view && view.TopBarCreatorName) view.TopBarCreatorName.color = style.muted;
+        }
+
+        void OnCreatorHoverChanged(bool over)
+        {
+            bool canOpen = CanOpenCurrentUploader();
+            if (over && canOpen)
+            {
+                hoveredTool = "uploader";
+                hoverEnteredAt = Time.unscaledTime;
+                if (view && view.TopBarCreatorName) view.TopBarCreatorName.color = Color.white;
+            }
+            else
+            {
+                if (hoveredTool == "uploader") hoveredTool = "";
+                if (view && view.TopBarCreatorName) view.TopBarCreatorName.color = style.muted;
+            }
+        }
+
+        void OnCreatorClicked()
+        {
+            if (!CanOpenCurrentUploader()) return;
+            var media = feed.catalogMedia;
+            hoveredTool = "";
+            if (view && view.TopBarCreatorName) view.TopBarCreatorName.color = style.muted;
+            home.OpenBilibiliUploader(media);
+        }
+
         string HoverTooltip(in VideoPlayerManager.DepthToolbarState state)
         {
+            if (hoveredTool == "uploader")
+                return CanOpenCurrentUploader() ? "查看 UP主投稿" : "";
             if (hoveredTool == "upgradePc")
             {
                 if (state.Switching) return "正在切换 PC 3D…";

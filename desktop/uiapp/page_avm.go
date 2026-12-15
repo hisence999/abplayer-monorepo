@@ -55,7 +55,7 @@ func (a *App) renderPCFoldersPage(c *ui.Context, pal Palette) {
 					ui.Text(c, power.detail).Grow(1).FontSize(12).TextColor(pal.StatusWarn).SingleLine().Tooltip(power.detail)
 				})
 		}
-		ui.Scroll(c.Key("pc-folders")).Grow(1).FillWidth().Children(func() {
+		ui.Scroll(c.Key("pc-folders")).Grow(1).FillWidth().Scrollbars(false).Children(func() {
 			ui.Column(c).FillWidth().Gap(22).Padding(0, 0, 12, 0).Children(func() {
 				a.renderFolderList(c, pal, false)
 				a.renderFolderList(c, pal, true)
@@ -95,7 +95,7 @@ func (a *App) renderAvmPage(c *ui.Context, pal Palette) {
 	questOn := dev != nil
 	pack := a.avmManager.PackState()
 
-	ui.Scroll(c.Key("avm-options")).Fill().Children(func() {
+	ui.Scroll(c.Key("avm-options")).Fill().Scrollbars(false).Children(func() {
 		ui.Column(c.Key("page-avm")).FillWidth().Gap(14).Padding(0, 0, 20, 0).Children(func() {
 			renderPageHeader(c, pal, "avm-head", "AVM 片匣", "面向成年用户的本地影片管理与自动刮削，与 PC 文件夹相互独立", nil)
 

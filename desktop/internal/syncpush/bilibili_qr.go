@@ -237,6 +237,14 @@ func (c *BiliClient) VerifyCookieHeader(ctx context.Context, rawHeader string) (
 	if nav.Code != 0 || !nav.Data.IsLogin || nav.Data.Mid <= 0 {
 		return BiliSession{}, errors.New("B 站登录态已失效或校验未通过")
 	}
+	verifiedMid := fmt.Sprintf("%d", nav.Data.Mid)
+	if jar["DedeUserID"] != verifiedMid {
+		if jar["DedeUserID"] != "" {
+			delete(jar, "DedeUserID__ckMd5")
+		}
+		jar["DedeUserID"] = verifiedMid
+		header = BuildCookieHeader(jar)
+	}
 	return BiliSession{
 		LoggedIn:     true,
 		Mid:          nav.Data.Mid,
@@ -247,6 +255,18 @@ func (c *BiliClient) VerifyCookieHeader(ctx context.Context, rawHeader string) (
 	}, nil
 }
 
+func isBilibiliDomain(raw string) bool {
+	dom := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	return dom == "bilibili.com" || strings.HasSuffix(dom, ".bilibili.com")
+}
+
+func normalizeCookieValue(name, val string) string {
+	if strings.EqualFold(name, "SESSDATA") && strings.Contains(val, ",") {
+		return strings.ReplaceAll(val, ",", "%2C")
+	}
+	return val
+}
+
 // ParseCookieInput parses either Netscape cookies.txt format or a raw semicolon Cookie header.
 func ParseCookieInput(raw string) map[string]string {
 	out := map[string]string{}
@@ -254,24 +274,28 @@ func ParseCookieInput(raw string) map[string]string {
 	if trimmed == "" {
 		return out
 	}
-	// Detect Netscape cookies.txt (tab-separated 7 columns)
+	// Detect Netscape cookies.txt (tab-separated 7 columns, including #HttpOnly_ entries)
 	if strings.Contains(trimmed, "\t") {
 		sc := bufio.NewScanner(strings.NewReader(trimmed))
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
-			if line == "" || strings.HasPrefix(line, "#") {
+			if line == "" {
+				continue
+			}
+			if strings.HasPrefix(line, "#HttpOnly_") {
+				line = strings.TrimPrefix(line, "#HttpOnly_")
+			} else if strings.HasPrefix(line, "#") {
 				continue
 			}
 			cols := strings.Split(line, "\t")
 			if len(cols) < 7 {
 				continue
 			}
-			domain := strings.ToLower(strings.TrimSpace(cols[0]))
-			if !strings.Contains(domain, "bilibili.com") {
+			if !isBilibiliDomain(cols[0]) {
 				continue
 			}
 			name := strings.TrimSpace(cols[5])
-			val := strings.TrimSpace(cols[6])
+			val := normalizeCookieValue(name, strings.TrimSpace(cols[6]))
 			if name != "" && val != "" {
 				out[name] = val
 			}
@@ -288,7 +312,7 @@ func ParseCookieInput(raw string) map[string]string {
 			continue
 		}
 		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
+		v = normalizeCookieValue(k, strings.TrimSpace(v))
 		if k != "" && v != "" {
 			out[k] = v
 		}
@@ -306,9 +330,7 @@ func BuildCookieHeader(jar map[string]string) string {
 			return
 		}
 		seen[k] = true
-		if strings.EqualFold(k, "SESSDATA") && strings.Contains(v, ",") {
-			v = strings.ReplaceAll(v, ",", "%2C")
-		}
+		v = normalizeCookieValue(k, v)
 		parts = append(parts, k+"="+v)
 	}
 	for _, k := range priority {
@@ -331,7 +353,7 @@ func ToNetscapeTxt(jar map[string]string) string {
 		if k == "" || v == "" {
 			continue
 		}
-		fmt.Fprintf(&b, ".bilibili.com\tTRUE\t/\tTRUE\t%d\t%s\t%s\n", exp, k, v)
+		fmt.Fprintf(&b, ".bilibili.com\tTRUE\t/\tTRUE\t%d\t%s\t%s\n", exp, k, normalizeCookieValue(k, v))
 	}
 	return b.String()
 }

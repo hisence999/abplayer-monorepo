@@ -20,15 +20,15 @@ namespace ABPlayer
         private float _currentImmersive;
         private float _currentRelightBlend;
         private bool _controllerDragSuppressImmersive;
-        private int _HalfWidthID;
-        private int _HalfHeightID;
-        private int _UIParentSizeID;
-        private int _ImmersiveID;
-        private int _SliderValueID;
-        private int _RelightBlendID;
-        private int _OutwardFeatherModeID;
-        private int _OutwardPadMetresID;
-        private int _HorizontalDisparityAdjustmentID;
+        private static readonly int _HalfWidthID = Shader.PropertyToID("_HalfWidth");
+        private static readonly int _HalfHeightID = Shader.PropertyToID("_HalfHeight");
+        private static readonly int _UIParentSizeID = Shader.PropertyToID("_UIParentSize");
+        private static readonly int _ImmersiveID = Shader.PropertyToID("_Immersive");
+        private static readonly int _SliderValueID = Shader.PropertyToID("_SliderValue");
+        private static readonly int _RelightBlendID = Shader.PropertyToID("_RelightBlend");
+        private static readonly int _OutwardFeatherModeID = Shader.PropertyToID("_OutwardFeatherMode");
+        private static readonly int _OutwardPadMetresID = Shader.PropertyToID("_OutwardPadMetres");
+        private static readonly int _HorizontalDisparityAdjustmentID = Shader.PropertyToID("_HorizontalDisparityAdjustment");
         private float _lastHalfWidth = -1f;
         private float _lastHalfHeight = -1f;
         private float _lastUIParentSize = -1f;
@@ -50,20 +50,7 @@ namespace ABPlayer
             _glowingMeshMaterial = Relighted.GetGlowingMeshMaterial();
             _spaitalVideoMaterial = Relighted.GetSpaitalVideoMaterial();
             _spatialVideoGlowingMaterial = Relighted.GetSptialVideoGlowingMaterial();
-            CacheShaderPropertyIDs();
-        }
-
-        private void CacheShaderPropertyIDs()
-        {
-            _HalfWidthID = Shader.PropertyToID("_HalfWidth");
-            _HalfHeightID = Shader.PropertyToID("_HalfHeight");
-            _UIParentSizeID = Shader.PropertyToID("_UIParentSize");
-            _ImmersiveID = Shader.PropertyToID("_Immersive");
-            _SliderValueID = Shader.PropertyToID("_SliderValue");
-            _RelightBlendID = Shader.PropertyToID("_RelightBlend");
-            _OutwardFeatherModeID = Shader.PropertyToID("_OutwardFeatherMode");
-            _OutwardPadMetresID = Shader.PropertyToID("_OutwardPadMetres");
-            _HorizontalDisparityAdjustmentID = Shader.PropertyToID("_HorizontalDisparityAdjustment");
+            Sync();
         }
 
         public void Sync()
@@ -149,12 +136,11 @@ namespace ABPlayer
 
         public void SycHorizontalDisparityAdjustment(float adjustment)
         {
-            if (Mathf.Abs(adjustment - _lastHorizontalDisparityAdjustment) <= 0.0001f) return;
-            if (_spatialVideoGlowingMaterial != null)
-            {
-                _spatialVideoGlowingMaterial.SetFloat(_HorizontalDisparityAdjustmentID, adjustment);
-                _lastHorizontalDisparityAdjustment = adjustment;
-            }
+            if (_spatialVideoGlowingMaterial == null)
+                _spatialVideoGlowingMaterial = Relighted.GetSptialVideoGlowingMaterial();
+            if (_spatialVideoGlowingMaterial == null || Mathf.Abs(adjustment - _lastHorizontalDisparityAdjustment) <= 0.0001f) return;
+            _spatialVideoGlowingMaterial.SetFloat(_HorizontalDisparityAdjustmentID, adjustment);
+            _lastHorizontalDisparityAdjustment = adjustment;
         }
 
         public void SetControllerDragImmersiveSuppressed(bool suppressed)

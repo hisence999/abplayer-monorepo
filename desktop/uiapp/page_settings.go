@@ -111,7 +111,7 @@ func (a *App) renderSettingsOverlay(c *ui.Context, pal Palette) {
 
 			ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
-			ui.Scroll(c.Key("set-scroll")).Grow(1).FillWidth().Children(func() {
+			ui.Scroll(c.Key("set-scroll")).Grow(1).FillWidth().Scrollbars(false).Children(func() {
 				ui.Column(c).FillWidth().Gap(12).Children(func() {
 					a.renderStorage(c, pal, false)
 					if cfg.Staging() {

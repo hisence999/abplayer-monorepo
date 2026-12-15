@@ -538,3 +538,36 @@ class TestOnlineFeedService:
 
         with pytest.raises(ValueError):
             svc.fetch_feed(source="youtube", category="short")
+
+    def test_bilibili_qr_and_import_preserve_escaped_sessdata_commas(self, tmp_path: Path) -> None:
+        auth = CookieAuthManager(cache_dir=tmp_path)
+        netscape_in = "#HttpOnly_.bilibili.com\tTRUE\t/\tTRUE\t1999999999\tSESSDATA\tabc,def,ghi\n.bilibili.com\tTRUE\t/\tTRUE\t1999999999\tDedeUserID\t9527001\n.bilibili.com\tTRUE\t/\tTRUE\t1999999999\tbili_jct\tcsrf1\n"
+        auth.import_cookies_txt("bilibili", netscape_in, verify_online=False)
+        assert auth.get_requests_cookies("bilibili")["SESSDATA"] == "abc%2Cdef%2Cghi"
+        exported = auth.get_netscape_text("bilibili")
+        assert "#HttpOnly_.bilibili.com\tTRUE\t/\tTRUE\t1999999999\tSESSDATA\tabc%2Cdef%2Cghi" in exported
+
+        # Simulate cold reload from persisted files containing legacy raw comma in SESSDATA
+        (tmp_path / "cookies_bilibili.txt").write_text(netscape_in, encoding="utf-8")
+        reloaded = CookieAuthManager(cache_dir=tmp_path)
+        assert reloaded.get_requests_cookies("bilibili")["SESSDATA"] == "abc%2Cdef%2Cghi"
+        assert "SESSDATA\tabc%2Cdef%2Cghi" in reloaded.get_netscape_text("bilibili")
+
+        auth._qr_key = "qr-key-test"
+        fake_resp = MagicMock()
+        fake_resp.json.return_value = {
+            "code": 0,
+            "data": {
+                "code": 0,
+                "url": "https://passport.biligame.com/x/passport-login/web/crossDomain?SESSDATA=qr%2Cval%2C1&DedeUserID=9527001&bili_jct=csrf2",
+            },
+        }
+        fake_resp.cookies.get_dict.return_value = {}
+        fake_session = MagicMock()
+        fake_session.get.return_value = fake_resp
+        fake_session.cookies.get_dict.return_value = {}
+        with patch("spatial_3d_server.online_feeds.requests.Session", return_value=fake_session), \
+                patch.object(auth, "_verify_bilibili_username", return_value="QrUser"):
+            res = auth.poll_bilibili_qr("qr-key-test")
+            assert res["status"] == "confirmed"
+            assert auth.get_requests_cookies("bilibili")["SESSDATA"] == "qr%2Cval%2C1"

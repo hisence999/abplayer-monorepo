@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"context"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -147,5 +148,37 @@ func TestAutoProbeMirrorSelectsFastestReachableMirror(t *testing.T) {
 	}
 	if sw, _ := r3.AutoProbeMirror(t.Context()); sw || r3.mirrorEnabled() {
 		t.Fatal("HF-mirror alone should not enable global mirror when package mirrors are unreachable")
+	}
+}
+
+func TestWheelProxyBypassesSJTUS3Redirect(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+	t.Setenv("NO_PROXY", "")
+	for _, raw := range []string{
+		"https://mirrors.nju.edu.cn/pytorch/whl/cu128/torch.whl",
+		"https://mirror.sjtu.edu.cn/pytorch-wheels/cu128/torch.whl",
+		"https://s3.jcloud.sjtu.edu.cn/bucket/pytorch-wheels/cu128/torch.whl",
+		"https://mirrors.sjtug.sjtu.edu.cn/pytorch-wheels/cu128/torch.whl",
+	} {
+		req, err := http.NewRequest(http.MethodGet, raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := wheelProxy(req)
+		if err != nil || got != nil {
+			t.Fatalf("expected direct connection for %s, got proxy=%v err=%v", raw, got, err)
+		}
+	}
+	r := NewRuntimeManager(nil)
+	r.SetDownloadMirror(true, "mirror.sjtu.edu.cn", "")
+	foundNoProxy := false
+	for _, entry := range r.pipEnv() {
+		if strings.HasPrefix(entry, "NO_PROXY=") && strings.Contains(entry, sjtuS3Host) {
+			foundNoProxy = true
+			break
+		}
+	}
+	if !foundNoProxy {
+		t.Fatalf("expected %s in NO_PROXY", sjtuS3Host)
 	}
 }

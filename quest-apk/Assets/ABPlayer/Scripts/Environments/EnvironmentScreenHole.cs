@@ -26,6 +26,8 @@ namespace ABPlayer
         static readonly int FilteredSmooth32TexId = Shader.PropertyToID("_FilteredSmooth32Tex");
         static readonly int GlowStrengthId = Shader.PropertyToID("_GlowStrength");
         static readonly int GlowReachId = Shader.PropertyToID("_GlowReach");
+        static readonly int PortalMaskId = Shader.PropertyToID("_PortalMask");
+        static readonly int PortalCompId = Shader.PropertyToID("_PortalComp");
 
         Mesh quadMesh;
         Material holeMaterial, hardMaterial;
@@ -37,6 +39,8 @@ namespace ABPlayer
         public float CurrentOutwardPadNorm => !FixedVenueAdapter.IsSeated && holeMaterial ? holeMaterial.GetFloat(OutwardPadId) : 0f;
         public float CurrentGlowStrength => !FixedVenueAdapter.IsSeated && holeMaterial ? holeMaterial.GetFloat(GlowStrengthId) : 0f;
         public float CurrentGlowReach => !FixedVenueAdapter.IsSeated && holeMaterial ? holeMaterial.GetFloat(GlowReachId) : 0f;
+        public float CurrentPortalMask => holeMaterial ? holeMaterial.GetFloat(PortalMaskId) : 0f;
+        public float CurrentPortalComp => holeMaterial ? holeMaterial.GetFloat(PortalCompId) : 0f;
         public static float HaloPadRatio => HaloPadRatioOfHeight;
 
         internal static void ComputeHoleFeatherMetrics(
@@ -174,8 +178,11 @@ namespace ABPlayer
             holeMaterial.SetFloat(OutwardPadId, outwardMode ? 1f : 0f);
             holeMaterial.SetFloat(AlphaId, visualAlpha);
             if (filteredTex) holeMaterial.SetTexture(FilteredSmooth32TexId, filteredTex);
+            bool roomWindows = VirtualEnvironmentManager.RoomWindowsVisible;
             holeMaterial.SetFloat(GlowStrengthId, glowStrength);
             holeMaterial.SetFloat(GlowReachId, Mathf.Lerp(0.34f, 0.54f, relightBlend));
+            holeMaterial.SetFloat(PortalMaskId, roomWindows ? 64f : 0f);
+            holeMaterial.SetFloat(PortalCompId, (float)(roomWindows ? CompareFunction.Equal : CompareFunction.Always));
 
             if (!holeRenderer.enabled) holeRenderer.enabled = true;
         }

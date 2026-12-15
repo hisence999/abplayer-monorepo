@@ -182,7 +182,9 @@ namespace ABPlayer
                 }
             }
             if (layer && roomVisible)
-                layer.colorScale = new Vector4(smoothed.r, smoothed.g, smoothed.b, 1f);
+                layer.colorScale = VirtualEnvironmentManager.RoomWindowsVisible
+                    ? new Vector4(smoothed.r * .79f, smoothed.g * .94f, smoothed.b, 1f)
+                    : new Vector4(smoothed.r, smoothed.g, smoothed.b, 1f);
         }
 
         void OnReadback(AsyncGPUReadbackRequest request)

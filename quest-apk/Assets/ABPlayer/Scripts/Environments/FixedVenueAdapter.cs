@@ -13,11 +13,12 @@ namespace ABPlayer
         // are enlarged around the seated eye, preserving the centred field of view.
         public const float StreetScale = 2.65f;
         public static bool IsFixedVenueId(string id) =>
-            id == "exhibit-07" || id == "table-08" || id == "on-air" || id == "rain-crossing" || id == "lecture-301";
-        public static float ScreenScaleFor(string id) => id == "rain-crossing" ? StreetScale : 1f;
+            id == "exhibit-07" || id == "table-08" || id == "on-air" || id == "rain-crossing" || id == "lecture-301" || id == "starsea";
+        public static float ScreenScaleFor(string id) => id == "starsea" ? 5f : id == "rain-crossing" ? StreetScale : 1f;
         public static Vector3 ScreenCenterFor(string id)
         {
             if (id == "lecture-301") return new Vector3(0f, 2.17f, 4.56f);
+            if (id == "starsea") return new Vector3(0f, 7.125f, 18.8f);
             float scale = ScreenScaleFor(id);
             return new Vector3(0f, EyeHeight + (CenterY - EyeHeight) * scale, Distance * scale);
         }
@@ -48,7 +49,7 @@ namespace ABPlayer
         Transform parent;
         Renderer floating;
         FixedVenueControls controls;
-        bool seated, seatedPhoto, paused, feed, photo, wasHidden, studio;
+        bool seated, seatedPhoto, paused, feed, photo, wasHidden, studio, concert;
         bool MediaActive => feed || photo;
         Vector3 position, scale;
         Quaternion rotation;
@@ -63,6 +64,7 @@ namespace ABPlayer
             Current = this;
             screenScale = ScreenScaleFor(context.Descriptor.id);
             studio = context.Descriptor.id == "on-air";
+            concert = context.Descriptor.id == "starsea";
             lighting = new MaterialPropertyBlock();
             panel.gameObject.layer = 0;
             panel.enabled = false;
@@ -283,6 +285,8 @@ namespace ABPlayer
             lighting.SetVector(Lighting, new Vector4(tint.r, tint.g, tint.b, intensity));
             if (studio)
                 lighting.SetFloat(BroadcastLive, seated && ((frame.HasVideo && player && player.IsPlaying.Value) || hasPhoto) ? 1f : 0f);
+            if (concert)
+                lighting.SetFloat(BroadcastLive, seated && hasMedia ? 1f : 0f);
             room.SetPropertyBlock(lighting);
         }
 

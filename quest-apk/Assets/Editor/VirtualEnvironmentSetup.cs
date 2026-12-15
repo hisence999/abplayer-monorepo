@@ -248,6 +248,7 @@ namespace ABPlayer.Editor
             catalog.environments.Add(obsidianLake);
             catalog.environments.Add(mistMeadowWheat);
             catalog.environments.Add(mistMeadow);
+            PelagicBuilder.Append(catalog);
             FixedVenueBuilder.AppendVenues(catalog);
             EditorUtility.SetDirty(catalog);
 

@@ -79,8 +79,7 @@ namespace ABPlayer
             topBar = owner;
             defaultAnchor = anchor;
 
-            ComputeLayout(out int cols, out int rows, out Vector2 size);
-            currentPanelSize = size;
+            var rowCounts = ComputeLayout(out currentPanelSize);
 
             host = new FloatingOverlayHost(
                 "Environment picker root",
@@ -94,7 +93,7 @@ namespace ABPlayer
                 owner: topBar);
             front = host.Front;
 
-            BuildBody(cachedStyle, cols, rows);
+            BuildBody(cachedStyle, rowCounts);
 
             VirtualEnvironmentManager.EnvironmentChanged += OnEnvironmentStateChanged;
             VirtualEnvironmentManager.FilmLinkChanged += OnFilmLinkStateChanged;
@@ -160,23 +159,42 @@ namespace ABPlayer
             }
         }
 
-        void ComputeLayout(out int cols, out int rows, out Vector2 panelSize)
+        static List<int> ComputeLayout(out Vector2 panelSize)
         {
-            var mgr = VirtualEnvironmentManager.Instance;
-            int count = mgr != null && mgr.Entries != null ? mgr.Entries.Count : 1;
-            count = Mathf.Max(1, count);
-            // Six floating environments above the five fixed venues.
-            cols = count <= 2 ? 2 : count <= 6 ? 3 : count <= 8 ? 4 : count <= 10 ? 5 : 6;
-            rows = Mathf.CeilToInt((float)count / cols);
+            var entries = VirtualEnvironmentManager.Instance?.Entries;
+            int count = entries?.Count ?? 0;
+            // The catalog sorts fixed venues after free-screen environments. Balance
+            // each group independently so adding a seat does not move the ocean cards.
+            int firstVenue = count;
+            while (firstVenue > 0 && VirtualEnvironmentManager.IsFixedVenueDescriptor(entries[firstVenue-1]))
+                firstVenue--;
+            var rowCounts = new List<int>();
+            int cols = 2;
+            void AddRows(int remaining)
+            {
+                const int maxCols = 6;
+                for (int n = (remaining + maxCols - 1) / maxCols; n > 0; --n)
+                {
+                    int rowCount = (remaining + n - 1) / n;
+                    rowCounts.Add(rowCount);
+                    remaining -= rowCount;
+                    cols = Mathf.Max(cols, rowCount);
+                }
+            }
+            AddRows(firstVenue);
+            AddRows(count - firstVenue);
+            if (rowCounts.Count == 0) rowCounts.Add(1);
 
+            int rows = rowCounts.Count;
             float gridW = cols * CardWidth + (cols - 1) * CardGapX;
             float gridH = rows * CardHeight + (rows - 1) * CardGapY;
             float width = Mathf.Clamp(gridW + PadX * 2f, 640f, 1024f);
             float height = HeaderH + 14f + gridH + 16f + FooterH + 14f;
             panelSize = new Vector2(width, height);
+            return rowCounts;
         }
 
-        void BuildBody(CatalogAppearance style, int cols, int rows)
+        void BuildBody(CatalogAppearance style, List<int> rowCounts)
         {
             float w = currentPanelSize.x;
             float h = currentPanelSize.y;
@@ -216,11 +234,12 @@ namespace ABPlayer
             Surface(topDivider, new Color(1f, 1f, 1f, 0.16f), false, null);
 
             float gridTop = HeaderH + 14f;
+            int rows = rowCounts.Count;
             float gridH = rows * CardHeight + (rows - 1) * CardGapY;
             cardsContainer = Rect(front, "CardsGrid");
             Box(cardsContainer, PadX, gridTop, w - PadX * 2f, gridH);
 
-            RebuildCards(style, cols);
+            RebuildCards(style, rowCounts);
 
             float footerDividerY = gridTop + gridH + 14f;
             var bottomDivider = Rect(front, "BottomDivider");
@@ -252,7 +271,7 @@ namespace ABPlayer
             Box(footerStatus.rectTransform, PadX + 280f, footerY, w - PadX * 2f - 280f, 36f);
         }
 
-        void RebuildCards(CatalogAppearance style, int cols)
+        void RebuildCards(CatalogAppearance style, List<int> rowCounts)
         {
             cardSlots.Clear();
             Clear(cardsContainer);
@@ -263,14 +282,14 @@ namespace ABPlayer
 
             float availW = currentPanelSize.x - PadX * 2f;
 
-            for (int i = 0; i < entries.Count; i++)
+            int i = 0;
+            for (int row = 0; row < rowCounts.Count; row++)
+            for (int col = 0; col < rowCounts[row]; col++, i++)
             {
                 var desc = entries[i];
                 if (!desc) continue;
 
-                int col = i % cols;
-                int row = i / cols;
-                int rowCols = cols == 6 && entries.Count - row*cols == 5 ? 5 : cols;
+                int rowCols = rowCounts[row];
                 float cardW = (availW - (rowCols - 1) * CardGapX) / rowCols;
                 float x = col * (cardW + CardGapX);
                 float y = row * (CardHeight + CardGapY);
@@ -307,8 +326,18 @@ namespace ABPlayer
                 Box(bannerRect, 10f, 14f, cardW - 20f, 58f);
                 if (desc.thumbnail)
                 {
-                    var thumbImg = Surface(bannerRect, Color.white, false, desc.thumbnail);
-                    thumbImg.preserveAspect = false;
+                    // The 4- and 6-column rows share a height. Crop full images to
+                    // the banner, including when hovering, without distorting them.
+                    var sprite = desc.thumbnail;
+                    var texture = sprite.texture;
+                    if (!sprite.packed && sprite.rect.size == new Vector2(texture.width, texture.height))
+                    {
+                        var thumb = bannerRect.gameObject.AddComponent<RawImage>();
+                        thumb.texture = texture;
+                        thumb.raycastTarget = false;
+                        bannerRect.gameObject.AddComponent<AutoRawImageCropper>();
+                    }
+                    else Surface(bannerRect, Color.white, false, sprite).preserveAspect = true;
                 }
                 else
                 {

@@ -24,7 +24,7 @@ app = FastAPI(title="片匣 · 本地 AV 收藏管理", version=__version__, doc
 # copy must never be handed to cleanup, scanner, relocation or editing routes.
 _STAGED_GET = re.compile(
     r"/api/(?:health|server/info|stats|facets|actresses(?:/\d+)?|tags|collections(?:/\d+)?|"
-    r"recent-watch|continue-watching|quest/(?:verify|media/[^/]+(?:/preview\.jpg)?)|"
+    r"recent-watch|continue-watching|quest/(?:verify|media/[^/]+(?:/preview\.jpg|/compat/(?:index\.m3u8|status|(?:g\d+_)?seg_\d{5}\.ts))?)|"
     r"movies(?:/recommend|/\d+(?:/similar|/previews|/subtitles|/playback-info|/playback-file)?)?|"
     r"cover/\d+|covers/preview/\d+/[^/]+)"
 )
@@ -124,6 +124,12 @@ def _startup() -> None:
         print("远程访问已开启，请在本机设置页查看或重置访问令牌。")
         print("=" * 48)
     _start_auto_scan()
+
+
+@app.on_event("shutdown")
+def _shutdown() -> None:
+    from . import quest_compat
+    quest_compat.shutdown()
 
 
 def _start_auto_scan() -> None:

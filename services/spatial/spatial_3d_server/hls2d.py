@@ -401,6 +401,12 @@ class Hls2DSessionStore:
         self._lock = threading.Lock()
         self._sessions: dict[str, Hls2DSession] = {}
         self._by_key: dict[tuple[str, str, int | None], str] = {}
+        self._generation = 0
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
 
     def _prune_locked(self, now: float) -> None:
         expired = [
@@ -438,9 +444,17 @@ class Hls2DSessionStore:
                 sess.last_access_at = now
             return sess
 
-    def put(self, key: tuple[str, str, int | None], session: Hls2DSession) -> Hls2DSession:
+    def put(
+        self,
+        key: tuple[str, str, int | None],
+        session: Hls2DSession,
+        *,
+        expected_generation: int | None = None,
+    ) -> Hls2DSession | None:
         now = time.monotonic()
         with self._lock:
+            if expected_generation is not None and expected_generation != self._generation:
+                return None
             session.last_access_at = now
             self._sessions[session.sid] = session
             self._by_key[key] = session.sid
@@ -454,6 +468,7 @@ class Hls2DSessionStore:
 
     def clear(self) -> int:
         with self._lock:
+            self._generation += 1
             count = len(self._sessions)
             self._sessions.clear()
             self._by_key.clear()
@@ -510,9 +525,9 @@ class Preview2DCache:
             logger.debug("2D preview tee unavailable for %s: %s", key, exc)
             return None
 
-    def key_for(self, source: str, uri: str, max_height: int | None) -> str:
-        raw = f"{source}|{uri}|{max_height or 0}".encode("utf-8")
-        return hashlib.sha1(raw).hexdigest()[:20]
+    def key_for(self, source: str, uri: str, max_height: int | None, auth_scope: str = "") -> str:
+        raw_str = f"{source}|{uri}|{max_height or 0}" if not auth_scope else f"{source}|{auth_scope}|{uri}|{max_height or 0}"
+        return hashlib.sha1(raw_str.encode("utf-8")).hexdigest()[:20]
 
     def path_for(self, key: str) -> Path:
         return self.root / f"{key}.mp4"
@@ -529,8 +544,8 @@ class Preview2DCache:
                 self._key_locks[key] = lk
             return lk
 
-    def get_existing(self, source: str, uri: str, max_height: int | None) -> Path | None:
-        path = self.path_for(self.key_for(source, uri, max_height))
+    def get_existing(self, source: str, uri: str, max_height: int | None, auth_scope: str = "") -> Path | None:
+        path = self.path_for(self.key_for(source, uri, max_height, auth_scope=auth_scope))
         try:
             st = path.stat()
         except OSError:

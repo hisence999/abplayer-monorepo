@@ -624,7 +624,7 @@ func (a *App) renderOnboarding(c *ui.Context, pal Palette) {
 				ui.Text(c, page.title).FontSize(22).FontWeight(700).TextColor(pal.TextPrimary)
 				ui.Text(c, page.desc).FontSize(13).TextColor(pal.TextSecondary).TextAlign(ui.Center).MaxWidth(500)
 			})
-			ui.Scroll(c.Key(fmt.Sprintf("ob-scroll-%d", v.st.step))).Grow(1).FillWidth().Children(func() {
+			ui.Scroll(c.Key(fmt.Sprintf("ob-scroll-%d", v.st.step))).Grow(1).FillWidth().Scrollbars(false).Children(func() {
 				ui.Column(c).FillWidth().Gap(8).Padding(2, 0).Children(page.content)
 			})
 			ui.Row(c.Key("ob-footer")).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {

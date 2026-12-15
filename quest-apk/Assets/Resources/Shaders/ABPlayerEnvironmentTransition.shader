@@ -131,12 +131,20 @@ Shader "Hidden/ABPlayer/EnvironmentTransition"
                     center = 0.39 - 0.28*y + 0.14*side + 0.055*(1.0-f);
                     width = 0.16;
                 }
-                else
+                else if (_Profile < 9.5)
                 {
                     // Cool window light meets warm reflections low on the crossing.
                     center = 0.14 + 0.36*abs(y+0.16) + 0.24*side + 0.07*(1.0-f);
                     width = 0.23;
                     light = lerp(light, half3(1.0,0.48,0.16), smoothstep(0.17,0.55,-y));
+                }
+                else
+                {
+                    // The runway lights up first, then the wave reaches both stands and the roof.
+                    float sweep = 1.0 - f;
+                    center = 0.16 + 0.32*sweep + 0.21*abs(y+0.14);
+                    width = 0.19;
+                    light = lerp(half3(1.0,0.51,0.20), light, smoothstep(0.02,0.56,sweep));
                 }
                 center = clamp(center + ripple, 0.11, 0.86);
                 float amount = smoothstep(max(0.0,center-width), min(1.0,center+width), p);

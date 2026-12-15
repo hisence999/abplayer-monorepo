@@ -50,6 +50,15 @@ namespace ABPlayer
         public int MediaCount;
     }
 
+    public sealed class BilibiliUploaderCard
+    {
+        public long Mid;
+        public string Name = "";
+        public string Avatar = "";
+        public int ArchiveCount = -1;
+        public long Fans = -1;
+    }
+
     /// <summary>
     /// Standalone on-device Bilibili client (100% direct HTTPS, zero PC server dependency).
     /// Split across partial files:
@@ -79,9 +88,9 @@ namespace ABPlayer
 
         // Lightweight WebGL anti-risk-control parameters matching Bilibili web / PiliPlus WBI requests.
         const string DefaultDmImgList = "[]";
-        const string DefaultDmImgStr = "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ";
-        const string DefaultDmCoverImgStr = "QU5HTEUgKEFybSwgQWRyZW5vIChUTSkgNzQwLCBPcGVuR0wgRVMgMy4yKTpPcGVuR0wgRVMgMy4y";
-        const string DefaultDmImgInter = "{\"ds\":[],\"wh\":[3840,2160,100],\"of\":[0,0,0]}";
+        const string DefaultDmImgInter = "{\"ds\":[],\"wh\":[0,0,0],\"of\":[0,0,0]}";
+        const string DmAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ,.-_/";
+        static readonly System.Random DmRand = new();
 
         static readonly string[] AllowedMediaHostSuffixes =
         {
@@ -91,6 +100,7 @@ namespace ABPlayer
             "biliapi.net",
             "hdslb.com",
             "akamaized.net",
+            "upos-hz-mirrorakam.akamaized.com",
             "szbdyd.com",
             "bilibili.com"
         };
@@ -146,30 +156,60 @@ namespace ABPlayer
         long lastNavHttpCode;
         float lastNavFetchedAt = -99999f;
         int lastNavAuthVersion = -1;
+        JObject lastNavResultJson;
+        long lastNavResultHttpCode;
+        int lastNavResultAuthVersion = -1;
         int favFoldersAuthVersion = -1;
         bool favFoldersLoaded;
+        bool persistedCookieStoreUncertain;
+        bool persistedClearPending;
+        int authOpGeneration;
+        int navVerifiedEpoch;
 #if UNITY_ANDROID && !UNITY_EDITOR
-        long activeAndroidAuthReqId;
+        readonly HashSet<long> activeAndroidAuthReqIds = new();
 #endif
 
         public void CancelPendingAuthRequests()
         {
+            authOpGeneration++;
 #if UNITY_ANDROID && !UNITY_EDITOR
-            long reqId = activeAndroidAuthReqId;
-            activeAndroidAuthReqId = 0;
-            if (reqId > 0)
+            if (activeAndroidAuthReqIds.Count > 0)
             {
-                try { BridgeClass.CallStatic("cancelHttpGet", reqId); } catch { }
+                var toCancel = new List<long>(activeAndroidAuthReqIds);
+                activeAndroidAuthReqIds.Clear();
+                for (int i = 0; i < toCancel.Count; i++)
+                {
+                    if (toCancel[i] > 0)
+                    {
+                        try { BridgeClass.CallStatic("cancelHttpGet", toCancel[i]); } catch { }
+                    }
+                }
             }
 #endif
         }
 
         public bool LoggedIn { get; private set; }
+        public bool IsVip { get; private set; }
         public long Mid { get; private set; }
         public string UserName { get; private set; } = "";
         public int AuthVersion { get; private set; }
         public bool SessionVerified { get; private set; }
+        public bool LastPersistClearSucceeded { get; private set; } = true;
+        public bool HasPendingPersistedClear => persistedClearPending;
         public IReadOnlyList<BilibiliFavFolder> FavoriteFolders => favoriteFolders;
+#if UNITY_EDITOR
+        public string GetPersistedDedeUserIdForTest() => GetCookieValue(cookies, "DedeUserID");
+        public void ResetNavCacheForTest()
+        {
+            lastNavJson = null;
+            lastNavHttpCode = 0;
+            lastNavFetchedAt = -99999f;
+            lastNavAuthVersion = -1;
+            lastNavResultJson = null;
+            lastNavResultHttpCode = 0;
+            lastNavResultAuthVersion = -1;
+        }
+#endif
 
         /// <summary>
         /// Optional test/preview override origin (e.g. from ABPLAYER_PREVIEW_BILI_ORIGIN).
@@ -190,6 +230,7 @@ namespace ABPlayer
             public bool IsPgc;
             public string Title = "";
             public string Author = "";
+            public long AuthorMid;
             public string CoverUrl = "";
             public string AvatarUrl = "";
             public double DurationSeconds;
@@ -318,59 +359,219 @@ namespace ABPlayer
              name.Equals("buvid4", StringComparison.OrdinalIgnoreCase) ||
              name.Equals("b_nut", StringComparison.OrdinalIgnoreCase));
 
+        List<BilibiliCookieEntry> SnapshotCookies()
+        {
+            var copy = new List<BilibiliCookieEntry>(cookies.Count);
+            for (int i = 0; i < cookies.Count; i++)
+            {
+                var c = cookies[i];
+                if (c != null) copy.Add(c);
+            }
+            return copy;
+        }
+
+        static bool TryReadInt(JToken tok, out int value)
+        {
+            value = 0;
+            if (!TryReadLong(tok, out long raw)) return false;
+            if (raw >= int.MinValue && raw <= int.MaxValue)
+            {
+                value = (int)raw;
+                return true;
+            }
+            return false;
+        }
+
+        static bool TryReadLong(JToken tok, out long value)
+        {
+            value = 0L;
+            if (tok == null || tok.Type != JTokenType.Integer) return false;
+            try
+            {
+                value = tok.Value<long>();
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        static bool TryReadBool(JToken tok, out bool value)
+        {
+            value = false;
+            if (tok != null && tok.Type == JTokenType.Boolean)
+            {
+                value = (bool)tok;
+                return true;
+            }
+            return false;
+        }
+
+        static string TryReadString(JToken tok, string fallback = "")
+        {
+            return tok != null && tok.Type == JTokenType.String ? ((string)tok ?? fallback) : fallback;
+        }
+
+        static bool TryParseVerifiedNav(JObject nav, long statusCode, out JObject data, out long mid)
+        {
+            data = null;
+            mid = 0L;
+            if (nav == null || statusCode != 200) return false;
+            if (!TryReadInt(nav["code"], out int code) || code != 0) return false;
+            var d = nav["data"] as JObject;
+            if (d == null) return false;
+            if (!TryReadBool(d["isLogin"], out bool isLogin) || !isLogin) return false;
+            if (!TryReadLong(d["mid"], out long parsedMid) || parsedMid <= 0L) return false;
+            data = d;
+            mid = parsedMid;
+            return true;
+        }
+
         void LoadPersistedCookies()
         {
             cookies.Clear();
+            persistedCookieStoreUncertain = false;
             if (UseInMemoryCookiesOnly) return;
             string json = "";
 #if UNITY_ANDROID && !UNITY_EDITOR
-            json = AndroidLoadCookieJar();
+            string loadStatus = AndroidLoadCookieJarWithStatus(out json);
+            if (string.Equals(loadStatus, "transient_error", StringComparison.Ordinal))
+            {
+                persistedCookieStoreUncertain = true;
+                Debug.LogWarning("[BiliAuth] load_jar uncertain=true reason=keystore_transient");
+                return;
+            }
 #else
             try
             {
                 string path = EditorCookiePath;
                 if (File.Exists(path)) json = File.ReadAllText(path, Encoding.UTF8);
             }
-            catch { json = ""; }
+            catch (Exception ex)
+            {
+                persistedCookieStoreUncertain = true;
+                Debug.LogWarning($"[BiliAuth] load_jar_file_failed err={ex.GetType().Name}");
+                json = "";
+                return;
+            }
 #endif
-            if (string.IsNullOrWhiteSpace(json)) return;
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                Debug.Log("[BiliAuth] load_jar empty=true");
+                return;
+            }
             try
             {
-                var loaded = JsonConvert.DeserializeObject<List<BilibiliCookieEntry>>(json);
-                if (loaded == null) return;
+                // Explicit JArray parsing avoids reflection-based List<T> deserialization issues under IL2CPP.
+                var arr = JArray.Parse(json);
                 long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                foreach (var entry in loaded)
+                int expiredSkipped = 0;
+                for (int i = 0; i < arr.Count; i++)
                 {
-                    if (entry == null || string.IsNullOrWhiteSpace(entry.name) || string.IsNullOrEmpty(entry.value))
+                    if (arr[i] is not JObject obj) continue;
+                    string name = (string)obj["name"] ?? "";
+                    string value = (string)obj["value"] ?? "";
+                    if (string.IsNullOrWhiteSpace(name) || string.IsNullOrEmpty(value))
                         continue;
-                    if (entry.expiresAtEpochSec > 0 && entry.expiresAtEpochSec <= now)
+                    long exp = TryReadLong(obj["expiresAtEpochSec"], out long parsedExp) ? parsedExp : 0L;
+                    if (exp > 0 && exp <= now)
+                    {
+                        expiredSkipped++;
                         continue;
-                    if (string.IsNullOrWhiteSpace(entry.domain)) entry.domain = ".bilibili.com";
-                    if (string.IsNullOrWhiteSpace(entry.path)) entry.path = "/";
-                    UpsertCookie(cookies, entry);
+                    }
+                    string domain = (string)obj["domain"];
+                    string path = (string)obj["path"];
+                    bool sec = TryReadBool(obj["secure"], out bool parsedSec) && parsedSec;
+                    UpsertCookie(cookies, new BilibiliCookieEntry
+                    {
+                        name = name,
+                        value = value,
+                        domain = string.IsNullOrWhiteSpace(domain) ? ".bilibili.com" : domain,
+                        path = string.IsNullOrWhiteSpace(path) ? "/" : path,
+                        secure = sec,
+                        expiresAtEpochSec = exp
+                    });
                 }
+                bool hasAuth = HasAuthCookie(cookies);
+                if (hasAuth)
+                    UnityWebRequest.ClearCookieCache();
+                Debug.Log($"[BiliAuth] load_jar entries={cookies.Count} hasAuth={hasAuth} expiredSkipped={expiredSkipped}");
             }
-            catch
+            catch (Exception ex)
             {
+                persistedCookieStoreUncertain = true;
+                Debug.LogWarning($"[BiliAuth] load_jar_parse_failed err={ex.GetType().Name}");
                 cookies.Clear();
             }
         }
 
-        bool SavePersistedCookies(List<BilibiliCookieEntry> candidate = null)
+        bool FlushPendingPersistedClear()
         {
-            if (UseInMemoryCookiesOnly) return true;
-            var jar = candidate ?? cookies;
-            PruneExpiredCookies(jar);
-            var validEntries = jar.Where(c => !string.IsNullOrWhiteSpace(c.name) && !string.IsNullOrEmpty(c.value)).ToList();
-            if (validEntries.Count == 0)
+            if (!persistedClearPending) return true;
+            if (ClearPersistedCookies())
             {
-                if (candidate != null) return false;
-                ClearPersistedCookies();
+                persistedClearPending = false;
+                persistedCookieStoreUncertain = false;
+                LastPersistClearSucceeded = true;
                 return true;
             }
-            string json = JsonConvert.SerializeObject(validEntries, Formatting.None);
+            return false;
+        }
+
+        bool SavePersistedCookies(List<BilibiliCookieEntry> candidate = null, bool allowOverwriteUncertain = false)
+        {
+            if (UseInMemoryCookiesOnly) return true;
+            if (persistedClearPending && candidate == null)
+            {
+                if (!FlushPendingPersistedClear())
+                    return false;
+            }
+            if (persistedCookieStoreUncertain && candidate == null && !allowOverwriteUncertain)
+            {
+                // Never let background visitor cookie saves (buvid3/b_nut) clobber an unread valid Keystore vault.
+                Debug.LogWarning("[BiliAuth] save_jar_skipped reason=store_uncertain");
+                return false;
+            }
+            var jar = candidate ?? cookies;
+            PruneExpiredCookies(jar);
+            var validArr = new JArray();
+            for (int i = 0; i < jar.Count; i++)
+            {
+                var c = jar[i];
+                if (c == null || string.IsNullOrWhiteSpace(c.name) || string.IsNullOrEmpty(c.value))
+                    continue;
+                validArr.Add(new JObject
+                {
+                    ["name"] = c.name,
+                    ["value"] = c.value,
+                    ["domain"] = string.IsNullOrWhiteSpace(c.domain) ? ".bilibili.com" : c.domain,
+                    ["path"] = string.IsNullOrWhiteSpace(c.path) ? "/" : c.path,
+                    ["secure"] = c.secure,
+                    ["expiresAtEpochSec"] = c.expiresAtEpochSec
+                });
+            }
+            if (validArr.Count == 0)
+            {
+                if (candidate != null) return false;
+                bool cleared = ClearPersistedCookies();
+                if (cleared)
+                {
+                    persistedCookieStoreUncertain = false;
+                    persistedClearPending = false;
+                    LastPersistClearSucceeded = true;
+                }
+                else
+                {
+                    persistedClearPending = true;
+                    LastPersistClearSucceeded = false;
+                }
+                return cleared;
+            }
+            string json = validArr.ToString(Formatting.None);
+            bool saved;
 #if UNITY_ANDROID && !UNITY_EDITOR
-            return AndroidSaveCookieJar(json);
+            saved = AndroidSaveCookieJar(json);
 #else
             try
             {
@@ -378,24 +579,40 @@ namespace ABPlayer
                 string dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 File.WriteAllText(path, json, new UTF8Encoding(false));
-                return true;
+                saved = true;
             }
-            catch { return false; }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[BiliAuth] save_jar_file_failed err={ex.GetType().Name}");
+                saved = false;
+            }
 #endif
+            if (saved)
+            {
+                persistedCookieStoreUncertain = false;
+                persistedClearPending = false;
+                LastPersistClearSucceeded = true;
+            }
+            return saved;
         }
 
-        void ClearPersistedCookies()
+        bool ClearPersistedCookies()
         {
-            if (UseInMemoryCookiesOnly) return;
+            if (UseInMemoryCookiesOnly) return true;
 #if UNITY_ANDROID && !UNITY_EDITOR
-            AndroidClearCookieJar();
+            return AndroidClearCookieJar();
 #else
             try
             {
                 string path = EditorCookiePath;
                 if (File.Exists(path)) File.WriteAllText(path, "[]", new UTF8Encoding(false));
+                return true;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[BiliAuth] clear_jar_file_failed err={ex.GetType().Name}");
+                return false;
+            }
 #endif
         }
 
@@ -409,15 +626,30 @@ namespace ABPlayer
             return player.GetStatic<AndroidJavaObject>("currentActivity");
         }
 
-        static string AndroidLoadCookieJar()
+        static string AndroidLoadCookieJarWithStatus(out string json)
         {
+            json = "";
             try
             {
                 using var act = CurrentActivity();
-                if (act == null) return "";
-                return BridgeClass.CallStatic<string>("loadCookieJarJson", act) ?? "";
+                if (act == null)
+                {
+                    Debug.LogWarning("[BiliAuth] load_jar_no_activity");
+                    return "transient_error";
+                }
+                string raw = BridgeClass.CallStatic<string>("loadCookieJarStatusJson", act) ?? "";
+                if (string.IsNullOrWhiteSpace(raw))
+                    return "transient_error";
+                var obj = JObject.Parse(raw);
+                string st = ((string)obj["status"] ?? "transient_error").Trim();
+                json = (string)obj["json"] ?? "";
+                return st;
             }
-            catch { return ""; }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[BiliAuth] load_jar_jni_failed err={ex.GetType().Name}");
+                return "transient_error";
+            }
         }
 
         static bool AndroidSaveCookieJar(string json)
@@ -425,20 +657,41 @@ namespace ABPlayer
             try
             {
                 using var act = CurrentActivity();
-                return act != null && BridgeClass.CallStatic<bool>("saveCookieJarJson", act, json ?? "");
+                if (act == null)
+                {
+                    Debug.LogWarning("[BiliAuth] save_jar_no_activity");
+                    return false;
+                }
+                bool ok = BridgeClass.CallStatic<bool>("saveCookieJarJson", act, json ?? "");
+                if (!ok) Debug.LogWarning("[BiliAuth] save_jar_bridge_returned_false");
+                return ok;
             }
-            catch { return false; }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[BiliAuth] save_jar_jni_failed err={ex.GetType().Name}");
+                return false;
+            }
         }
 
-        static void AndroidClearCookieJar()
+        static bool AndroidClearCookieJar()
         {
             try
             {
                 using var act = CurrentActivity();
-                if (act == null) return;
-                BridgeClass.CallStatic<bool>("clearCookieJar", act);
+                if (act == null)
+                {
+                    Debug.LogWarning("[BiliAuth] clear_jar_no_activity");
+                    return false;
+                }
+                bool ok = BridgeClass.CallStatic<bool>("clearCookieJar", act);
+                if (!ok) Debug.LogWarning("[BiliAuth] clear_jar_bridge_returned_false");
+                return ok;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[BiliAuth] clear_jar_jni_failed err={ex.GetType().Name}");
+                return false;
+            }
         }
 #endif
 
@@ -500,6 +753,8 @@ namespace ABPlayer
             string name = parts[0].Substring(0, eq).Trim();
             string value = parts[0].Substring(eq + 1).Trim();
             if (name.Length == 0) return null;
+            if (name.Equals("SESSDATA", StringComparison.OrdinalIgnoreCase) && value.IndexOf(',') >= 0)
+                value = value.Replace(",", "%2C");
 
             var entry = new BilibiliCookieEntry
             {
@@ -620,12 +875,98 @@ namespace ABPlayer
         static string SafeRouteForDebug(string url) =>
             Uri.TryCreate(url, UriKind.Absolute, out var uri) ? (uri.AbsolutePath ?? "/") : "/unknown";
 
+#if UNITY_ANDROID && !UNITY_EDITOR
+        IEnumerator RunAndroidBridgeHttpRequest(
+            string method,
+            string url,
+            string cookieHeader,
+            string origin,
+            string formBody,
+            bool binaryResponse,
+            int timeoutSec,
+            bool trackInteractiveAuth,
+            Action<JObject> done,
+            string refererOverride = null)
+        {
+            long reqId = 0;
+            int timeoutMs = Math.Max(2000, Math.Min(30000, timeoutSec * 1000));
+            string effectiveReferer = !string.IsNullOrEmpty(refererOverride) ? refererOverride : DefaultReferer;
+            try
+            {
+                reqId = BridgeClass.CallStatic<long>(
+                    "startHttpRequest",
+                    method ?? "GET",
+                    url ?? "",
+                    cookieHeader ?? "",
+                    DefaultUserAgent,
+                    effectiveReferer,
+                    origin ?? "",
+                    formBody ?? "",
+                    binaryResponse,
+                    timeoutMs);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[BiliAuth] android_http_start_failed method={method} err={ex.GetType().Name}");
+                reqId = 0;
+            }
+            if (reqId <= 0)
+            {
+                done?.Invoke(null);
+                yield break;
+            }
+
+            int opGenSnap = authOpGeneration;
+            if (trackInteractiveAuth)
+                activeAndroidAuthReqIds.Add(reqId);
+            string rawResult = "";
+            bool completed = false;
+            float deadline = Time.unscaledTime + Math.Max(12f, timeoutSec + 4f);
+            try
+            {
+                while (Time.unscaledTime < deadline)
+                {
+                    if (trackInteractiveAuth && (opGenSnap != authOpGeneration || !activeAndroidAuthReqIds.Contains(reqId)))
+                    {
+                        rawResult = "";
+                        break;
+                    }
+                    try { rawResult = BridgeClass.CallStatic<string>("pollHttpGetResult", reqId) ?? ""; }
+                    catch { rawResult = ""; break; }
+                    if (!string.IsNullOrEmpty(rawResult))
+                    {
+                        completed = true;
+                        break;
+                    }
+                    yield return null;
+                }
+            }
+            finally
+            {
+                if (trackInteractiveAuth) activeAndroidAuthReqIds.Remove(reqId);
+                if (!completed)
+                {
+                    try { BridgeClass.CallStatic("cancelHttpGet", reqId); } catch { }
+                }
+            }
+
+            JObject wrapper = null;
+            if (!string.IsNullOrEmpty(rawResult))
+            {
+                try { wrapper = JObject.Parse(rawResult); } catch { }
+            }
+            done?.Invoke(wrapper);
+        }
+#endif
+
         IEnumerator SendJsonGet(
             string url,
             Action<JObject, long, List<string>, string> done,
             List<BilibiliCookieEntry> cookieJarOverride = null,
             bool captureSetCookies = false,
-            int timeoutSec = 10)
+            int timeoutSec = 10,
+            bool trackAsInteractiveAuth = false,
+            string refererOverride = null)
         {
             if (!IsAllowedApiUrl(url))
             {
@@ -641,82 +982,46 @@ namespace ABPlayer
 #endif
 
 #if UNITY_ANDROID && !UNITY_EDITOR
-            if (captureSetCookies || cookieJarOverride != null)
+            // Always route Android Bilibili API traffic through Java HttpURLConnection (BiliAccountBridge)
+            // so Unity 6 libcurl's CurlCookieCache can never prepend a guest sid Cookie header before SESSDATA.
+            JObject wrapper = null;
+            yield return RunAndroidBridgeHttpRequest(
+                "GET", url, cookieHeader, "", "", binaryResponse: false, timeoutSec, trackAsInteractiveAuth, w => wrapper = w,
+                refererOverride: refererOverride);
+
+            long statusCode = (long?)wrapper?["statusCode"] ?? 0;
+            bool wrapperOk = (bool?)wrapper?["ok"] == true;
+            string body = (string)wrapper?["body"] ?? "";
+            string err = (string)wrapper?["error"] ?? (wrapper == null ? "android_bridge_unavailable" : "");
+            var setCookieList = new List<string>();
+            if (wrapper?["setCookies"] is JArray scArr)
             {
-                long reqId = 0;
-                try
+                foreach (var t in scArr)
                 {
-                    reqId = BridgeClass.CallStatic<long>("startHttpGet", url, cookieHeader, DefaultUserAgent, DefaultReferer);
-                }
-                catch
-                {
-                    reqId = 0;
-                }
-                if (reqId > 0)
-                {
-                    activeAndroidAuthReqId = reqId;
-                    string rawResult = "";
-                    bool completed = false;
-                    float deadline = Time.unscaledTime + Math.Max(12f, timeoutSec + 4f);
-                    try
-                    {
-                        while (Time.unscaledTime < deadline)
-                        {
-                            try { rawResult = BridgeClass.CallStatic<string>("pollHttpGetResult", reqId) ?? ""; }
-                            catch { rawResult = ""; break; }
-                            if (!string.IsNullOrEmpty(rawResult))
-                            {
-                                completed = true;
-                                break;
-                            }
-                            yield return null;
-                        }
-                    }
-                    finally
-                    {
-                        if (activeAndroidAuthReqId == reqId) activeAndroidAuthReqId = 0;
-                        if (!completed)
-                        {
-                            try { BridgeClass.CallStatic("cancelHttpGet", reqId); } catch { }
-                        }
-                    }
-                    JObject wrapper = null;
-                    if (!string.IsNullOrEmpty(rawResult))
-                    {
-                        try { wrapper = JObject.Parse(rawResult); } catch { }
-                    }
-                    long statusCode = (long?)wrapper?["statusCode"] ?? 0;
-                    string body = (string)wrapper?["body"] ?? "";
-                    string err = (string)wrapper?["error"] ?? "";
-                    var setCookieList = new List<string>();
-                    if (wrapper?["setCookies"] is JArray scArr)
-                    {
-                        foreach (var t in scArr)
-                        {
-                            string s = (string)t;
-                            if (!string.IsNullOrEmpty(s)) setCookieList.Add(s);
-                        }
-                    }
-                    JObject parsed = null;
-                    if (!string.IsNullOrWhiteSpace(body))
-                    {
-                        try { parsed = JObject.Parse(body); } catch { }
-                    }
-#if ABPLAYER_FIELD_DEBUG
-                    long elapsedMs = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - startedTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
-                    FieldDebug.FieldDebugRecorder.RecordHttp("bilibili", "GET", safeRoute, statusCode, elapsedMs, statusCode >= 200 && statusCode < 300 && parsed != null, err);
-#endif
-                    done?.Invoke(parsed, statusCode, setCookieList, err);
-                    yield break;
+                    string s = (string)t;
+                    if (!string.IsNullOrEmpty(s)) setCookieList.Add(s);
                 }
             }
+            JObject parsed = null;
+            if (wrapperOk && statusCode >= 200 && statusCode < 300 && !string.IsNullOrWhiteSpace(body))
+            {
+                try { parsed = JObject.Parse(body); } catch { }
+            }
+            bool bridgeOk = wrapperOk && statusCode >= 200 && statusCode < 300 && parsed != null;
+            if (!bridgeOk && string.IsNullOrEmpty(err))
+                err = statusCode > 0 ? $"http_{statusCode}" : "request_failed";
+#if ABPLAYER_FIELD_DEBUG
+            long elapsedMs = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - startedTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            FieldDebug.FieldDebugRecorder.RecordHttp("bilibili", "GET", safeRoute, statusCode, elapsedMs, bridgeOk, err);
 #endif
-
+            done?.Invoke(bridgeOk ? parsed : null, statusCode, setCookieList, err);
+            yield break;
+#else
             using var req = UnityWebRequest.Get(url);
             req.timeout = timeoutSec;
             req.redirectLimit = 0;
             req.SetRequestHeader("User-Agent", DefaultUserAgent);
-            req.SetRequestHeader("Referer", DefaultReferer);
+            req.SetRequestHeader("Referer", !string.IsNullOrEmpty(refererOverride) ? refererOverride : DefaultReferer);
             if (!string.IsNullOrEmpty(cookieHeader))
                 req.SetRequestHeader("Cookie", cookieHeader);
 
@@ -746,6 +1051,7 @@ namespace ABPlayer
             FieldDebug.FieldDebugRecorder.RecordHttp("bilibili", "GET", safeRoute, code, ms, ok, errMsg);
 #endif
             done?.Invoke(ok ? json : null, code, parsedSetCookies, errMsg);
+#endif
         }
 
         public IEnumerator SendBinaryGet(string url, Action<byte[], long, string> done, int timeoutSec = 10)
@@ -762,6 +1068,35 @@ namespace ABPlayer
             string safeRoute = SafeRouteForDebug(url);
 #endif
 
+#if UNITY_ANDROID && !UNITY_EDITOR
+            JObject wrapper = null;
+            yield return RunAndroidBridgeHttpRequest(
+                "GET", url, cookieHeader, "", "", binaryResponse: true, timeoutSec, trackInteractiveAuth: false, w => wrapper = w);
+
+            long code = (long?)wrapper?["statusCode"] ?? 0;
+            bool ok = (bool?)wrapper?["ok"] == true && code >= 200 && code < 300;
+            string errMsg = ok ? "" : ((string)wrapper?["error"] ?? (wrapper == null ? "android_bridge_unavailable" : $"http_{code}"));
+            byte[] data = null;
+            if (ok)
+            {
+                string b64 = (string)wrapper?["bodyBase64"] ?? "";
+                if (string.IsNullOrEmpty(b64))
+                {
+                    data = Array.Empty<byte>();
+                }
+                else
+                {
+                    try { data = Convert.FromBase64String(b64); }
+                    catch (FormatException) { ok = false; errMsg = "base64_decode_failed"; }
+                }
+            }
+#if ABPLAYER_FIELD_DEBUG
+            long ms = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - startedTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            FieldDebug.FieldDebugRecorder.RecordHttp("bilibili", "GET", safeRoute, code, ms, ok, errMsg);
+#endif
+            done?.Invoke(ok ? (data ?? Array.Empty<byte>()) : null, code, errMsg);
+            yield break;
+#else
             using var req = UnityWebRequest.Get(url);
             req.timeout = timeoutSec;
             req.redirectLimit = 0;
@@ -781,6 +1116,7 @@ namespace ABPlayer
             FieldDebug.FieldDebugRecorder.RecordHttp("bilibili", "GET", safeRoute, code, ms, ok, errMsg);
 #endif
             done?.Invoke(ok ? (data ?? Array.Empty<byte>()) : null, code, errMsg);
+#endif
         }
 
         IEnumerator SendFormPost(
@@ -809,13 +1145,37 @@ namespace ABPlayer
                     sb.Append(BilibiliWbiSigner.FormUrlEncode(kv.Value ?? ""));
                 }
             }
-            byte[] bodyBytes = Encoding.UTF8.GetBytes(sb.ToString());
+            string formText = sb.ToString();
             string cookieHeader = BuildCookieHeaderForUrl(url, cookies);
 #if ABPLAYER_FIELD_DEBUG
             long startedTs = System.Diagnostics.Stopwatch.GetTimestamp();
             string safeRoute = SafeRouteForDebug(url);
 #endif
 
+#if UNITY_ANDROID && !UNITY_EDITOR
+            JObject wrapper = null;
+            yield return RunAndroidBridgeHttpRequest(
+                "POST", url, cookieHeader, DefaultOriginHeader, formText, binaryResponse: false, timeoutSec, trackInteractiveAuth: false, w => wrapper = w);
+
+            long code = (long?)wrapper?["statusCode"] ?? 0;
+            bool wrapperOk = (bool?)wrapper?["ok"] == true;
+            string raw = (string)wrapper?["body"] ?? "";
+            JObject json = null;
+            if (wrapperOk && code >= 200 && code < 300 && !string.IsNullOrWhiteSpace(raw))
+            {
+                try { json = JObject.Parse(raw); }
+                catch (JsonException) { }
+            }
+            bool ok = wrapperOk && code >= 200 && code < 300;
+            string errMsg = ok ? "" : ((string)wrapper?["error"] ?? (wrapper == null ? "android_bridge_unavailable" : $"http_{code}"));
+#if ABPLAYER_FIELD_DEBUG
+            long ms = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - startedTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            FieldDebug.FieldDebugRecorder.RecordHttp("bilibili", "POST", safeRoute, code, ms, ok, errMsg);
+#endif
+            done?.Invoke(ok ? json : null, code, errMsg);
+            yield break;
+#else
+            byte[] bodyBytes = Encoding.UTF8.GetBytes(formText);
             using var req = new UnityWebRequest(url, UnityWebRequest.kHttpVerbPOST)
             {
                 uploadHandler = new UploadHandlerRaw(bodyBytes),
@@ -847,6 +1207,7 @@ namespace ABPlayer
             FieldDebug.FieldDebugRecorder.RecordHttp("bilibili", "POST", safeRoute, code, ms, ok, errMsg);
 #endif
             done?.Invoke(ok ? json : null, code, errMsg);
+#endif
         }
 
         // ---------------------------------------------------------------------
@@ -855,6 +1216,7 @@ namespace ABPlayer
 
         public IEnumerator EnsureVisitorCookies()
         {
+            FlushPendingPersistedClear();
             if (spiInFlight)
             {
                 float waitDeadline = Time.unscaledTime + 15f;
@@ -976,13 +1338,26 @@ namespace ABPlayer
                 }
                 float waitDeadline = Time.unscaledTime + Math.Max(12f, timeoutSec + 4f);
                 while (navInFlight && Time.unscaledTime < waitDeadline) yield return null;
-                done?.Invoke(lastNavAuthVersion == AuthVersion ? lastNavJson : null, lastNavHttpCode);
+                done?.Invoke(lastNavResultAuthVersion == AuthVersion ? lastNavResultJson : null, lastNavResultHttpCode);
                 yield break;
             }
 
             navInFlight = true;
             yield return RunNavFetchHostRoutine(timeoutSec);
-            done?.Invoke(lastNavAuthVersion == AuthVersion ? lastNavJson : null, lastNavHttpCode);
+            done?.Invoke(lastNavResultAuthVersion == AuthVersion ? lastNavResultJson : null, lastNavResultHttpCode);
+        }
+
+        void CacheVerifiedNav(JObject nav, long statusCode)
+        {
+            if (nav == null || statusCode != 200) return;
+            lastNavHttpCode = statusCode;
+            lastNavJson = nav;
+            lastNavFetchedAt = Time.unscaledTime;
+            lastNavAuthVersion = AuthVersion;
+            lastNavResultHttpCode = statusCode;
+            lastNavResultJson = nav;
+            lastNavResultAuthVersion = AuthVersion;
+            UpdateWbiKeysFromNavData(nav["data"] as JObject);
         }
 
         IEnumerator RunNavFetchHostRoutine(int timeoutSec)
@@ -995,13 +1370,35 @@ namespace ABPlayer
                 yield return SendJsonGet(ApiOrigin + "/x/web-interface/nav", (j, c, _, __) => { json = j; statusCode = c; }, timeoutSec: timeoutSec);
                 if (authSnap == AuthVersion)
                 {
-                    lastNavHttpCode = statusCode;
+                    lastNavResultHttpCode = statusCode;
+                    lastNavResultJson = json;
+                    lastNavResultAuthVersion = AuthVersion;
                     if (json != null)
                     {
-                        lastNavJson = json;
-                        lastNavFetchedAt = Time.unscaledTime;
-                        lastNavAuthVersion = AuthVersion;
-                        UpdateWbiKeysFromNavData(json["data"] as JObject);
+                        var navData = json["data"] as JObject;
+                        UpdateWbiKeysFromNavData(navData);
+                        // Advance navVerifiedEpoch atomically on fresh verified /nav BEFORE releasing navInFlight
+                        // so a concurrent older confirmation coroutine resuming on the same frame sees fresh evidence.
+                        if (TryParseVerifiedNav(json, statusCode, out _, out _))
+                            navVerifiedEpoch++;
+                        // Only cache verified healthy code==0 responses for 10s dedup; never cache -101,
+                        // guest isLogin==false when auth cookies exist, or risk-control responses so a later
+                        // VerifyPersistedSession never treats a stale failure as fresh first evidence.
+                        bool cacheableCode = statusCode == 200 && TryReadInt(json["code"], out int navCode) && navCode == 0;
+                        bool cacheableLogin = !HasAuthCookie(cookies) ||
+                            (TryReadBool(navData?["isLogin"], out bool navIsLogin) && navIsLogin);
+                        if (cacheableCode && cacheableLogin)
+                        {
+                            lastNavHttpCode = statusCode;
+                            lastNavJson = json;
+                            lastNavFetchedAt = Time.unscaledTime;
+                            lastNavAuthVersion = AuthVersion;
+                        }
+                        else
+                        {
+                            lastNavJson = null;
+                            lastNavAuthVersion = -1;
+                        }
                     }
                     else
                     {
@@ -1032,31 +1429,95 @@ namespace ABPlayer
             }
 
             JObject json = null;
-            yield return FetchNavDeduplicated(forceRefresh, (j, _) => json = j, timeoutSec: 6);
+            long navStatus = 0;
+            yield return FetchNavDeduplicated(forceRefresh, (j, c) => { json = j; navStatus = c; }, timeoutSec: 6);
             var data = json?["data"] as JObject;
             string mixin = UpdateWbiKeysFromNavData(data);
             if (string.IsNullOrEmpty(mixin) && !string.IsNullOrEmpty(wbiImgKey) && !string.IsNullOrEmpty(wbiSubKey))
                 mixin = BilibiliWbiSigner.ComputeMixinKey(wbiImgKey, wbiSubKey);
 
-            if (data != null && LoggedIn && (bool?)data["isLogin"] == true)
+            if (LoggedIn && TryParseVerifiedNav(json, navStatus, out var verifiedData, out _))
             {
-                long mid = (long?)data["mid"] ?? 0;
-                string uname = ((string)data["uname"] ?? "").Trim();
-                if (mid > 0 && (Mid != mid || (!string.IsNullOrEmpty(uname) && UserName != uname)))
-                {
-                    Mid = mid;
-                    if (!string.IsNullOrEmpty(uname)) UserName = uname;
-                    AuthChanged?.Invoke();
-                }
+                SyncVerifiedNavIdentity(verifiedData);
             }
             done?.Invoke(mixin);
+        }
+
+        void SyncVerifiedNavIdentity(JObject data)
+        {
+            if (data == null) return;
+            if (!TryReadLong(data["mid"], out long mid) || mid <= 0L) return;
+            navVerifiedEpoch++;
+            bool vip = ParseIsVip(data);
+            string uname = ((string)data["uname"] ?? "").Trim();
+            bool midChanged = Mid != mid;
+            bool vipChanged = IsVip != vip;
+            bool nameChanged = !string.IsNullOrEmpty(uname) && UserName != uname;
+
+            if (midChanged)
+            {
+                string verifiedMidStr = mid.ToString(CultureInfo.InvariantCulture);
+                string existingUid = GetCookieValue(cookies, "DedeUserID");
+                if (!string.Equals(existingUid, verifiedMidStr, StringComparison.Ordinal))
+                {
+                    if (!string.IsNullOrEmpty(existingUid))
+                        cookies.RemoveAll(c => c != null && string.Equals(c.name, "DedeUserID__ckMd5", StringComparison.OrdinalIgnoreCase));
+                    UpsertCookie(cookies, new BilibiliCookieEntry
+                    {
+                        name = "DedeUserID",
+                        value = verifiedMidStr,
+                        domain = ".bilibili.com",
+                        path = "/",
+                        secure = true,
+                        expiresAtEpochSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 180L * 86400L
+                    });
+                    SavePersistedCookies();
+                }
+                Mid = mid;
+                AuthVersion++;
+                favoriteFolders.Clear();
+                favFoldersLoaded = false;
+                favFoldersAuthVersion = -1;
+                viewCache.Clear();
+                dashCache.Clear();
+            }
+            IsVip = vip;
+            SessionVerified = true;
+            if (!string.IsNullOrEmpty(uname)) UserName = uname;
+            else if (string.IsNullOrEmpty(UserName)) UserName = "UID " + mid;
+
+            if (midChanged || vipChanged || nameChanged)
+                AuthChanged?.Invoke();
+        }
+
+        static bool ParseIsVip(JObject navData)
+        {
+            if (navData == null) return false;
+            var vipObj = navData["vip"] as JObject;
+            int status = TryReadInt(navData["vipStatus"], out int vs) ? vs
+                : (vipObj != null && TryReadInt(vipObj["status"], out int nestedVs) ? nestedVs : 0);
+            return status == 1;
+        }
+
+        static string GenerateRandomDmBase64(int minLen, int maxLen)
+        {
+            int len;
+            byte[] buf;
+            lock (DmRand)
+            {
+                len = DmRand.Next(minLen, maxLen + 1);
+                buf = new byte[len];
+                for (int i = 0; i < len; i++)
+                    buf[i] = (byte)DmAlphabet[DmRand.Next(DmAlphabet.Length)];
+            }
+            return Convert.ToBase64String(buf).TrimEnd('=');
         }
 
         string UpdateWbiKeysFromNavData(JObject data)
         {
             var wbiImg = data?["wbi_img"] as JObject;
-            string imgKey = BilibiliWbiSigner.ExtractKeyFromUrl((string)wbiImg?["img_url"]);
-            string subKey = BilibiliWbiSigner.ExtractKeyFromUrl((string)wbiImg?["sub_url"]);
+            string imgKey = BilibiliWbiSigner.ExtractKeyFromUrl(TryReadString(wbiImg?["img_url"]));
+            string subKey = BilibiliWbiSigner.ExtractKeyFromUrl(TryReadString(wbiImg?["sub_url"]));
             if (imgKey.Length >= 16 && subKey.Length >= 16)
             {
                 wbiImgKey = imgKey;
@@ -1073,8 +1534,8 @@ namespace ABPlayer
                 ? new Dictionary<string, string>(queryParams, StringComparer.Ordinal)
                 : new Dictionary<string, string>(StringComparer.Ordinal);
             if (!copy.ContainsKey("dm_img_list")) copy["dm_img_list"] = DefaultDmImgList;
-            if (!copy.ContainsKey("dm_img_str")) copy["dm_img_str"] = DefaultDmImgStr;
-            if (!copy.ContainsKey("dm_cover_img_str")) copy["dm_cover_img_str"] = DefaultDmCoverImgStr;
+            if (!copy.ContainsKey("dm_img_str")) copy["dm_img_str"] = GenerateRandomDmBase64(16, 64);
+            if (!copy.ContainsKey("dm_cover_img_str")) copy["dm_cover_img_str"] = GenerateRandomDmBase64(32, 128);
             if (!copy.ContainsKey("dm_img_inter")) copy["dm_img_inter"] = DefaultDmImgInter;
             return copy;
         }
@@ -1084,7 +1545,8 @@ namespace ABPlayer
             string legacyPath,
             Dictionary<string, string> queryParams,
             Action<JObject, long> done,
-            int timeoutSec = 10)
+            int timeoutSec = 10,
+            string refererOverride = null)
         {
             yield return EnsureVisitorCookies();
 
@@ -1102,9 +1564,10 @@ namespace ABPlayer
                     long wts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                     string signedQuery = BilibiliWbiSigner.SignQuery(wbiParams, mixinKey, wts, out _);
                     string url = ApiOrigin + wbiPath + (signedQuery.Length > 0 ? "?" + signedQuery : "");
-                    yield return SendJsonGet(url, (j, c, _, __) => { result = j; statusCode = c; }, timeoutSec: timeoutSec);
+                    yield return SendJsonGet(url, (j, c, _, __) => { result = j; statusCode = c; },
+                        timeoutSec: timeoutSec, refererOverride: refererOverride);
 
-                    int apiCode = (int?)result?["code"] ?? -1;
+                    int apiCode = TryReadInt(result?["code"], out int parsedApiCode) ? parsedApiCode : -1;
                     bool wbiRejected = statusCode == 403 || statusCode == 412 || apiCode == -403 || apiCode == -352;
                     if (result != null && apiCode == 0)
                     {
@@ -1130,8 +1593,9 @@ namespace ABPlayer
                 string fallbackUrl = ApiOrigin + legacyPath + (query.Length > 0 ? "?" + query : "");
                 JObject fbJson = null;
                 long fbCode = 0;
-                yield return SendJsonGet(fallbackUrl, (j, c, _, __) => { fbJson = j; fbCode = c; }, timeoutSec: timeoutSec);
-                if (fbJson != null && ((int?)fbJson["code"] ?? -1) == 0)
+                yield return SendJsonGet(fallbackUrl, (j, c, _, __) => { fbJson = j; fbCode = c; },
+                    timeoutSec: timeoutSec, refererOverride: refererOverride);
+                if (fbJson != null && TryReadInt(fbJson["code"], out int fbApiCode) && fbApiCode == 0)
                 {
                     done?.Invoke(fbJson, fbCode);
                     yield break;
@@ -1178,7 +1642,7 @@ namespace ABPlayer
                         try
                         {
                             var probe = JObject.Parse(Encoding.UTF8.GetString(result));
-                            int apiCode = (int?)probe["code"] ?? 0;
+                            int apiCode = TryReadInt(probe["code"], out int probeCode) ? probeCode : 0;
                             if (apiCode == -403 || apiCode == -352) jsonWbiError = true;
                         }
                         catch { }
@@ -1316,6 +1780,37 @@ namespace ABPlayer
                 yield break;
             }
 
+#if UNITY_ANDROID && !UNITY_EDITOR
+            string hopUrl = current;
+            string lastAllowedBiliUrl = "";
+            for (int hop = 0; hop < 3; hop++)
+            {
+                JObject wrapper = null;
+                yield return RunAndroidBridgeHttpRequest(
+                    "HEAD", hopUrl, "", "", "", binaryResponse: false, timeoutSec: 6, trackInteractiveAuth: false, w => wrapper = w);
+                long status = TryReadLong(wrapper?["statusCode"], out long parsedStatus) ? parsedStatus : 0L;
+                if (status < 300 || status >= 400)
+                    break;
+                string loc = ((string)wrapper?["location"] ?? "").Trim();
+                if (string.IsNullOrEmpty(loc))
+                    break;
+                if (!Uri.TryCreate(hopUrl, UriKind.Absolute, out var baseUri) ||
+                    !Uri.TryCreate(baseUri, loc, out var resolvedUri))
+                    break;
+                string nextUrl = resolvedUri.AbsoluteUri;
+                if (!IsAllowedApiUrl(nextUrl))
+                    break;
+                if (BvRe.IsMatch(nextUrl) || AvRe.IsMatch(nextUrl) || EpRe.IsMatch(nextUrl) || SsRe.IsMatch(nextUrl))
+                {
+                    done?.Invoke(nextUrl);
+                    yield break;
+                }
+                if (nextUrl.IndexOf("bilibili.com", StringComparison.OrdinalIgnoreCase) >= 0)
+                    lastAllowedBiliUrl = nextUrl;
+                hopUrl = nextUrl;
+            }
+            done?.Invoke(!string.IsNullOrEmpty(lastAllowedBiliUrl) ? lastAllowedBiliUrl : shortUrl);
+#else
             using var req = UnityWebRequest.Head(current);
             req.timeout = 6;
             req.SetRequestHeader("User-Agent", DefaultUserAgent);
@@ -1329,6 +1824,17 @@ namespace ABPlayer
                 yield break;
             }
             done?.Invoke(shortUrl);
+#endif
+        }
+
+        public static bool IsPgcUri(string rawText) => TryExtractPgcId(rawText, out _, out _);
+
+        public static string CleanAuthorDisplayName(string rawAuthor)
+        {
+            string s = (rawAuthor ?? "").Trim();
+            int dot = s.IndexOf(" · ", StringComparison.Ordinal);
+            if (dot > 0) s = s.Substring(0, dot).Trim();
+            return s;
         }
 
         CatalogMedia ParseArchiveMedia(JObject row)
@@ -1338,6 +1844,8 @@ namespace ABPlayer
             var owner = row["owner"] as JObject;
             string title = StripHtmlTags((string)row["title"] ?? bvid);
             string author = ((string)owner?["name"] ?? (string)row["author"] ?? "B站UP主").Trim();
+            long authorMid = TryReadLong(owner?["mid"], out long ownerMid) ? ownerMid
+                : (TryReadLong(row["mid"], out long rowMid) ? rowMid : 0L);
             string cover = NormalizeImageUrl((string)row["pic"]);
             string avatar = NormalizeImageUrl((string)owner?["face"] ?? (string)row["pic"]);
             double dur = ParseDuration(row["duration"]);
@@ -1345,12 +1853,12 @@ namespace ABPlayer
             string uri = ((string)row["uri"] ?? "").Trim();
             if (string.IsNullOrEmpty(uri) || !uri.StartsWith("http", StringComparison.OrdinalIgnoreCase))
                 uri = "https://www.bilibili.com/video/" + bvid;
-            return BuildCatalogMedia(bvid, uri, title, author, cover, avatar, dur, desc);
+            return BuildCatalogMedia(bvid, uri, title, author, cover, avatar, dur, desc, authorMid);
         }
 
         static CatalogMedia BuildCatalogMedia(
             string idFallback, string uri, string title, string author,
-            string coverUrl, string avatarUrl, double durationSec, string description)
+            string coverUrl, string avatarUrl, double durationSec, string description, long authorMid = 0L)
         {
             string cleanTitle = string.IsNullOrWhiteSpace(title) ? idFallback : title.Trim();
             bool isNative3D = DetectNative3D(cleanTitle, description, out string stereoMode);
@@ -1361,6 +1869,7 @@ namespace ABPlayer
                 Uri = uri,
                 Title = cleanTitle,
                 Author = string.IsNullOrWhiteSpace(author) ? "B站UP主" : author.Trim(),
+                AuthorMid = authorMid > 0 ? authorMid : 0L,
                 Cover = NormalizeImageUrl(coverUrl),
                 Avatar = NormalizeImageUrl(string.IsNullOrEmpty(avatarUrl) ? coverUrl : avatarUrl),
                 Duration = (float)Math.Max(0d, durationSec),

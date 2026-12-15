@@ -248,6 +248,7 @@ namespace ABPlayer
             VideoTexture = null;
             BindVideoTextureToMaterials(null);
             DropNativeSurface();
+            NativeReportedDurationMs = 0L;
             ShowTime(0, 0);
             _videoProgressController?.SetTotalDuration(0);
             _videoProgressController?.UpdateProgressFromNative(0);
@@ -469,6 +470,7 @@ namespace ABPlayer
             lastNativeAspect = aspect;
             SetStereoLayout(layout);
             AspectRatio.Value = vr180Preview ? 14f / 9f : aspect;
+            NativeReportedDurationMs = 0L;
             ShowTime(position, currentTrackedDurationMs);
             TrackSwitchCommitted?.Invoke(currentTrackedContentId, currentTrackedPlaySessionId, CurrentTrackId);
         }
@@ -844,8 +846,10 @@ namespace ABPlayer
         {
             // Media Foundation can still report the old frame time at seekCompleted while paused.
             long positionMs = (long)(position * 1000);
+            long durMs = (long)(duration * 1000);
+            if (durMs > 0) NativeReportedDurationMs = durMs;
             if (!AcceptDecoderPosition(positionMs)) return;
-            ShowTime(positionMs, (long)(duration * 1000));
+            ShowTime(positionMs, durMs);
             float progress = currentTrackedDurationMs > 0 ? Mathf.Clamp01((float)PositionMs / currentTrackedDurationMs) : 0;
             _videoProgressController?.UpdateProgressFromNative(progress);
             _panoModeController?.UpdateProgressFromNative(progress);

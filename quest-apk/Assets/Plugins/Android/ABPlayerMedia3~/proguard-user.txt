@@ -28,6 +28,7 @@
 -keep,allowoptimization class androidx.media3.exoplayer.dash.DashMediaSource
 -keep,allowoptimization class androidx.media3.exoplayer.dash.DashMediaSource$Factory { public <init>(...); }
 -keep,allowoptimization class androidx.media3.exoplayer.hls.HlsMediaSource
+-keep,allowoptimization class androidx.media3.exoplayer.hls.HlsMediaSource$Factory { public <init>(...); }
 -keep,allowoptimization class androidx.media3.exoplayer.source.MergingMediaSource
 -keep,allowoptimization class androidx.media3.exoplayer.source.ConcatenatingMediaSource2
 -keep,allowoptimization class androidx.media3.exoplayer.source.FilteringMediaSource

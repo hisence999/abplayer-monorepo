@@ -553,6 +553,7 @@ def create_app(
     def _build_hls2d_session(
         feeds_obj: Any, source: str, uri: str, max_height: int | None, previous: Hls2DSession | None = None,
     ) -> Hls2DSession:
+        auth_gen = hls2d_store.generation
         if previous is None:
             cached = hls2d_store.get_by_key(source, uri, max_height)
             if cached is not None:
@@ -634,7 +635,10 @@ def create_app(
             allowed_origins=allowed_origins,
             origin=origin,
         )
-        return hls2d_store.put((source, uri, max_height), session)
+        stored = hls2d_store.put((source, uri, max_height), session, expected_generation=auth_gen)
+        if stored is None:
+            raise MediaRouteError("登录状态已变更，请重新加载播放列表")
+        return stored
 
     @app.get("/api/spatial/stream2d.m3u8")
     async def stream_2d_hls_master(
@@ -877,8 +881,13 @@ def create_app(
 
     @app.get("/api/spatial/auth/bilibili/qr/poll")
     def bilibili_qr_poll(qrcode_key: str = Query(...)) -> dict[str, Any]:
-        auth_obj, _ = _get_auth_and_feeds()
-        return auth_obj.poll_bilibili_qr(qrcode_key)
+        auth_obj, feeds_obj = _get_auth_and_feeds()
+        res = auth_obj.poll_bilibili_qr(qrcode_key)
+        if isinstance(res, dict) and (res.get("status") == "confirmed" or res.get("logged_in") is True):
+            hls2d_store.clear()
+            if hasattr(feeds_obj, "clear_auth_cache"):
+                feeds_obj.clear_auth_cache()
+        return res
 
     @app.post("/api/spatial/auth/cookies")
     async def auth_cookies(request: Request) -> dict[str, Any]:

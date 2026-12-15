@@ -27,6 +27,7 @@ namespace ABPlayer
         [JsonIgnore] public bool? LibraryFavorite;
         [JsonIgnore] public double ResumeSeconds;
         [JsonIgnore] public long BilibiliCid;
+        public long AuthorMid;
         // Only used while sampling the short-video feed. Never part of a cache key or service request.
         internal int ShortTag;
         internal long ShortUploader;
@@ -913,6 +914,7 @@ namespace ABPlayer
                 Uri = partUri,
                 Title = media.Title,
                 Author = media.Author,
+                AuthorMid = media.AuthorMid,
                 Cover = media.Cover,
                 Avatar = media.Avatar,
                 Layout = media.Layout,

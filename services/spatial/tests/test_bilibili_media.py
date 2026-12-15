@@ -256,3 +256,156 @@ def test_bilibili_download_falls_back_to_yt_dlp(tmp_path: Path, monkeypatch) -> 
     speed = media.download("https://www.bilibili.com/video/BV1GJ411x7h7", out)
     assert speed == 2048.0
     assert out.read_bytes() == b"fallback_ok"
+
+
+def test_dash_playurl_omits_try_look_when_logged_in_and_supplements_4k_sdr(monkeypatch) -> None:
+    media = BilibiliMedia("ffmpeg", "ffprobe")
+    monkeypatch.setattr(media, "_get_wbi_mixin_key", lambda cookies: "0123456789abcdef0123456789abcdef")
+
+    seen_calls: list[tuple[str, dict[str, object], dict[str, str]]] = []
+
+    def fake_get(url, params=None, headers=None, cookies=None, timeout=None):
+        seen_calls.append((url, dict(params or {}), dict(cookies or {})))
+        qn = int((params or {}).get("qn") or 0)
+        resp = MagicMock()
+        if not (cookies or {}).get("SESSDATA"):
+            resp.json.return_value = {
+                "code": 0,
+                "data": {
+                    "support_formats": [{"quality": 120}, {"quality": 80}, {"quality": 64}],
+                    "dash": {
+                        "video": [
+                            {"id": 80, "width": 1920, "height": 1080, "codecid": 7, "codecs": "avc1.640028", "bandwidth": 3000000, "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/80.m4s"},
+                        ],
+                        "audio": [
+                            {"id": 30280, "bandwidth": 128000, "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/a.m4s"},
+                        ],
+                    },
+                },
+            }
+            return resp
+        if qn == 120:
+            resp.json.return_value = {
+                "code": 0,
+                "data": {
+                    "support_formats": [{"quality": 126}, {"quality": 125}, {"quality": 120}, {"quality": 80}],
+                    "dash": {
+                        "video": [
+                            {"id": 120, "width": 3840, "height": 2160, "codecid": 12, "codecs": "hev1.1.6.L150.90", "bandwidth": 16000000, "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/120.m4s"},
+                        ],
+                        "audio": [
+                            {"id": 30280, "bandwidth": 128000, "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/a.m4s"},
+                        ],
+                    },
+                },
+            }
+            return resp
+        # Initial VIP response returns DV(126) + HDR(125) + 1080P(80), omitting 4K SDR(120) despite listing it in support_formats.
+        resp.json.return_value = {
+            "code": 0,
+            "data": {
+                "support_formats": [{"quality": 126}, {"quality": 125}, {"quality": 120}, {"quality": 80}],
+                "dash": {
+                    "video": [
+                        {"id": 126, "width": 3840, "height": 2160, "codecid": 12, "codecs": "dvh1.05.06", "bandwidth": 22000000, "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/126.m4s"},
+                        {"id": 125, "width": 3840, "height": 2160, "codecid": 12, "codecs": "hev1.2.4.L153.B0", "bandwidth": 20000000, "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/125.m4s"},
+                        {"id": 80, "width": 1920, "height": 1080, "codecid": 7, "codecs": "avc1.640028", "bandwidth": 5000000, "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/80.m4s"},
+                    ],
+                    "audio": [
+                        {"id": 30280, "bandwidth": 128000, "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/a.m4s"},
+                    ],
+                },
+            },
+        }
+        return resp
+
+    with patch("spatial_3d_server.bilibili_media.requests.get", side_effect=fake_get):
+        # 1) Guest request retains try_look=1 and PiliPlus web params
+        media._fetch_playurl("BV1GJ411x7h7", 1001, {"buvid3": "b3"}, dash=True)
+        assert len(seen_calls) == 1
+        _, guest_params, _ = seen_calls[0]
+        assert str(guest_params.get("try_look")) == "1"
+        assert str(guest_params.get("fnval")) == "4048"
+        assert str(guest_params.get("fourk")) == "1"
+        assert guest_params.get("gaia_source") == "pre-load"
+        assert str(guest_params.get("web_location")) == "1315873"
+
+        # 2) Logged-in VIP request MUST omit try_look and supplement missing qn=120 from support_formats
+        seen_calls.clear()
+        vip_data = media._fetch_playurl("BV1GJ411x7h7", 1001, {"SESSDATA": "vip_sess", "buvid3": "b3"}, dash=True)
+        assert len(seen_calls) == 2
+        for _, p, _ in seen_calls:
+            assert "try_look" not in p
+            assert str(p.get("fnval")) == "4048"
+            assert str(p.get("fourk")) == "1"
+        assert int(seen_calls[1][1].get("qn") or 0) == 120
+        picked = media._pick_dash_entry(vip_data, max_height=2160)
+        assert picked is not None
+        assert picked[0]["id"] == 120
+        assert picked[0]["baseUrl"].endswith("/120.m4s")
+
+
+def test_collect_urls_demotes_pcdn_behind_mirror() -> None:
+    urls = BilibiliMedia._collect_urls(
+        {
+            "baseUrl": "https://xy123x45x67x89xy.mcdn.bilivideo.cn/4k.m4s",
+            "backupUrl": [
+                "https://cn-gd-ct-01.szbdyd.com/4k.m4s",
+                "https://upos-sz-mirrorcos.bilivideo.com/4k.m4s",
+                "https://upos-hz-mirrorakam.akamaized.com/4k.m4s",
+            ],
+        }
+    )
+    assert urls[0] == "https://upos-sz-mirrorcos.bilivideo.com/4k.m4s"
+    assert "https://upos-hz-mirrorakam.akamaized.com/4k.m4s" in urls
+    assert urls[-2:] == [
+        "https://xy123x45x67x89xy.mcdn.bilivideo.cn/4k.m4s",
+        "https://cn-gd-ct-01.szbdyd.com/4k.m4s",
+    ]
+
+
+def test_supplement_triggers_when_only_support_formats_advertises_120_and_replaces_invalid_track() -> None:
+    # 1) Logged-in response returning only 1080P(80) while support_formats advertises 120 must still supplement 120.
+    data_only_80 = {
+        "support_formats": [{"quality": 120}, {"quality": 80}],
+        "dash": {
+            "video": [
+                {"id": 80, "height": 1080, "codecid": 7, "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/80.m4s"},
+            ],
+        },
+    }
+    assert BilibiliMedia._find_missing_4k_supplement_qns(data_only_80) == [120]
+
+    # 2) An unplayable 120 track (empty URL) must NOT suppress supplementation and must be replaced on merge.
+    data_invalid_120 = {
+        "support_formats": [{"quality": 120}, {"quality": 80}],
+        "dash": {
+            "video": [
+                {"id": 120, "height": 2160, "codecid": 12, "baseUrl": ""},
+                {"id": 80, "height": 1080, "codecid": 7, "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/80.m4s"},
+            ],
+        },
+    }
+    assert BilibiliMedia._find_missing_4k_supplement_qns(data_invalid_120) == [120]
+    BilibiliMedia._merge_dash_videos(
+        data_invalid_120,
+        {
+            "dash": {
+                "video": [
+                    {"id": 120, "height": 2160, "codecid": 12, "codecs": "hev1.1.6.L150.90", "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/120.m4s"},
+                ]
+            }
+        },
+    )
+    picked = BilibiliMedia._pick_dash_entry(data_invalid_120, max_height=2160)
+    assert picked is not None and picked[0]["id"] == 120
+
+    # 3) DV-only DASH response must return None instead of feeding Dolby Vision into SDR FFmpeg.
+    dv_only = {
+        "dash": {
+            "video": [
+                {"id": 126, "height": 2160, "codecid": 12, "codecs": "dvh1.05.06", "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/126.m4s"},
+            ]
+        }
+    }
+    assert BilibiliMedia._pick_dash_entry(dv_only, max_height=2160) is None

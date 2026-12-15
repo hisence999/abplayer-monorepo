@@ -66,8 +66,10 @@ namespace ABPlayer
 
         internal bool HasActiveRoomMesh => hasRoomMesh && meshCurrentlyVisible && currentWeight > 0.01f;
         internal string DiagnosticStatus => diagnosticStatus;
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
-        internal bool RoomLookupPending
+        // Share the permission prompt, provider and retry policy. Windows do not
+        // turn on film relighting or change its saved preference.
+        internal MRUKRoom WindowRoom => mruk ? mruk.GetCurrentRoom() : null;
+        internal bool WindowRequestPending
         {
             get
             {
@@ -77,6 +79,16 @@ namespace ABPlayer
                 return loadingRoom || (retryCount > 0 && !loadAttempted);
             }
         }
+        internal void RequestWindowRoom()
+        {
+            if (loadingRoom || hasRoomMesh) return;
+            loadAttempted = false;
+            retryCount = 0;
+            nextRetryTime = 0f;
+            TryActivateRoomMesh();
+        }
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+        internal bool RoomLookupPending => WindowRequestPending;
 #endif
 
         internal void Initialize(Relighted owner)
@@ -120,8 +132,9 @@ namespace ABPlayer
         void OnApplicationFocus(bool focused)
         {
             if (!focused || !isActiveAndEnabled) return;
-            if (VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible) return;
-            if (Relighted.GetImmersiveRelightMode() && !hasRoomMesh && !loadingRoom)
+            bool windows = VirtualEnvironmentManager.RoomWindowsRequested;
+            if (VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible && !windows) return;
+            if ((windows || Relighted.GetImmersiveRelightMode()) && !hasRoomMesh && !loadingRoom)
             {
 #if UNITY_ANDROID && !UNITY_EDITOR
                 if (Permission.HasUserAuthorizedPermission(OVRPermissionsRequester.ScenePermission))
@@ -147,7 +160,7 @@ namespace ABPlayer
                 {
                     permissionRequested = false;
                     permissionDeniedThisSession = false;
-                    if (this && isActiveAndEnabled && Relighted.GetImmersiveRelightMode())
+                    if (this && isActiveAndEnabled && (Relighted.GetImmersiveRelightMode() || VirtualEnvironmentManager.RoomWindowsRequested))
                         _ = LoadDeviceRoomAsync();
                 };
                 callbacks.PermissionDenied += permissionName =>
@@ -360,7 +373,8 @@ namespace ABPlayer
 
             bool suppressForVirtualEnv = VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible;
             bool immersiveMode = !suppressForVirtualEnv && Relighted.GetImmersiveRelightMode();
-            if (immersiveMode && !hasRoomMesh && !loadingRoom && !loadAttempted && Time.unscaledTime >= nextRetryTime)
+            if ((immersiveMode || VirtualEnvironmentManager.RoomWindowsRequested) &&
+                !hasRoomMesh && !loadingRoom && !loadAttempted && Time.unscaledTime >= nextRetryTime)
                 TryActivateRoomMesh();
 
             bool playing = player && player.HasFrame && player.VideoTexture &&

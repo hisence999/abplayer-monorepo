@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using Newtonsoft.Json.Linq;
+using UnityEngine;
 using UnityEngine.Networking;
 
 namespace ABPlayer
@@ -13,14 +14,26 @@ namespace ABPlayer
         // Session Restore, QR Login, Logout & Playback Heartbeat
         // ---------------------------------------------------------------------
 
+        static bool IsExplicitUnauthenticatedNav(JObject nav, long statusCode)
+        {
+            if (nav == null || statusCode == 0 || statusCode >= 500) return false;
+            if (!TryReadInt(nav["code"], out int code)) return false;
+            if (code == -101) return true;
+            var data = nav["data"] as JObject;
+            return statusCode == 200 && code == 0 && data != null &&
+                   TryReadBool(data["isLogin"], out bool isLogin) && !isLogin;
+        }
+
         public IEnumerator VerifyPersistedSession()
         {
             if (!HasAuthCookie(cookies))
             {
+                FlushPendingPersistedClear();
                 SessionVerified = true;
-                if (LoggedIn || Mid != 0)
+                if (LoggedIn || IsVip || Mid != 0)
                 {
                     LoggedIn = false;
+                    IsVip = false;
                     Mid = 0;
                     UserName = "";
                     AuthChanged?.Invoke();
@@ -28,70 +41,188 @@ namespace ABPlayer
                 yield break;
             }
 
+            int authSnap = AuthVersion;
+            int verifiedSnap = navVerifiedEpoch;
             JObject nav = null;
             long statusCode = 0;
-            yield return FetchNavDeduplicated(forceRefresh: false, (j, c) => { nav = j; statusCode = c; }, timeoutSec: 8);
+            // Always fetch a fresh /nav probe rather than relying on a cached result when checking revocation.
+            yield return FetchNavDeduplicated(forceRefresh: true, (j, c) => { nav = j; statusCode = c; }, timeoutSec: 8);
+            if (authSnap != AuthVersion)
+            {
+                yield break;
+            }
 
             // Offline / transient network error on cold start: preserve stored state without revoking.
             if (nav == null || statusCode == 0 || statusCode >= 500)
             {
+                Debug.LogWarning($"[BiliAuth] verify_preserve reason=transport http={statusCode} hasJson={nav != null}");
                 yield break;
             }
 
             var data = nav["data"] as JObject;
             UpdateWbiKeysFromNavData(data);
-            int code = (int?)nav["code"] ?? -1;
-            bool isLogin = code == 0 && (bool?)data?["isLogin"] == true;
-            long mid = (long?)data?["mid"] ?? 0L;
-            if (isLogin && mid > 0)
+            if (TryParseVerifiedNav(nav, statusCode, out var verifiedData, out _))
             {
                 SessionVerified = true;
+                bool wasLoggedIn = LoggedIn;
                 LoggedIn = true;
-                Mid = mid;
-                string uname = ((string)data["uname"] ?? "").Trim();
-                UserName = !string.IsNullOrEmpty(uname) ? uname : ("UID " + mid);
-                AuthChanged?.Invoke();
+                SyncVerifiedNavIdentity(verifiedData);
+                if (!wasLoggedIn)
+                    AuthChanged?.Invoke();
+                yield break;
+            }
+
+            if (verifiedSnap != navVerifiedEpoch)
+            {
+                // A newer concurrent /nav already verified this account while our probe was in flight.
+                yield break;
+            }
+
+            bool hasCode = TryReadInt(nav["code"], out int code);
+            if (!IsExplicitUnauthenticatedNav(nav, statusCode))
+            {
+                // Anti-risk-control (-352/-412/-509/-400), malformed/captive-portal JSON, or non-200 error:
+                // preserve persisted cookies so switching Wi-Fi/proxy never wipes a valid session.
+                Debug.LogWarning($"[BiliAuth] verify_preserve reason=non_explicit_unauth http={statusCode} code={(hasCode ? code.ToString(CultureInfo.InvariantCulture) : "non_int")}");
+                yield break;
+            }
+
+            // Confirm once through the clean cookie-override transport before permanently wiping Keystore.
+            yield return ConfirmUnauthenticatedAndClear("verify_persisted", authSnap, verifiedSnap, null);
+        }
+
+        IEnumerator ConfirmUnauthenticatedAndClear(string source, int expectedAuthVersion, int expectedVerifiedEpoch, Action<bool> done)
+        {
+            if (expectedAuthVersion != AuthVersion || expectedVerifiedEpoch != navVerifiedEpoch || !HasAuthCookie(cookies))
+            {
+                done?.Invoke(false);
+                yield break;
+            }
+
+            var snapshot = SnapshotCookies();
+            JObject confirmNav = null;
+            long confirmStatus = 0;
+            yield return SendJsonGet(
+                ApiOrigin + "/x/web-interface/nav",
+                (j, c, _, __) => { confirmNav = j; confirmStatus = c; },
+                cookieJarOverride: snapshot,
+                captureSetCookies: false,
+                timeoutSec: 8,
+                trackAsInteractiveAuth: false);
+
+            if (expectedAuthVersion != AuthVersion || expectedVerifiedEpoch != navVerifiedEpoch)
+            {
+                done?.Invoke(false);
+                yield break;
+            }
+
+            if (confirmNav == null || confirmStatus == 0 || confirmStatus >= 500)
+            {
+                Debug.LogWarning($"[BiliAuth] confirm_preserve source={source} reason=transport http={confirmStatus} hasJson={confirmNav != null}");
+                done?.Invoke(false);
+                yield break;
+            }
+
+            var data = confirmNav["data"] as JObject;
+            UpdateWbiKeysFromNavData(data);
+            if (TryParseVerifiedNav(confirmNav, confirmStatus, out var verifiedData, out _))
+            {
+                CacheVerifiedNav(confirmNav, confirmStatus);
+                SessionVerified = true;
+                bool wasLoggedIn = LoggedIn;
+                LoggedIn = true;
+                SyncVerifiedNavIdentity(verifiedData);
+                if (!wasLoggedIn)
+                    AuthChanged?.Invoke();
+                Debug.LogWarning($"[BiliAuth] confirm_recovered source={source}");
+                done?.Invoke(false);
+                yield break;
+            }
+
+            bool hasCode = TryReadInt(confirmNav["code"], out int code);
+            if (!IsExplicitUnauthenticatedNav(confirmNav, confirmStatus))
+            {
+                Debug.LogWarning($"[BiliAuth] confirm_preserve source={source} reason=non_explicit_unauth http={confirmStatus} code={(hasCode ? code.ToString(CultureInfo.InvariantCulture) : "non_int")}");
+                done?.Invoke(false);
                 yield break;
             }
 
             // Server explicitly confirmed the stored cookies are revoked or expired.
-            ClearAuthState(clearPersistentStore: true);
+            ClearAuthState(clearPersistentStore: true, reason: $"{source}_confirmed_unauth(http={confirmStatus},code={code})");
+            done?.Invoke(true);
         }
 
         public void Logout()
         {
-            ClearAuthState(clearPersistentStore: true);
+            ClearAuthState(clearPersistentStore: true, reason: "user_logout");
         }
 
-        void ClearAuthState(bool clearPersistentStore)
+        bool ClearAuthState(bool clearPersistentStore, string reason = "unspecified")
         {
+            authOpGeneration++;
+            if (clearPersistentStore || LoggedIn)
+                Debug.LogWarning($"[BiliAuth] clear_auth persist={clearPersistentStore} reason={reason}");
+
             // Keep visitor buvid3/buvid4/b_nut identity; remove all auth cookies.
             cookies.RemoveAll(c => c == null || !IsVisitorCookieName(c.name));
             UnityWebRequest.ClearCookieCache();
-            if (clearPersistentStore) SavePersistedCookies();
+            bool persistCleared = true;
+            if (clearPersistentStore)
+            {
+                // Always purge the persisted auth vault FIRST (removing the preference does not require Keystore
+                // encryption/decryption), so transient keystore errors during logout can never leave old SESSDATA
+                // behind to resurrect the account on next launch. Visitor cookies are re-saved best-effort afterwards.
+                persistCleared = ClearPersistedCookies();
+                if (persistCleared)
+                {
+                    persistedCookieStoreUncertain = false;
+                    persistedClearPending = false;
+                    if (cookies.Count > 0)
+                        SavePersistedCookies();
+                }
+                else
+                {
+                    persistedClearPending = true;
+                    Debug.LogWarning($"[BiliAuth] clear_persist_failed reason={reason}");
+                }
+                LastPersistClearSucceeded = persistCleared;
+            }
 
             LoggedIn = false;
+            IsVip = false;
             Mid = 0;
             UserName = "";
             SessionVerified = true;
             AuthVersion++;
             lastNavJson = null;
             lastNavAuthVersion = -1;
+            lastNavResultJson = null;
+            lastNavResultAuthVersion = -1;
             favoriteFolders.Clear();
             favFoldersLoaded = false;
             favFoldersAuthVersion = -1;
             viewCache.Clear();
             dashCache.Clear();
             AuthChanged?.Invoke();
+            return persistCleared;
         }
 
         public IEnumerator StartQrLogin(Action<BilibiliQrStartResult> done)
         {
+            int opGen = ++authOpGeneration;
             var res = new BilibiliQrStartResult();
             string url = PassportOrigin + "/x/passport-login/web/qrcode/generate";
             JObject json = null;
             long code = 0;
-            yield return SendJsonGet(url, (j, c, _, __) => { json = j; code = c; }, timeoutSec: 8);
+            yield return SendJsonGet(url, (j, c, _, __) => { json = j; code = c; }, timeoutSec: 8, trackAsInteractiveAuth: true);
+
+            if (opGen != authOpGeneration)
+            {
+                res.Ok = false;
+                res.Error = "登录已取消";
+                done?.Invoke(res);
+                yield break;
+            }
 
             var data = json?["data"] as JObject;
             string qrKey = (string)data?["qrcode_key"] ?? "";
@@ -113,6 +244,7 @@ namespace ABPlayer
 
         public IEnumerator PollQrLogin(string qrcodeKey, Action<BilibiliQrPollResult> done)
         {
+            int opGen = ++authOpGeneration;
             var res = new BilibiliQrPollResult();
             if (string.IsNullOrWhiteSpace(qrcodeKey))
             {
@@ -127,7 +259,15 @@ namespace ABPlayer
             long httpCode = 0;
             List<string> setCookies = null;
             yield return SendJsonGet(pollUrl, (j, c, sc, _) => { json = j; httpCode = c; setCookies = sc; },
-                captureSetCookies: true, timeoutSec: 8);
+                captureSetCookies: true, timeoutSec: 8, trackAsInteractiveAuth: true);
+
+            if (opGen != authOpGeneration)
+            {
+                res.Status = "cancelled";
+                res.Message = "登录已取消";
+                done?.Invoke(res);
+                yield break;
+            }
 
             if (json == null)
             {
@@ -138,7 +278,7 @@ namespace ABPlayer
             }
 
             var data = json["data"] as JObject;
-            int qrCode = (int?)data?["code"] ?? -1;
+            int qrCode = TryReadInt(data?["code"], out int parsedQrCode) ? parsedQrCode : -1;
             string msg = (string)data?["message"] ?? "";
 
             if (qrCode == 86101)
@@ -208,6 +348,8 @@ namespace ABPlayer
                     if (string.IsNullOrEmpty(GetCookieValue(candidateJar, ck)) &&
                         qParams.TryGetValue(ck, out string val) && !string.IsNullOrEmpty(val))
                     {
+                        if (ck.Equals("SESSDATA", StringComparison.OrdinalIgnoreCase) && val.IndexOf(',') >= 0)
+                            val = val.Replace(",", "%2C");
                         UpsertCookie(candidateJar, new BilibiliCookieEntry
                         {
                             name = ck,
@@ -229,7 +371,7 @@ namespace ABPlayer
                 yield break;
             }
 
-            yield return VerifyAndCommitCandidateJar(candidateJar, res, "登录态校验未通过，请重试");
+            yield return VerifyAndCommitCandidateJar(candidateJar, res, "登录态校验未通过，请重试", opGen);
             done?.Invoke(res);
         }
 
@@ -257,6 +399,7 @@ namespace ABPlayer
         /// </summary>
         public IEnumerator CompleteCookieHeaderLogin(string rawCookieHeader, Action<BilibiliQrPollResult> done)
         {
+            int opGen = ++authOpGeneration;
             var res = new BilibiliQrPollResult();
             if (string.IsNullOrWhiteSpace(rawCookieHeader))
             {
@@ -312,50 +455,77 @@ namespace ABPlayer
                 yield break;
             }
 
-            yield return VerifyAndCommitCandidateJar(candidateJar, res, "登录态校验未通过，请重新登录");
+            yield return VerifyAndCommitCandidateJar(candidateJar, res, "登录态校验未通过，请重新登录", opGen);
             done?.Invoke(res);
         }
 
-        IEnumerator VerifyAndCommitCandidateJar(List<BilibiliCookieEntry> candidateJar, BilibiliQrPollResult res, string failMessage)
+        IEnumerator VerifyAndCommitCandidateJar(List<BilibiliCookieEntry> candidateJar, BilibiliQrPollResult res, string failMessage, int expectedAuthOpGen)
         {
             JObject navJson = null;
-            yield return SendJsonGet(ApiOrigin + "/x/web-interface/nav", (j, _, __, ___) => navJson = j,
-                cookieJarOverride: candidateJar, timeoutSec: 8);
+            long navStatus = 0;
+            yield return SendJsonGet(ApiOrigin + "/x/web-interface/nav", (j, c, _, __) => { navJson = j; navStatus = c; },
+                cookieJarOverride: candidateJar, timeoutSec: 8, trackAsInteractiveAuth: true);
 
-            var navData = navJson?["data"] as JObject;
-            UpdateWbiKeysFromNavData(navData);
-            bool verified = navJson != null && ((int?)navJson["code"] ?? -1) == 0 &&
-                            (bool?)navData?["isLogin"] == true && ((long?)navData?["mid"] ?? 0L) > 0L;
+            if (expectedAuthOpGen != authOpGeneration)
+            {
+                res.Status = "cancelled";
+                res.Message = "登录已取消";
+                yield break;
+            }
 
-            if (!verified)
+            UpdateWbiKeysFromNavData(navJson?["data"] as JObject);
+            if (!TryParseVerifiedNav(navJson, navStatus, out var navData, out long verifiedMid))
             {
                 res.Status = "failed";
                 res.Message = failMessage;
                 yield break;
             }
 
-            long verifiedMid = (long)navData["mid"];
             string verifiedName = ((string)navData["uname"] ?? "").Trim();
             if (string.IsNullOrEmpty(verifiedName)) verifiedName = "UID " + verifiedMid;
+            bool verifiedVip = ParseIsVip(navData);
+
+            // Always align DedeUserID with the nav-verified Mid so missing or stale mismatched UIDs
+            // from imported/synced cookies can never cause cold-start Mid==0 or cross-account favorites.
+            string verifiedMidStr = verifiedMid.ToString(CultureInfo.InvariantCulture);
+            string existingUid = GetCookieValue(candidateJar, "DedeUserID");
+            if (!string.Equals(existingUid, verifiedMidStr, StringComparison.Ordinal))
+            {
+                if (!string.IsNullOrEmpty(existingUid))
+                    candidateJar.RemoveAll(c => c != null && string.Equals(c.name, "DedeUserID__ckMd5", StringComparison.OrdinalIgnoreCase));
+                UpsertCookie(candidateJar, new BilibiliCookieEntry
+                {
+                    name = "DedeUserID",
+                    value = verifiedMidStr,
+                    domain = ".bilibili.com",
+                    path = "/",
+                    secure = true,
+                    expiresAtEpochSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 180L * 86400L
+                });
+            }
 
             res.Verified = true;
             if (!SavePersistedCookies(candidateJar))
             {
+                Debug.LogWarning($"[BiliAuth] commit_login_save_failed entries={candidateJar.Count}");
                 res.Status = "failed";
                 res.Message = "B站登录态加密保存失败";
                 yield break;
             }
+            authOpGeneration++;
+            Debug.Log($"[BiliAuth] commit_login_ok entries={candidateJar.Count} vip={verifiedVip}");
             UnityWebRequest.ClearCookieCache();
             cookies.Clear();
             cookies.AddRange(candidateJar);
 
             LoggedIn = true;
+            IsVip = verifiedVip;
             Mid = verifiedMid;
             UserName = verifiedName;
             SessionVerified = true;
             AuthVersion++;
-            lastNavJson = null;
-            lastNavAuthVersion = -1;
+            navVerifiedEpoch++;
+            CacheVerifiedNav(navJson, navStatus);
             favoriteFolders.Clear();
             favFoldersLoaded = false;
             favFoldersAuthVersion = -1;

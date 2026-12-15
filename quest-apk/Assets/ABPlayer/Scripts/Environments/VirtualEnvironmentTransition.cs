@@ -100,7 +100,8 @@ namespace ABPlayer
         public bool Begin(VirtualEnvironmentDescriptor from, VirtualEnvironmentDescriptor to,
             Vector3 heading, float floorY, bool codeRain)
         {
-            bool cross = !from.isPassthrough && !to.isPassthrough;
+            // A cubemap cannot capture the real room behind the windows.
+            bool cross = !from.isPassthrough && !from.usesRoomWindows && !to.isPassthrough;
             if (!domeRenderer || !domeMaterial || (cross && (capturedFaces != 6 || !snapshot || !snapshot.IsCreated())))
             {
                 DiscardSource();
@@ -144,6 +145,7 @@ namespace ABPlayer
                 case "on-air": return 8;
                 case "rain-crossing": return 9;
                 case "lecture-301": return 6; // Sunlight crosses the desks from the windows.
+                case "starsea": return 10;
                 default: return 0;
             }
         }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -12,17 +13,17 @@ import (
 )
 
 func TestCookieParsingAndFormatting(t *testing.T) {
-	netscape := "# Netscape\n.bilibili.com\tTRUE\t/\tTRUE\t1999999999\tSESSDATA\tabc,def\n.bilibili.com\tTRUE\t/\tTRUE\t1999999999\tbili_jct\tjct123\n"
+	netscape := "# Netscape\n#HttpOnly_.bilibili.com\tTRUE\t/\tTRUE\t1999999999\tSESSDATA\tabc,def\n.bilibili.com\tTRUE\t/\tTRUE\t1999999999\tbili_jct\tjct123\n.evil-bilibili.com\tTRUE\t/\tTRUE\t1999999999\tfake\tbad\n"
 	jar := ParseCookieInput(netscape)
-	if jar["SESSDATA"] != "abc,def" || jar["bili_jct"] != "jct123" {
+	if jar["SESSDATA"] != "abc%2Cdef" || jar["bili_jct"] != "jct123" || jar["fake"] != "" {
 		t.Fatalf("unexpected jar: %+v", jar)
 	}
 	hdr := BuildCookieHeader(jar)
 	if !strings.Contains(hdr, "SESSDATA=abc%2Cdef") || !strings.Contains(hdr, "bili_jct=jct123") {
 		t.Fatalf("unexpected header: %q", hdr)
 	}
-	outTxt := ToNetscapeTxt(jar)
-	if !strings.Contains(outTxt, ".bilibili.com") || !strings.Contains(outTxt, "bili_jct") {
+	outTxt := ToNetscapeTxt(map[string]string{"SESSDATA": "raw,comma", "bili_jct": "jct123"})
+	if !strings.Contains(outTxt, "SESSDATA\traw%2Ccomma") || !strings.Contains(outTxt, "bili_jct") {
 		t.Fatalf("unexpected netscape export: %q", outTxt)
 	}
 }
@@ -169,5 +170,42 @@ func TestConfigPayloadAvmEnabledSerialization(t *testing.T) {
 				t.Fatalf("avm_enabled=%v want %v", v, tc.wantValue)
 			}
 		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestVerifyCookieHeaderBackfillsAndCorrectsDedeUserID(t *testing.T) {
+	cli := &BiliClient{
+		HTTP: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if !strings.Contains(r.Header.Get("Cookie"), "SESSDATA=abc%2Cdef") {
+					t.Fatalf("missing escaped SESSDATA in cookie header: %q", r.Header.Get("Cookie"))
+				}
+				body := `{"code":0,"data":{"isLogin":true,"mid":9527001,"uname":"大会员测试"}}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}),
+		},
+	}
+	sess, err := cli.VerifyCookieHeader(context.Background(), "SESSDATA=abc,def")
+	if err != nil {
+		t.Fatalf("VerifyCookieHeader failed: %v", err)
+	}
+	if sess.Cookies["DedeUserID"] != "9527001" || !strings.Contains(sess.CookieHeader, "DedeUserID=9527001") {
+		t.Fatalf("expected DedeUserID backfilled from nav mid, got jar=%+v hdr=%q", sess.Cookies, sess.CookieHeader)
+	}
+	// Mismatched DedeUserID + stale ckMd5 must be corrected to verified nav mid
+	sess2, err := cli.VerifyCookieHeader(context.Background(), "SESSDATA=abc,def; DedeUserID=111111; DedeUserID__ckMd5=stalehash")
+	if err != nil {
+		t.Fatalf("VerifyCookieHeader mismatch test failed: %v", err)
+	}
+	if sess2.Cookies["DedeUserID"] != "9527001" || sess2.Cookies["DedeUserID__ckMd5"] != "" || !strings.Contains(sess2.CookieHeader, "DedeUserID=9527001") {
+		t.Fatalf("expected mismatched DedeUserID corrected and stale ckMd5 dropped, got jar=%+v hdr=%q", sess2.Cookies, sess2.CookieHeader)
 	}
 }

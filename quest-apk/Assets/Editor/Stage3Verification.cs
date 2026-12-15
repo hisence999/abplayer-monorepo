@@ -496,6 +496,26 @@ namespace ABPlayer.Editor
                     MyVulkanSurfacePlugin.ComputeFlatOverlayColorScaleFactor(true, 0f, true) == 0f &&
                     MyVulkanSurfacePlugin.ComputeFlatOverlayColorScaleFactor(false, 0.75f, true) == 0f,
                     "Underlay colorScale must stay 1.0 under EnvironmentScreenHole to avoid A^2 double dimming");
+
+                // Verify high-bitrate dynamic buffer tiers & compat HLS preview URL derivation.
+                var profOnline = PlaybackSourceDescriptor.ComputeLoadControlProfile("bilibili", "https://cdn.example.com/v.m4s", 4_000_000L);
+                var profLan = PlaybackSourceDescriptor.ComputeLoadControlProfile("local", "http://192.168.1.5:8770/api/quest/media/t1", 8_000_000L);
+                var profHigh = PlaybackSourceDescriptor.ComputeLoadControlProfile("local", "http://192.168.1.5:8770/api/quest/media/t1", 45_000_000L);
+                Require(profOnline.MinBufferMs == 2500 && profOnline.MaxBufferMs == 10000 && profOnline.PrioritizeTimeOverSize &&
+                    profLan.MinBufferMs == 5000 && profLan.MaxBufferMs == 18000 && profLan.TargetBufferBytes == 64 * 1024 * 1024 && !profLan.PrioritizeTimeOverSize &&
+                    profHigh.MinBufferMs == 8000 && profHigh.MaxBufferMs == 25000 && profHigh.TargetBufferBytes == 96 * 1024 * 1024 && !profHigh.PrioritizeTimeOverSize,
+                    "ComputeLoadControlProfile tiers did not match expected high-bitrate/LAN/online buffer bounds");
+                Require(NetworkManager.BuildCompatSafePreviewUrl("http://192.168.1.5:8770/api/quest/media/abc/compat/index.m3u8") ==
+                        "http://192.168.1.5:8770/api/quest/media/abc/preview.jpg" &&
+                    NetworkManager.BuildCompatSafePreviewUrl("http://192.168.1.5:8770/api/quest/media/abc") ==
+                        "http://192.168.1.5:8770/api/quest/media/abc/preview.jpg",
+                    "BuildCompatSafePreviewUrl failed to preserve ticket preview path across compat HLS URLs");
+                Require(VideoPlayerManager.ComputeCompatSeekCap(0d, 5400d, false) == 0f &&
+                    VideoPlayerManager.ComputeCompatSeekCap(20d, 5400d, false) > 0f &&
+                    VideoPlayerManager.ComputeCompatSeekCap(20d, 5400d, false) < 0.01f &&
+                    VideoPlayerManager.ComputeCompatSeekCap(5399d, 5400d, false) <= 0.99f &&
+                    VideoPlayerManager.ComputeCompatSeekCap(20d, 5400d, true) == 1f,
+                    "ComputeCompatSeekCap failed progressive HLS seek bound checks");
             }
             finally
             {
@@ -609,6 +629,7 @@ namespace ABPlayer.Editor
             Require(player.PlaybackVolume==before,"brightness edit leaked volume");
             Click(brightness.backButton);
             yield return Until("restore playback bar width",()=>Mathf.Abs(home.Presentation.Shell.rect.width-BrightnessController.StandardTopBarWidth)<.1f);
+            Canvas.ForceUpdateCanvases();
             var rail=controls.videoProgressSlider;
             var raycaster=rail.GetComponentInParent<GraphicRaycaster>();
             var railRect=controls.BackgroundImage.rectTransform;
@@ -1677,14 +1698,36 @@ namespace ABPlayer.Editor
                 try
                 {
                     PlayerPrefs.SetInt(Relighted.FEATHER_LINK_3D_PREFS_KEY, 1);
+                    PlayerPrefs.SetInt(Relighted.OUTWARD_FEATHER_PREFS_KEY, 1);
                     Relighted.SetFeatherLink3D(false, persist: false);
+                    Relighted.SetOutwardFeatherMode(false, persist: false);
                     bright.LoadBrightness();
                     Require(Relighted.GetFeatherLink3D(), "LoadBrightness must restore saved FeatherLink3D=1");
+                    Require(Relighted.GetOutwardFeatherMode(), "LoadBrightness must restore saved OutwardFeatherMode=1");
+                    // Regression guard: SyncShaderVariable.Sync() invoked before its Start() (e.g. from BrightnessController.Start())
+                    // must still use valid static shader property IDs and never poison _last* caches with ID=0 no-ops.
+                    Relighted.SetFeatherLink3D(false, persist: false);
+                    var preStartHost = new GameObject("PreStartSyncProbe");
+                    try
+                    {
+                        preStartHost.SetActive(false);
+                        var preSync = preStartHost.AddComponent<SyncShaderVariable>();
+                        glowMat.SetFloat("_OutwardFeatherMode", 0f);
+                        preSync.Sync();
+                        Require(glowMat.GetFloat("_OutwardFeatherMode") > 0.5f,
+                            "SyncShaderVariable.Sync() before Start() must write _OutwardFeatherMode via valid static property ID");
+                    }
+                    finally
+                    {
+                        UnityEngine.Object.DestroyImmediate(preStartHost);
+                    }
                 }
                 finally
                 {
                     PlayerPrefs.DeleteKey(Relighted.FEATHER_LINK_3D_PREFS_KEY);
+                    PlayerPrefs.DeleteKey(Relighted.OUTWARD_FEATHER_PREFS_KEY);
                     Relighted.SetFeatherLink3D(false, persist: false);
+                    Relighted.SetOutwardFeatherMode(false, persist: false);
                 }
                 Click(bright.ImmersiveRelightButton);
                 Require(Relighted.GetImmersiveRelightMode(),"immersive relight toggle should turn on");
@@ -2008,6 +2051,7 @@ namespace ABPlayer.Editor
                     !home.State.Items.Any(m => m.FileId == stalePc.FileId) &&
                     home.State.Items.Count >= 1 && home.State.Items[0].Title == "Trip-2-SBS.mp4" &&
                     home.MainRoot.Find("Feedback/Text")?.GetComponent<TMP_Text>()?.text?.Contains("已取消共享或不存在") == true, 12);
+                yield return Closed();
                 Click(Named(home.ToolbarRoot, "图片查看"));
                 yield return Until("photo roots", () => Named(home.MainRoot, "Photo folder 0"));
                 Click(Named(home.MainRoot, "Photo folder 0"));
@@ -2123,6 +2167,16 @@ namespace ABPlayer.Editor
                     photoEnvMgr.SelectEnvironment("passthrough", immediate: true, persist: false);
                     yield return null;
                 }
+                Relighted.SetFeatherLink3D(false, persist: false);
+                yield return null;
+                Require(home.PhotoBackdropObject && home.PhotoBackdropObject.activeInHierarchy,
+                    "passthrough photo in original feather mode (non-immersive, non-outward) must keep SpatialVideoGlowing backdrop active");
+                Relighted.SetFeatherLink3D(true, persist: false);
+                Click(Named(photoBar, "图片 3D"));
+                yield return null;
+                Require(!home.PhotoBackdropObject || !home.PhotoBackdropObject.activeSelf,
+                    "2D passthrough photo with feather-3D link enabled must hide SpatialVideoGlowing backdrop");
+                Click(Named(photoBar, "图片 3D"));
                 Relighted.SetFeatherLink3D(false, persist: false);
                 yield return null;
                 bool LocalPhoto(int w, int h) => PhotoMaterial() && PhotoMaterial().GetFloat("_OnDevice3D") == 1 &&
@@ -2809,15 +2863,246 @@ namespace ABPlayer.Editor
                     "GetVisitorCookieSeedHeader must include buvid3 for offscreen WebView risk-control seeding");
                 BilibiliQrPollResult webAuthRes = null;
                 net.StartCoroutine(repo.Bilibili.CompleteCookieHeaderLogin(
-                    "SESSDATA=fixture_web_sess,1790000000,abcd*11; bili_jct=fixture_csrf; DedeUserID=9527001", r => webAuthRes = r));
+                    "SESSDATA=fixture_web_sess,1790000000,abcd*11; bili_jct=fixture_csrf; DedeUserID=111111; DedeUserID__ckMd5=stale", r => webAuthRes = r));
                 yield return Until("CompleteCookieHeaderLogin verified via /x/web-interface/nav", () => webAuthRes != null, 10);
-                Require(webAuthRes.LoggedIn && repo.Bilibili.LoggedIn && repo.Bilibili.Mid == 9527001 &&
+                Require(webAuthRes.LoggedIn && repo.Bilibili.LoggedIn && repo.Bilibili.IsVip && repo.Bilibili.Mid == 9527001 &&
+                    repo.Bilibili.GetPersistedDedeUserIdForTest() == "9527001" &&
                     repo.Bilibili.UserName == "Quest直登测试员",
-                    $"CompleteCookieHeaderLogin failed: status={webAuthRes?.Status}, msg={webAuthRes?.Message}");
+                    $"CompleteCookieHeaderLogin failed: status={webAuthRes?.Status}, msg={webAuthRes?.Message}, uid={repo.Bilibili.GetPersistedDedeUserIdForTest()}");
+                // Verify VIP 4K supplement fetch (valid 12-char BV, omits try_look when logged in, supplements missing qn=120 SDR 4K -> 120-sup.mp4)
+                PlaybackSourceDescriptor vip4kDesc = null;
+                net.StartCoroutine(repo.Bilibili.ResolveOnlineSource(
+                    new CatalogMedia { Source = "bilibili", Uri = "https://www.bilibili.com/video/BV1v1p4k0001", Title = "VIP 4K 补拉验证" },
+                    1, "auto", d => vip4kDesc = d, forceRefresh: true));
+                yield return Until("VIP 4K supplement resolve", () => vip4kDesc != null, 12);
+                Require(vip4kDesc != null && string.IsNullOrEmpty(vip4kDesc.Error) &&
+                    vip4kDesc.ActiveQuality == "4k" &&
+                    vip4kDesc.PrimaryVideoUrl?.EndsWith("/120-sup.mp4") == true &&
+                    vip4kDesc.Qualities.Any(q => q.Key == "4k" && q.Available && q.Qn == 120),
+                    $"VIP 4K supplement failed: err={vip4kDesc?.Error}, active={vip4kDesc?.ActiveQuality}, url={vip4kDesc?.PrimaryVideoUrl}");
+                // Verify PiliPlus /x/v3/fav/folder/created/list multi-page pagination + /x/v3/fav/resource/list account favorites
+                CatalogPage favPage = null;
+                var favState = new CatalogBrowseState { Tab = "favorite" };
+                net.StartCoroutine(repo.Bilibili.Browse(favState, "", p => favPage = p));
+                yield return Until("Bilibili account favorites browse", () => favPage != null, 12);
+                Require(favPage != null && string.IsNullOrEmpty(favPage.Message) &&
+                    repo.Bilibili.FavoriteFolders.Count >= 2 && favPage.Items.Count >= 1,
+                    $"Bilibili account favorites failed: msg={favPage?.Message}, folders={repo.Bilibili.FavoriteFolders.Count}, items={favPage?.Items.Count}");
+
+                // Verify VerifyPersistedSession never wipes cookies on risk-control (-352/412), captive-portal JSON
+                // (missing or non-int code), or a transient -101 that recovers on confirmation (even back-to-back without
+                // resetting nav cache), verifies Feed -101 confirmation preserves login when /nav is healthy, and asserts
+                // exact /nav request counts (2 calls for transient recovery and 2 calls before clearing on revocation).
+                IEnumerator SetModeEndpoint(string endpoint, string mode)
+                {
+                    using var modeReq = UnityWebRequest.Get(repo.Bilibili.ResolveApiOrigin() + endpoint + "?mode=" + Uri.EscapeDataString(mode));
+                    var op = modeReq.SendWebRequest();
+                    yield return Until($"set {endpoint}={mode}", () => op.isDone, 8);
+                    Require(modeReq.result == UnityWebRequest.Result.Success, $"set {endpoint}={mode} failed: {modeReq.error}");
+                }
+                IEnumerator ReadBiliCounts(Action<int, int, int> got)
+                {
+                    using var cntReq = UnityWebRequest.Get(repo.Bilibili.ResolveApiOrigin() + "/__verification/bili_counts");
+                    var op = cntReq.SendWebRequest();
+                    yield return Until("read bili_counts", () => op.isDone, 8);
+                    Require(cntReq.result == UnityWebRequest.Result.Success, $"read bili_counts failed: {cntReq.error}");
+                    var obj = Newtonsoft.Json.Linq.JObject.Parse(cntReq.downloadHandler.text);
+                    got?.Invoke((int?)obj["bili_nav"] ?? -1, (int?)obj["bili_dup_cookie"] ?? -1, (int?)obj["bili_toview"] ?? -1);
+                }
+                IEnumerator RunVerifyPersisted(string label)
+                {
+                    bool verifyDone = false;
+                    IEnumerator Inner()
+                    {
+                        yield return repo.Bilibili.VerifyPersistedSession();
+                        verifyDone = true;
+                    }
+                    net.StartCoroutine(Inner());
+                    yield return Until($"VerifyPersistedSession({label})", () => verifyDone, 12);
+                }
+                bool verificationModesDirty = false;
+                try
+                {
+                    verificationModesDirty = true;
+                    foreach (string preserveMode in new[] { "risk_352", "captive_json", "captive_str_code", "http_412" })
+                    {
+                        yield return SetModeEndpoint("/__verification/bili_nav_mode", preserveMode);
+                        int navBefore = 0, dupBefore = 0, navAfter = 0, dupAfter = 0;
+                        yield return ReadBiliCounts((n, d, _) => { navBefore = n; dupBefore = d; });
+                        yield return RunVerifyPersisted(preserveMode);
+                        yield return ReadBiliCounts((n, d, _) => { navAfter = n; dupAfter = d; });
+                        Require(navAfter - navBefore == 1 && dupAfter == 0,
+                            $"VerifyPersistedSession({preserveMode}) unexpected counts: deltaNav={navAfter - navBefore}, dupCookie={dupAfter}");
+                        Require(repo.Bilibili.LoggedIn && repo.Bilibili.IsVip && repo.Bilibili.Mid == 9527001,
+                            $"VerifyPersistedSession wiped valid login under mode={preserveMode}");
+                    }
+
+                    // Transient -101 followed by healthy confirmation must execute 2 /nav calls and preserve login.
+                    // Immediately repeating once_unauth_then_ok WITHOUT ResetNavCacheForTest proves stale -101 is never cached.
+                    for (int repeat = 0; repeat < 2; repeat++)
+                    {
+                        yield return SetModeEndpoint("/__verification/bili_nav_mode", "once_unauth_then_ok");
+                        int navBefore = 0, navAfter = 0, dupAfter = 0;
+                        yield return ReadBiliCounts((n, _, __) => navBefore = n);
+                        yield return RunVerifyPersisted($"once_unauth_then_ok#{repeat + 1}");
+                        yield return ReadBiliCounts((n, d, _) => { navAfter = n; dupAfter = d; });
+                        Require(navAfter - navBefore == 2 && dupAfter == 0,
+                            $"once_unauth_then_ok#{repeat + 1} expected 2 /nav calls (probe+confirm), got {navAfter - navBefore}, dup={dupAfter}");
+                        Require(repo.Bilibili.LoggedIn && repo.Bilibili.IsVip && repo.Bilibili.Mid == 9527001,
+                            $"VerifyPersistedSession wiped login on transient -101 repeat #{repeat + 1}");
+                    }
+
+                    // Feed -101 confirmation: /x/v2/history/toview/web returns -101 once while /nav stays healthy -> must preserve login.
+                    yield return SetModeEndpoint("/__verification/bili_nav_mode", "normal");
+                    yield return SetModeEndpoint("/__verification/bili_toview_mode", "unauth_once");
+                    int feedNavBefore = 0, feedNavAfter = 0, feedDupAfter = 0, tvBefore = 0, tvAfter = 0;
+                    yield return ReadBiliCounts((n, _, tv) => { feedNavBefore = n; tvBefore = tv; });
+                    CatalogPage watchLaterTransientPage = null;
+                    net.StartCoroutine(repo.Bilibili.Browse(new CatalogBrowseState { Tab = "toview" }, "", p => watchLaterTransientPage = p));
+                    yield return Until("watch_later transient -101 confirmation", () => watchLaterTransientPage != null, 12);
+                    yield return ReadBiliCounts((n, d, tv) => { feedNavAfter = n; feedDupAfter = d; tvAfter = tv; });
+                    Require(tvAfter - tvBefore == 1 && feedNavAfter - feedNavBefore == 1 && feedDupAfter == 0,
+                        $"Feed -101 confirmation expected 1 toview + 1 /nav confirm call, got tv={tvAfter - tvBefore}, nav={feedNavAfter - feedNavBefore}, dup={feedDupAfter}");
+                    Require(repo.Bilibili.LoggedIn && repo.Bilibili.IsVip && repo.Bilibili.Mid == 9527001,
+                        $"Feed -101 transient response wiped valid login: msg={watchLaterTransientPage?.Message}");
+
+                    // Feed captive-portal non-int code: /x/v2/history/toview/web returns string code -> must not throw or wipe login.
+                    yield return SetModeEndpoint("/__verification/bili_toview_mode", "captive_str_code");
+                    int tvPortalBefore = 0, tvPortalAfter = 0;
+                    yield return ReadBiliCounts((_, __, tv) => tvPortalBefore = tv);
+                    CatalogPage watchLaterPortalPage = null;
+                    net.StartCoroutine(repo.Bilibili.Browse(new CatalogBrowseState { Tab = "toview" }, "", p => watchLaterPortalPage = p));
+                    yield return Until("toview captive_str_code safety", () => watchLaterPortalPage != null, 12);
+                    yield return ReadBiliCounts((_, __, tv) => tvPortalAfter = tv);
+                    Require(tvPortalAfter - tvPortalBefore == 1 && repo.Bilibili.LoggedIn && repo.Bilibili.IsVip && repo.Bilibili.Mid == 9527001,
+                        $"Feed captive_str_code failed: tvDelta={tvPortalAfter - tvPortalBefore}, logged={repo.Bilibili.LoggedIn}");
+
+                    // Concurrent stale confirm race (P1-A): Verify A receives -101 and starts delayed confirm A2 (-101);
+                    // while A2 is in-flight, Verify B receives healthy code=0/isLogin=true for the same Mid.
+                    // When stale A2 returns -101, navVerifiedEpoch has advanced and MUST NOT wipe login.
+                    yield return SetModeEndpoint("/__verification/bili_nav_mode", "concurrent_stale_confirm");
+                    int raceNavBefore = 0, raceNavAfter = 0, raceDupAfter = 0;
+                    yield return ReadBiliCounts((n, _, __) => raceNavBefore = n);
+                    bool raceADone = false, raceBDone = false;
+                    IEnumerator RunRaceA() { yield return repo.Bilibili.VerifyPersistedSession(); raceADone = true; }
+                    IEnumerator RunRaceB() { yield return repo.Bilibili.VerifyPersistedSession(); raceBDone = true; }
+                    net.StartCoroutine(RunRaceA());
+                    double raceStart = Time.realtimeSinceStartupAsDouble;
+                    yield return Until("wait for delayed confirm in-flight", () => Time.realtimeSinceStartupAsDouble - raceStart >= 0.12, 5);
+                    net.StartCoroutine(RunRaceB());
+                    yield return Until("concurrent stale confirm race B", () => raceBDone, 12);
+                    yield return Until("concurrent stale confirm race A", () => raceADone, 12);
+                    yield return ReadBiliCounts((n, d, _) => { raceNavAfter = n; raceDupAfter = d; });
+                    Require(raceNavAfter - raceNavBefore >= 3 && raceDupAfter == 0,
+                        $"Concurrent stale confirm race expected >=3 /nav calls, got {raceNavAfter - raceNavBefore}, dup={raceDupAfter}");
+                    Require(repo.Bilibili.LoggedIn && repo.Bilibili.IsVip && repo.Bilibili.Mid == 9527001,
+                        "Stale concurrent confirmation -101 wiped newer verified login for same Mid");
+
+                    // Confirmed revocation: WITHOUT ResetNavCacheForTest, VerifyPersistedSession must still bypass cached /nav
+                    // and execute 2 /nav calls (probe + confirm) before clearing auth state.
+                    yield return SetModeEndpoint("/__verification/bili_nav_mode", "unauth");
+                    int unauthNavBefore = 0, unauthNavAfter = 0, unauthDupAfter = 0;
+                    yield return ReadBiliCounts((n, _, __) => unauthNavBefore = n);
+                    yield return RunVerifyPersisted("unauth");
+                    yield return ReadBiliCounts((n, d, _) => { unauthNavAfter = n; unauthDupAfter = d; });
+                    Require(unauthNavAfter - unauthNavBefore == 2 && unauthDupAfter == 0,
+                        $"Confirmed unauth expected 2 /nav calls before clearing, got {unauthNavAfter - unauthNavBefore}, dup={unauthDupAfter}");
+                    Require(!repo.Bilibili.LoggedIn && !repo.Bilibili.IsVip && repo.Bilibili.Mid == 0 && repo.Bilibili.LastPersistClearSucceeded,
+                        "VerifyPersistedSession did not cleanly clear login/store on confirmed -101 revocation");
+
+                    yield return SetModeEndpoint("/__verification/bili_nav_mode", "normal");
+                    yield return SetModeEndpoint("/__verification/bili_toview_mode", "normal");
+                    verificationModesDirty = false;
+                }
+                finally
+                {
+                    if (verificationModesDirty)
+                    {
+                        string origin = repo.Bilibili.ResolveApiOrigin();
+                        try
+                        {
+                            using var hc1 = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+                            hc1.GetAsync(origin + "/__verification/bili_nav_mode?mode=normal").GetAwaiter().GetResult();
+                        }
+                        catch { }
+                        try
+                        {
+                            using var hc2 = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+                            hc2.GetAsync(origin + "/__verification/bili_toview_mode?mode=normal").GetAwaiter().GetResult();
+                        }
+                        catch { }
+                    }
+                }
+                BilibiliQrPollResult webReLoginRes = null;
+                net.StartCoroutine(repo.Bilibili.CompleteCookieHeaderLogin(
+                    "SESSDATA=fixture_web_sess,1790000000,abcd*11; bili_jct=fixture_csrf; DedeUserID=9527001", r => webReLoginRes = r));
+                yield return Until("re-login after confirmed revocation check", () => webReLoginRes != null, 10);
+                Require(webReLoginRes.LoggedIn && repo.Bilibili.LoggedIn, "re-login after confirmed revocation failed");
+
+                // Verify Bilibili Uploader Space drill-down from BOTH CatalogCard author row and PlaybackToolbar topbar,
+                // sort switching (pubdate -> click -> stow), CloseTopOverlay() return, and guest HTTP 412 prompt.
+                yield return Until("recommend loaded before uploader drill-down", () =>
+                    !home.InTasks && home.Source == "bilibili" && home.State.Tab == "recommend" &&
+                    home.State.Loaded && home.VisibleCards.Any(c => c.Media != null && c.Media.AuthorMid == 9000), 12);
+                var uploaderEntryCard = home.VisibleCards.First(c => c.Media != null && c.Media.AuthorMid == 9000);
+                Require(uploaderEntryCard.AuthorButton != null && uploaderEntryCard.AuthorButton.interactable,
+                    "CatalogCard author button must be interactable for Bilibili UGC card");
+                Click(uploaderEntryCard.AuthorButton);
+                yield return Until("uploader space loaded from card author click", () =>
+                    home.InUploaderSpace && home.ActiveUploaderMid == 9000 &&
+                    home.State.Loaded && home.State.Items.Count == 3 &&
+                    home.State.UploaderArchiveCount == 3, 12);
+                Require(home.State.Items[0].Title == "UP最新投稿1",
+                    $"Uploader default pubdate sort mismatch: first={home.State.Items[0].Title}");
+                var upHeaderLbl = BarLabel(home.ToolbarRoot, "Uploader header");
+                Require(upHeaderLbl != null && upHeaderLbl.text.Contains("影像校准组") && upHeaderLbl.text.Contains("共 3 个投稿"),
+                    $"Uploader header text unexpected: {upHeaderLbl?.text}");
+                var selfCardInSpace = home.VisibleCards.FirstOrDefault(c => c.Media != null && c.Media.AuthorMid == 9000);
+                Require(selfCardInSpace != null && selfCardInSpace.AuthorButton != null && !selfCardInSpace.AuthorButton.interactable,
+                    "Cards of the same uploader inside their own space should disable redundant author click");
+
+                Click(Named(home.ToolbarRoot, "排序_最多播放"));
+                yield return Until("uploader click sort loaded", () =>
+                    home.InUploaderSpace && home.State.Loaded && home.State.UploaderOrder == "click" &&
+                    home.State.Items.Count == 3 && home.State.Items[0].Title == "UP最多播放第一", 12);
+
+                Click(Named(home.ToolbarRoot, "排序_最多收藏"));
+                yield return Until("uploader stow sort loaded", () =>
+                    home.InUploaderSpace && home.State.Loaded && home.State.UploaderOrder == "stow" &&
+                    home.State.Items.Count == 3 && home.State.Items[0].Title == "UP最多收藏第一", 12);
+
+                Require(home.CloseTopOverlay(), "CloseTopOverlay should exit uploader space");
+                yield return Until("returned to recommend tab from uploader space", () =>
+                    !home.InUploaderSpace && home.State.Tab == "recommend" && home.State.Loaded, 10);
+
+                // Second entry point: open playback and click PlaybackToolbar creator row ("Author line").
+                var playbackCard = home.VisibleCards.First(c => c.Media != null && c.Media.AuthorMid == 9000);
+                home.Open(playbackCard.Media);
+                yield return Until("playback opened for uploader entry test", () =>
+                    home.Presentation.State == CatalogPlaybackTransition.Phase.Playing &&
+                    manager.CurrentPlayingFeed?.catalogMedia?.AuthorMid == 9000 &&
+                    top.TopBarCreatorAvatar && top.TopBarCreatorAvatar.isActiveAndEnabled, 15);
+                var topCreatorBtn = Named(home.Presentation.PlayControls, "Author line");
+                Require(topCreatorBtn != null && topCreatorBtn.interactable,
+                    "PlaybackToolbar Author line button must be interactable for Bilibili video");
+                Click(topCreatorBtn);
+                yield return Until("uploader space opened from playback creator click", () =>
+                    home.InUploaderSpace && home.ActiveUploaderMid == 9000 && home.State.Loaded &&
+                    home.Presentation.State == CatalogPlaybackTransition.Phase.Library, 15);
+                Click(Named(home.ToolbarRoot, "返回UP主列表"));
+                yield return Until("returned from uploader space via back button", () =>
+                    !home.InUploaderSpace && home.State.Tab == "recommend" && home.State.Loaded, 10);
+                yield return Closed();
+
                 repo.Bilibili.Logout();
-                Require(!repo.Bilibili.LoggedIn && repo.Bilibili.Mid == 0, "Bilibili Logout after web login check failed");
+                Require(!repo.Bilibili.LoggedIn && !repo.Bilibili.IsVip && repo.Bilibili.Mid == 0 && repo.Bilibili.LastPersistClearSucceeded && !repo.Bilibili.HasPendingPersistedClear, "Bilibili Logout after web login check failed");
+                CatalogPage guest412Page = null;
+                net.StartCoroutine(repo.Bilibili.Browse(new CatalogBrowseState { Tab = "uploader", UploaderMid = 99999 }, "", p => guest412Page = p));
+                yield return Until("guest uploader HTTP 412 prompt", () => guest412Page != null, 12);
+                Require(guest412Page.Message == "查看 UP主投稿请先登录 B站账号",
+                    $"Guest uploader 412 prompt mismatch: {guest412Page?.Message}");
                 yield return Until("recommend reloaded after web login round-trip", () => home.State.Loaded, 12);
-                checks["asyncPlaybackAndCatalogEdges"] = new { offlineUnfavoriteSync = true, sparsePagination = true, midPrepSpareSeek = true, liveQualityResume = true, staleQualityAbortedOn3D = true, shortMultiTagRandomAndPreload = true, inHeadsetWebLogin = true };
+                checks["asyncPlaybackAndCatalogEdges"] = new { offlineUnfavoriteSync = true, sparsePagination = true, midPrepSpareSeek = true, liveQualityResume = true, staleQualityAbortedOn3D = true, shortMultiTagRandomAndPreload = true, inHeadsetWebLogin = true, verifyPersistedAntiWipe = true, uploaderSpaceDrillDown = true };
             }
             yield return CheckFlatPersistence(home, player, manager, Back, Closed);
             yield return CheckWave3OnDevice3D(home, top, player, manager, repo, net, Back, Closed);
@@ -3135,7 +3420,7 @@ namespace ABPlayer.Editor
             try
             {
                 var layer = probe.AddComponent<OVROverlay>();
-                layerField.SetValue(player,layer);
+                layerField.SetValue(player, layer);
                 player.SetFlatOverlayVisible(true);
                 var gain = layer.colorScale;
                 Require(!layer.hidden && gain.w > 0, "Flat underlay failed to initialize");
@@ -3145,13 +3430,23 @@ namespace ABPlayer.Editor
                     layer.colorOffset == Vector4.zero, "Flat underlay leaked during seat transition");
                 yield return Until("Flat classroom arrival", () => !mgr.IsTransitioning, 9);
                 Require(!layer.hidden && layer.colorScale == gain && player.FlatOverlayVisible &&
-                    FixedVenueAdapter.IsSeated && Vector3.Distance(layer.transform.position,FixedVenueAdapter.Screen.position)<.001f,
+                    FixedVenueAdapter.IsSeated && Vector3.Distance(layer.transform.position, FixedVenueAdapter.Screen.position) < .001f,
                     "Flat underlay did not recover on the classroom display");
+                mgr.SelectEnvironment("starsea", persist:false);
+                yield return Until("Concert underlay switch", () => mgr.IsTransitioningInStage(1), 9);
+                Require(layer.hidden && layer.colorScale == Vector4.zero, "Old underlay visible over concert entrance");
+                yield return Until("Concert underlay arrival", () => !mgr.IsTransitioning && mgr.ActiveDescriptor.id=="starsea", 9);
+                var screen = FixedVenueAdapter.Screen;
+                Require(screen && !layer.hidden && layer.colorScale == gain && player.FlatOverlayVisible &&
+                    Vector3.Distance(layer.transform.position, screen.position) < .001f &&
+                    Quaternion.Angle(layer.transform.rotation, screen.rotation) < .05f &&
+                    Vector3.Distance(layer.transform.localScale, screen.lossyScale) < .001f,
+                    "Flat underlay did not match concert screen pose and size");
                 checks["fixedFlatOverlaySweep"] = true;
             }
             finally
             {
-                layerField.SetValue(player,previousLayer);
+                layerField.SetValue(player, previousLayer);
                 player.SetFlatOverlayVisible(wasVisible);
                 UnityEngine.Object.DestroyImmediate(probe);
             }
@@ -3320,7 +3615,7 @@ namespace ABPlayer.Editor
             bool outward = Relighted.GetOutwardFeatherMode();
             var depthTest = Relighted.GetSpaitalVideoMaterial().GetFloat("_ScreenZTest");
             float aspect = player.AspectRatio.Value;
-            string[] ids = { "exhibit-07", "table-08", "on-air", "rain-crossing", "lecture-301" };
+            string[] ids = { "exhibit-07", "table-08", "on-air", "rain-crossing", "starsea", "lecture-301" };
             float MaterialAlpha() => Relighted.GetSpaitalVideoMaterial().GetFloat("_ResolutionPaywallAlpha");
             bool Restored() => !VirtualEnvironmentManager.ScreenHiddenForTransition && MaterialAlpha() > .001f &&
                 Mathf.Abs(MaterialAlpha() - Relighted.GetCurrentFlatVideoVisualAlpha()) < .001f;
@@ -3341,11 +3636,12 @@ namespace ABPlayer.Editor
                 Require(Restored(), "Screen presentation was not restored for " + id);
                 var room = FixedVenueAdapter.Current;
                 var screen = Relighted.GetScreenTransform();
-                float sceneScale = id=="rain-crossing" ? 2.65f : 1f;
+                float sceneScale = id=="starsea" ? 5f : id=="rain-crossing" ? 2.65f : 1f;
                 if (previousSeat is Pose pose)
                     Require(Vector3.Distance(room.transform.position, pose.position) < .001f &&
                         Quaternion.Angle(room.transform.rotation, pose.rotation) < .05f, "Venue switch moved recentered viewer");
-                var expected = id == "lecture-301" ? new Vector3(0,2.17f,4.56f) :
+                var expected = id == "starsea" ? new Vector3(0,7.125f,18.8f) :
+                    id == "lecture-301" ? new Vector3(0,2.17f,4.56f) :
                     Vector3.up*1.25f + new Vector3(0,.56f,4.05f)*sceneScale;
                 Require(Vector3.Distance(screen.localPosition,expected)<.001f &&
                     Quaternion.Angle(room.transform.rotation,screen.rotation)<.05f,"Changed centred viewing angle");
@@ -3369,7 +3665,12 @@ namespace ABPlayer.Editor
                 Require(props.GetFloat("_FixedVenue") == 1 && Relighted.ComputeCurrentOutwardPadNorm() == 0 &&
                     mgr.ScreenHoleOutwardPadNorm == 0 && !mgr.ActiveDescriptor.requiresFilmMirrorTexture, "Fixed edge policy");
                 Require(room.panel.sharedMaterial.GetFloat("_ScreenZTest")==8f, "Chair can obscure screen edge");
-                if (id is "on-air" or "lecture-301")
+                if (id=="starsea")
+                {
+                    room.room.GetPropertyBlock(props);
+                    Require(props.GetFloat("_BroadcastLive")>.5f,"Starsea idle image remained visible during playback");
+                }
+                if (id is "on-air" or "starsea" or "lecture-301")
                 {
                     ui.ExitImmersiveUIMode();
                     yield return Until("Seat chrome visible",()=>ui.ChromeAlpha>.99f,2);
@@ -3557,7 +3858,67 @@ namespace ABPlayer.Editor
                 parent.position == position && Quaternion.Angle(parent.rotation, rotation) < .05f &&
                 parent.localScale == scale,
                 $"返回透视 did not preserve playback or restore free-screen placement (posBefore={posBeforePt}, posNow={player.PositionMs})");
-            checks["fixedVenues"] = new { ids, liveDepth = true, fit = true, stableAnchor = true, panoRestore = true, freeControls = true, quickExit = true, portraitClearance = true };
+            // Use the actual picker with a live depth session, including its free-screen shortcut.
+            mgr.SelectEnvironment(PelagicAdapter.GalleryId, immediate:true, persist:false);
+            yield return null;
+            if (!dock.IsPopupOpen) dock.OnDotClicked();
+            Click(Named(dock.Popup.Front, "EnvCard_starsea"));
+            yield return Until("Ocean to concert", () => !mgr.IsTransitioning && mgr.ActiveDescriptor.id=="starsea", 9);
+            Require(FixedVenueAdapter.IsSeated && mgr.LastFreeScreenEnvironmentId==PelagicAdapter.GalleryId &&
+                !SpatialAudioBridge.ActiveEnvironmentReverb.HasValue && player.OnDevice3DMeshActive,
+                "Concert lost the previous ocean, retained its reverb or interrupted depth");
+            if (!dock.IsPopupOpen) dock.OnDotClicked();
+            Click(Named(dock.Popup.Front, "EnvReturnFreeScreenButton"));
+            yield return Until("Concert back to ocean", () => !mgr.IsTransitioning && mgr.ActiveDescriptor.id==PelagicAdapter.GalleryId, 9);
+            yield return null;
+            Require(!FixedVenueAdapter.Current && Relighted.GetScreenTransform()==free && HandlesInteractive() &&
+                player.currentTrackedContentId==contentBefore && player.currentTrackedPlaySessionId==sessionBefore &&
+                player.OnDevice3DMeshActive && player.IsPlaying.Value==playingBefore,
+                "Concert round trip changed playback or did not restore free-screen controls");
+            mgr.ReturnToPassthrough(immediate:true,persist:false);
+            yield return null;
+            checks["fixedVenues"] = new { ids, liveDepth = true, fit = true, stableAnchor = true, panoRestore = true, freeControls = true, quickExit = true, portraitClearance = true, oceanConcertRoundTrip = true };
+        }
+
+        static void CheckEnvironmentRows(VirtualEnvironmentManager manager, Transform popup)
+        {
+            var grid = popup.Find("CardsGrid") as RectTransform;
+            Require(grid && grid.childCount == manager.Entries.Count, "Missing environment cards");
+            var rows = new List<int>();
+            float lastY = float.PositiveInfinity, right = 0;
+            bool fixedRow = false;
+            foreach (var entry in manager.Entries)
+            {
+                var card = grid.Find("EnvCard_" + entry.id) as RectTransform;
+                Require(card && card.GetComponent<Button>().interactable, "Missing picker target " + entry.id);
+                if (entry.id == "starsea" || entry.id == PelagicAdapter.GalleryId)
+                {
+                    var image = card.Find("PreviewBanner").GetComponent<RawImage>();
+                    Require(image && image.texture == entry.thumbnail.texture && !image.raycastTarget,
+                        "Missing environment thumbnail " + entry.id);
+                    var uv = image.uvRect;
+                    var banner = image.rectTransform.rect;
+                    float aspect = (image.texture.width * uv.width) / (image.texture.height * uv.height);
+                    Require(Mathf.Abs(aspect - banner.width / banner.height) < .001f &&
+                        (uv.center - Vector2.one * .5f).sqrMagnitude < .0001f, "Distorted thumbnail " + entry.id);
+                }
+                var pos = card.anchoredPosition;
+                if (pos.y < lastY)
+                {
+                    rows.Add(0);
+                    lastY = pos.y;
+                    right = 0;
+                    fixedRow = VirtualEnvironmentManager.IsFixedVenueDescriptor(entry);
+                }
+                Require(fixedRow == VirtualEnvironmentManager.IsFixedVenueDescriptor(entry) &&
+                    Mathf.Approximately(pos.y,lastY) && pos.x >= right && pos.x + card.rect.width <= grid.rect.width + .1f &&
+                    card.rect.height-pos.y <= grid.rect.height + .1f, "Misplaced environment card " + entry.id);
+                right = pos.x + card.rect.width;
+                rows[rows.Count-1]++;
+            }
+            if (manager.Entries.Count == 14)
+                Require(rows.SequenceEqual(new[]{4,4,6}), "Expected two ocean/free rows and one fixed venue row");
+            checks["environmentCardRows"] = rows;
         }
 
         static IEnumerator CheckWave4VirtualEnvironments(CatalogHomeView home, MyVulkanSurfacePlugin player, TopBarPanelView top)
@@ -3587,6 +3948,7 @@ namespace ABPlayer.Editor
             // 2. Open bubble via dock dot click & switch to CrystalGrotto via animated transition.
             dock.OnDotClicked();
             yield return Until("Wave 4 environment picker bubble opened", () => dock.IsPopupOpen, 4);
+            CheckEnvironmentRows(mgr, dock.Popup.Front);
             var grottoBtn = Named(dock.Popup.Front, "EnvCard_crystal-grotto");
             Require(grottoBtn != null, "Wave 4 EnvCard_crystal-grotto button missing in picker bubble");
             Click(grottoBtn);
@@ -3870,6 +4232,103 @@ namespace ABPlayer.Editor
             Require(!dock.IsPopupOpen, "Wave 4 picker should dismiss after returning to passthrough");
             dock.OnDotClicked();
             Require(dock.ClosePopup(), "Wave 4 picker bubble should close cleanly");
+
+            // Both scenes use a free screen. Exercise the real picker and the mixed
+            // transition in both directions without assuming that a room is scanned.
+            foreach (var id in new[] { PelagicAdapter.WindowId, PelagicAdapter.GalleryId, PelagicAdapter.WindowId })
+            {
+                if (!dock.IsPopupOpen) dock.OnDotClicked();
+                yield return Until("Ocean picker opened", () => dock.IsPopupOpen, 4);
+                Click(Named(dock.Popup.Front, "EnvCard_" + id));
+                yield return Until("Ocean environment ready " + id, () =>
+                    !mgr.IsTransitioning && mgr.ActiveDescriptor.id == id, 8);
+                yield return null;
+                bool windows = id == PelagicAdapter.WindowId;
+                var sea = mgr.ActiveAdapter as PelagicAdapter;
+                Require(sea && sea.gallery.gameObject.activeSelf && !sea.WindowsVisible &&
+                    !mgr.IsTargetFixedVenue && !FixedVenueAdapter.IsSeated, "Incorrect ocean room or screen binding");
+                if (passthrough) Require(passthrough.hidden, "No-room dome left passthrough active");
+                if (windows)
+                {
+                    var portals = sea.PreviewWindows;
+                    Require(portals != null && portals.Openings == 0, "Fabricated an aperture without a scan");
+                    yield return Until("Dome glass ready", () =>
+                        VirtualEnvironmentManager.TryGetEnvironmentGlassFeed(out _,out _,out _), 4);
+                    portals.Begin();
+                    portals.Opening(Matrix4x4.TRS(new Vector3(0,1.52f,2.45f),Quaternion.Euler(0,180,0),Vector3.one),
+                        new Rect(-1.92f,-.88f,3.84f,1.95f));
+                    portals.Finish();
+                    yield return Until("Scan enables passthrough", () =>
+                        sea.WindowsVisible && !sea.gallery.gameObject.activeSelf && (!passthrough || !passthrough.hidden), 4);
+                    yield return null;
+                    Require(!VirtualEnvironmentManager.TryGetEnvironmentGlassFeed(out _,out _,out _),
+                        "Mixed room must not sample a black virtual backdrop");
+                    Require(sea.transform.Find("Ocean windows/Apertures").GetComponent<MeshFilter>().sharedMesh.vertexCount > 0,
+                        "Scanned wall did not produce an aperture");
+                    // Regression guard: MR room-window mode (pelagic-mr) must preserve flat underlay feathering
+                    // and portal-masked GlowingMesh so passthrough walls retain original & outward feathering.
+                    Require(!MyVulkanSurfacePlugin.ComputeFlatUnderlayUsesOpaqueMask(false, true, true) &&
+                        MyVulkanSurfacePlugin.ComputeFlatUnderlayUsesOpaqueMask(false, true, false) &&
+                        MyVulkanSurfacePlugin.ComputeFlatUnderlayUsesOpaqueMask(true, true, true) &&
+                        LightController.ShouldEnableGlowingMesh(true, true, true) &&
+                        !LightController.ShouldEnableGlowingMesh(true, false, true) &&
+                        !LightController.ShouldEnableGlowingMesh(true, true, false),
+                        "MR room-window underlay/glow feathering gates broken");
+                    var mrGlowMat = Relighted.GetSptialVideoGlowingMaterial();
+                    Require(mrGlowMat && mrGlowMat.renderQueue == 2885 &&
+                        Mathf.Approximately(mrGlowMat.GetFloat("_GlowSrcBlend"), (float)UnityEngine.Rendering.BlendMode.OneMinusDstAlpha) &&
+                        Mathf.Approximately(mrGlowMat.GetFloat("_GlowDstBlend"), (float)UnityEngine.Rendering.BlendMode.One) &&
+                        Mathf.Approximately(mrGlowMat.GetFloat("_GlowZWrite"), 0f) &&
+                        Mathf.Approximately(mrGlowMat.GetFloat("_PortalMask"), 64f) &&
+                        Mathf.Approximately(mrGlowMat.GetFloat("_PortalComp"), (float)UnityEngine.Rendering.CompareFunction.NotEqual),
+                        $"MR room-window GlowingMesh material state mismatch (queue={mrGlowMat?.renderQueue})");
+                    // First pass loses the room, second pass keeps its window across a panorama.
+                    if (!verifiedIds.Contains(id))
+                    {
+                        portals.Begin();
+                        portals.Finish();
+                        yield return Until("Lost room restores dome", () =>
+                            !sea.WindowsVisible && sea.gallery.gameObject.activeSelf && (!passthrough || passthrough.hidden) &&
+                            VirtualEnvironmentManager.TryGetEnvironmentGlassFeed(out _,out _,out _), 4);
+                        yield return null;
+                        Require(mrGlowMat && mrGlowMat.renderQueue == 2000 &&
+                            Mathf.Approximately(mrGlowMat.GetFloat("_GlowSrcBlend"), (float)UnityEngine.Rendering.BlendMode.One) &&
+                            Mathf.Approximately(mrGlowMat.GetFloat("_GlowDstBlend"), (float)UnityEngine.Rendering.BlendMode.Zero) &&
+                            Mathf.Approximately(mrGlowMat.GetFloat("_GlowZWrite"), 1f) &&
+                            Mathf.Approximately(mrGlowMat.GetFloat("_PortalMask"), 0f) &&
+                            Mathf.Approximately(mrGlowMat.GetFloat("_PortalComp"), (float)UnityEngine.Rendering.CompareFunction.Always),
+                            $"Restored full dome did not reset GlowingMesh material state (queue={mrGlowMat?.renderQueue})");
+                    }
+                }
+                var pos = sea.whale.localPosition;
+                yield return null;
+                yield return null;
+                Require((sea.whale.localPosition-pos).sqrMagnitude>0, "Frozen whale");
+                if (!verifiedIds.Contains(id)) verifiedIds.Add(id);
+            }
+            player.IsPanoMode.Value = true;
+            yield return Until("Ocean hidden for panorama", () => mgr.IsHiddenForPano &&
+                !mgr.ActiveEnvironmentInstance.activeSelf && (!passthrough || passthrough.hidden), 4);
+            player.IsPanoMode.Value = false;
+            yield return Until("Ocean windows restored", () => !mgr.IsHiddenForPano &&
+                mgr.ActiveEnvironmentInstance.activeSelf && (!passthrough || !passthrough.hidden), 4);
+            // The open wall has no outgoing cubemap. Its passthrough and stencil must
+            // be released while the concert backdrop and its idle screen come up.
+            mgr.SelectEnvironment("starsea", persist:false);
+            yield return Until("Window to concert", () => !mgr.IsTransitioning && mgr.ActiveDescriptor.id=="starsea" &&
+                (!passthrough || passthrough.hidden), 9);
+            var concert = mgr.ActiveAdapter as FixedVenueAdapter;
+            var idle = new MaterialPropertyBlock();
+            Require(concert && !concert.panel.enabled && !FixedVenueAdapter.IsSeated &&
+                mgr.LastFreeScreenEnvironmentId==PelagicAdapter.WindowId, "Incorrect idle concert binding after MR");
+            concert.room.GetPropertyBlock(idle);
+            Require(idle.GetFloat("_BroadcastLive")==0 && !Relighted.HasActiveRoomRelightMesh,
+                "Idle concert covered by a stale film or room relight");
+            mgr.ReturnToFreeScreen(persist:false);
+            yield return Until("Concert back to room windows", () => !mgr.IsTransitioning &&
+                mgr.ActiveDescriptor.id==PelagicAdapter.WindowId && mgr.ActiveAdapter is PelagicAdapter, 9);
+            mgr.ReturnToPassthrough(immediate:true, persist:false);
+            Require(!mgr.ActiveEnvironmentInstance && !mgr.ActiveAdapter, "Ocean did not release its windows");
 
             checks["wave4VirtualEnvironments"] = new
             {

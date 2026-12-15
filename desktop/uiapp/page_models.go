@@ -41,7 +41,7 @@ func (a *App) renderModelsPage(c *ui.Context, pal Palette) {
 	spatialRtActive := rtSpatial.Active
 	models := a.spatialManager.Models()
 
-	ui.Scroll(c.Key("models-scroll")).Fill().Children(func() {
+	ui.Scroll(c.Key("models-scroll")).Fill().Scrollbars(false).Children(func() {
 		ui.Column(c.Key("page-models")).FillWidth().Gap(14).Padding(0, 0, 56, 0).Children(func() {
 			renderPageHeader(c, pal, "models-head", "3D 转换", "用电脑显卡实时边转边看，或离线生成最高每眼 1440P 60 帧高画质 3D", func() {
 				ui.Row(c).AlignItems(ui.Center).Gap(8).Padding(5, 8, 5, 12).Radius(10).Background(pal.Card).Border(1, pal.CardBorder).Children(func() {
@@ -384,7 +384,7 @@ func renderLogBox(c *ui.Context, key string, pal Palette, lines []string) {
 			ui.Text(c, "暂无输出").FontSize(11).TextColor(pal.TextMuted)
 			return
 		}
-		ui.List(c.Key(key+"-scroll"), nil, len(lines)).Grow(1).FillWidth().
+		ui.List(c.Key(key+"-scroll"), nil, len(lines)).Grow(1).FillWidth().Scrollbars(false).
 			Rows(func(r ui.ListRow) {
 				ui.Text(r.Context, lines[r.Index]).FontSize(11).MarginY(1.5).TextColor(pal.TextSecondary).SingleLine()
 			})

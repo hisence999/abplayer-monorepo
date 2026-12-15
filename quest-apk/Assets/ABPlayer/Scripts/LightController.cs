@@ -1,9 +1,17 @@
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace ABPlayer
 {
     public class LightController : MonoBehaviour
     {
+        const int RoomWindowGlowQueue = 2885;
+        static readonly int GlowSrcBlendId = Shader.PropertyToID("_GlowSrcBlend");
+        static readonly int GlowDstBlendId = Shader.PropertyToID("_GlowDstBlend");
+        static readonly int GlowZWriteId = Shader.PropertyToID("_GlowZWrite");
+        static readonly int PortalMaskId = Shader.PropertyToID("_PortalMask");
+        static readonly int PortalCompId = Shader.PropertyToID("_PortalComp");
+
         public float fixedHorizontalDisparityAdjustment;
         public UnityEngine.Light directionalLight;
 
@@ -13,6 +21,8 @@ namespace ABPlayer
         MyVulkanSurfacePlugin player;
         PassThroughRelight relight;
         string lightingSession;
+        bool glowBlendInitialized;
+        bool lastGlowRoomWindows;
 
         void Start()
         {
@@ -33,6 +43,8 @@ namespace ABPlayer
                     Mathf.Abs(current.b - color.b) > .005f) directionalLight.color = color;
             }
             if (!scene || !player) return;
+            bool roomWindows = VirtualEnvironmentManager.RoomWindowsVisible;
+            SyncGlowBlendMode(Relighted.GetSptialVideoGlowingMaterial(), roomWindows);
             if (!glow && scene.glowingMesh) glow = scene.glowingMesh.GetComponent<MeshRenderer>();
             if (scene.syncShaderVariable) scene.syncShaderVariable.SycHorizontalDisparityAdjustment(fixedHorizontalDisparityAdjustment);
             bool visible = player.HasFrame && !Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying() && !player.IsPanoMode.Value;
@@ -66,9 +78,41 @@ namespace ABPlayer
             if ((Time.frameCount & 1) == 0) filtered.Update();
             else Graphics.Blit(filtered, previous);
             // Keep filteredSmooth32Texture alive in virtual environments and when 2D feathering is suppressed
-            // (used by EnvironmentScreenHole ambient halo, room relighting, and instant 3D/passthrough return),
-            // while suppressing the passthrough Blend-One-Zero GlowingMesh when feathering is inactive.
-            if (glow) glow.enabled = !VirtualEnvironmentManager.RequiresUnderlayHolePunch && Relighted.IsVideoFeatherEnabled();
+            // (used by EnvironmentScreenHole ambient halo, room relighting, and instant 3D/passthrough return).
+            // In MR room-window environments (e.g. pelagic-mr), GlowingMesh stays active strictly outside portal
+            // windows (Stencil != 64, OneMinusDstAlpha One, queue 2885) so passthrough walls retain full
+            // original/outward feathering while ocean windows stay owned by EnvironmentScreenHole.
+            if (glow) glow.enabled = ShouldEnableGlowingMesh(
+                VirtualEnvironmentManager.RequiresUnderlayHolePunch, roomWindows, Relighted.IsVideoFeatherEnabled());
+        }
+
+        public static bool ShouldEnableGlowingMesh(bool requiresUnderlayHolePunch, bool roomWindowsVisible, bool featherEnabled) =>
+            (!requiresUnderlayHolePunch || roomWindowsVisible) && featherEnabled;
+
+        void SyncGlowBlendMode(Material glowMat, bool roomWindows)
+        {
+            if (!glowMat) return;
+            if (glowBlendInitialized && roomWindows == lastGlowRoomWindows) return;
+            glowBlendInitialized = true;
+            lastGlowRoomWindows = roomWindows;
+            if (roomWindows)
+            {
+                glowMat.renderQueue = RoomWindowGlowQueue;
+                glowMat.SetFloat(GlowSrcBlendId, (float)BlendMode.OneMinusDstAlpha);
+                glowMat.SetFloat(GlowDstBlendId, (float)BlendMode.One);
+                glowMat.SetFloat(GlowZWriteId, 0f);
+                glowMat.SetFloat(PortalMaskId, 64f);
+                glowMat.SetFloat(PortalCompId, (float)CompareFunction.NotEqual);
+            }
+            else
+            {
+                glowMat.renderQueue = -1;
+                glowMat.SetFloat(GlowSrcBlendId, (float)BlendMode.One);
+                glowMat.SetFloat(GlowDstBlendId, (float)BlendMode.Zero);
+                glowMat.SetFloat(GlowZWriteId, 1f);
+                glowMat.SetFloat(PortalMaskId, 0f);
+                glowMat.SetFloat(PortalCompId, (float)CompareFunction.Always);
+            }
         }
 
         static void UpdateTexture(CustomRenderTexture texture)
