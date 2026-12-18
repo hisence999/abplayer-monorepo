@@ -35,9 +35,9 @@ Shader "Obsidian Lake/Night Sky"
                 // Reuse the latitude and azimuth from the sky lookup for the ridge.
                 float az = atan2(d.x, d.z);
                 float el = asin(clamp(d.y, -1, 1));
-                float aa = max(fwidth(d.y), 1e-4);
+                float aa = max(fwidth(el), 1e-4);
                 float2 uv = float2(az * 0.15915494 + 0.5, sqrt(max(0.0, el) * 0.63661977));
-                half3 sky = tex2Dlod(_LakeSkyTex, float4(uv, 0, 0.25)).rgb;
+                half3 sky = tex2Dlod(_LakeSkyTex, float4(uv, 0, 0.8)).rgb;
                 UNITY_BRANCH if (d.y > 0.0)
                     sky += LakeStars(mul((float3x3)_LakeCelestial, d), pixel, _LakeTime) * smoothstep(0.0, 0.12, d.y);
                 half mountain = 0;

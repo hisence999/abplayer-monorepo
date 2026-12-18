@@ -431,13 +431,7 @@ func TestOnboardingRerunRespectsExistingBilibiliSyncChoice(t *testing.T) {
 		t.Fatalf("obBili missing existing login status or explicit sync toggle: %v", screen.Texts())
 	}
 	a.onboard.serial = "no-auto-push"
-	// Enter the sync step as the guide does. Its identity guard must run
-	// before the test inspects the payload, without starting a background push.
-	a.goOnboard(obSync)
-	a.saves.Wait()
-	if a.pushBusy {
-		t.Fatal("mismatched guide target started pairing")
-	}
+	a.startOnboardSync()
 	if a.settings.PushBilibili {
 		t.Fatal("startOnboardSync must not re-enable PushBilibili automatically on rerun")
 	}

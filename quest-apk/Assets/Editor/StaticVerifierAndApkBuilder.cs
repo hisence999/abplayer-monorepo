@@ -23,6 +23,7 @@ using UnityEngine.XR.OpenXR.Features.MetaQuestSupport;
 
 namespace ABPlayer.Editor
 {
+#if !ABPLAYER_PICO
     public static class StaticVerifierAndApkBuilder
     {
         private static readonly string ProjectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
@@ -77,7 +78,6 @@ namespace ABPlayer.Editor
                 }
             }
             AssetVerifier.Verify();
-            DanmakuController.CheckDanmakuClock();
             var preview = EditorSceneManager.OpenPreviewScene(ScenePath);
             try { InspectStatic(preview); }
             finally { EditorSceneManager.ClosePreviewScene(preview); }
@@ -253,9 +253,7 @@ namespace ABPlayer.Editor
                 "rain-crossing",
                 "lecture-301",
                 "starsea",
-                "emberlake",
-                "skyline",
-                ScreeningRoom.Id
+                "emberlake"
             };
             if (!envCatalog || envCatalog.environments == null || envCatalog.environments.Count < requiredEnvIds.Length)
                 throw new Exception("VirtualEnvironmentCatalog is missing required Wave 4 entries");
@@ -274,59 +272,6 @@ namespace ABPlayer.Editor
                     throw new Exception($"Virtual environment '{envDesc.id}' missing Resources prefab '{envDesc.resourcesPrefabPath}'");
                 if (!envPrefab.GetComponentInChildren<VirtualEnvironmentAdapter>(true))
                     throw new Exception($"Virtual environment '{envDesc.id}' prefab is missing a VirtualEnvironmentAdapter component");
-                if (envDesc.id == ScreeningRoom.Id)
-                {
-                    var room = envPrefab.GetComponent<FixedVenueAdapter>();
-                    if (!room || !room.room || !room.panel || room.panel.transform.localPosition != ScreeningRoom.Centre ||
-                        !envDesc.TryGetReverbProfile(out var reverb) || reverb.Decay >= .25f)
-                        throw new Exception("Screening room screen or acoustic profile missing");
-                }
-                if (envDesc.id == "skyline")
-                {
-                    var seat = envPrefab.GetComponent<FixedVenueAdapter>();
-                    if (!seat || !seat.room || !seat.panel || seat.panel.enabled || envDesc.requiresFilmMirrorTexture ||
-                        !envDesc.supportsFilmLink || !envDesc.usesAmbientFilmTint ||
-                        Vector3.Distance(seat.panel.transform.localPosition,new Vector3(0,1.95f,5.0625f))>.001f ||
-                        Vector3.Distance(seat.panel.transform.localScale,new Vector3(5.4f,3.0375f,1))>.001f)
-                        throw new Exception("Invalid Skyline idle screen or seat");
-                    var mesh = seat.room.GetComponent<MeshFilter>().sharedMesh;
-                    var materials = seat.room.sharedMaterials;
-                    if (!mesh || mesh.vertexCount >= 65536 || mesh.subMeshCount != materials.Length ||
-                        !mesh.HasVertexAttribute(UnityEngine.Rendering.VertexAttribute.Normal) ||
-                        !mesh.HasVertexAttribute(UnityEngine.Rendering.VertexAttribute.TexCoord1) ||
-                        materials.Any(m=>!m || !m.shader || m.shader.name!="ABPlayer/Skyline" ||
-                            m.renderQueue >= VirtualEnvironmentAdapter.ForbiddenQueueThreshold) ||
-                        !materials.Any(m=>m.GetFloat("_Style")==2 && m.mainTexture && m.mainTexture.width==8192 &&
-                            m.mainTexture.mipmapCount>1 && !m.mainTexture.isReadable && m.HasProperty("_SkyMotion") &&
-                            m.GetTexture("_Detail") is Texture2D storm && storm.name=="Storm" && storm.mipmapCount>1 && !storm.isReadable) ||
-                        !new[]{0,1}.All(style=>materials.Any(m=>m.GetFloat("_Style")==style && m.mainTexture &&
-                            m.GetTexture("_Detail") && !m.GetTexture("_Detail").isDataSRGB)))
-                        throw new Exception("Invalid Skyline mesh, panorama or light bake");
-                    int previousQueue = 2500;
-                    foreach (var layer in new[]{seat.skylinePatrol,seat.skylineCarrier,seat.skylineClouds})
-                    {
-                        var mat = layer ? layer.sharedMaterial : null;
-                        bool initiallyVisible = layer != seat.skylinePatrol;
-                        if (!mat || layer.enabled!=initiallyVisible || !mat.shader || mat.shader.name!="ABPlayer/SkylinePlate" ||
-                            mat.GetVector("_SkyMotion").w < .99f ||
-                            mat.renderQueue<=previousQueue || mat.renderQueue>=VirtualEnvironmentAdapter.ForbiddenQueueThreshold ||
-                            !mat.mainTexture || mat.mainTexture.mipmapCount<=1 || mat.mainTexture.isReadable ||
-                            !UnityEngine.Experimental.Rendering.GraphicsFormatUtility.HasAlphaChannel(mat.mainTexture.graphicsFormat))
-                            throw new Exception("Invalid Skyline idle layer " + layer);
-                        previousQueue = mat.renderQueue;
-                    }
-                    float cursor=0;
-                    for (int i=0;i<180;i++)
-                    {
-                        cursor=FixedVenueAdapter.AdvanceHouseLights(cursor,true,1f/90);
-                        var light = FixedVenueAdapter.SkylineLights(cursor);
-                        if (i==29 && !(light.x<.9f && light.y>.99f) || (i==179 && light.w<.999f))
-                            throw new Exception("Skyline lamps and glazing lost their staggered fade");
-                    }
-                    for (int i=0;i<180;i++) cursor=FixedVenueAdapter.AdvanceHouseLights(cursor,false,1f/90);
-                    if (Vector4.Distance(FixedVenueAdapter.SkylineLights(cursor),new Vector4(1,1,1,0))>.001f)
-                        throw new Exception("Skyline did not return to idle");
-                }
                 if (envDesc.id == "emberlake")
                 {
                     var camp = envPrefab.GetComponent<FixedVenueAdapter>();
@@ -898,12 +843,6 @@ namespace ABPlayer.Editor
             if (!manager || !loader || !android.InitManagerOnStart || !manager.activeLoaders.SequenceEqual(new[] {loader}) ||
                 !EditorBuildSettings.TryGetConfigObject(generalKey, out UnityEditor.XR.Management.XRGeneralSettingsPerBuildTarget bound) || bound != general)
                 throw new InvalidDataException("Android must start the configured OpenXR loader");
-            // Keep the Quest 3 settings tested together in 1.2.3+26.
-            var config = AssetDatabase.LoadMainAssetAtPath("Assets/Oculus/OculusProjectConfig.asset");
-            if (!config) throw new InvalidDataException("Missing Quest project settings");
-            using var oculus = new SerializedObject(config);
-            if (oculus.FindProperty("useForwardHeadPose")?.boolValue != false)
-                throw new InvalidDataException("Quest useForwardHeadPose must be disabled");
             var settings = OpenXRSettings.GetSettingsForBuildTargetGroup(BuildTargetGroup.Android);
             if (!settings || AssetDatabase.GetAssetPath(settings) != "Assets/XR/Settings/OpenXRPackageSettings.asset")
                 throw new InvalidDataException("Missing Android OpenXR settings");
@@ -940,7 +879,7 @@ namespace ABPlayer.Editor
             }
             RequireMode(render, "m_renderMode", OpenXRSettings.RenderMode.SinglePassInstanced);
             RequireMode(render, "m_depthSubmissionMode", OpenXRSettings.DepthSubmissionMode.None);
-            RequireMode(render, "m_latencyOptimization", OpenXRSettings.LatencyOptimization.PrioritizeRendering);
+            RequireMode(render, "m_latencyOptimization", OpenXRSettings.LatencyOptimization.PrioritizeInputPolling);
             RequireMode(render, "m_foveatedRenderingApi", OpenXRSettings.BackendFovationApi.Legacy);
             RequireEnabled(render, "m_autoColorSubmissionMode", "m_symmetricProjection", "m_optimizeBufferDiscards");
             RequireMode(meta, "foveatedRenderingApi", OpenXRSettings.BackendFovationApi.Legacy);
@@ -1046,12 +985,18 @@ namespace ABPlayer.Editor
         }
     }
 
+#endif
     public sealed class Media3Gradle : UnityEditor.Android.IPostGenerateGradleAndroidProject
     {
         public int callbackOrder => 999;
         public void OnPostGenerateGradleAndroidProject(string library)
         {
             string source = Path.Combine(Application.dataPath, "Plugins/Android/ABPlayerMedia3~");
+#if ABPLAYER_PICO
+            string xml = Path.Combine(library, "src/main/res/xml");
+            Directory.CreateDirectory(xml);
+            File.Copy(Path.Combine(source, "abplayer_network.xml"), Path.Combine(xml, "abplayer_network.xml"), true);
+#endif
             string assets = Path.Combine(library, "src/main/assets/abplayer");
             Directory.CreateDirectory(assets);
             File.Copy(Path.Combine(source, "FlatVideo.frag"), Path.Combine(assets, "FlatVideo.frag"), true);

@@ -3,10 +3,15 @@ package service
 
 import (
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
+
+	"ab-player-desktop/internal/config"
 )
 
 type Ownership string
@@ -16,6 +21,20 @@ const (
 	Managed  Ownership = "managed"
 	External Ownership = "external"
 )
+
+// The test desktop must never take over a listener from another instance.
+// Probe the intended bind address before provisioning and again before spawn:
+// the first offline environment setup can take minutes.
+func CheckTestPort(cfg config.Settings, port int) error {
+	if !config.IsPicoTest() {
+		return nil
+	}
+	listener, err := listenTestPort(net.JoinHostPort(cfg.BindHost(), strconv.Itoa(port)))
+	if err != nil {
+		return fmt.Errorf("PICO 测试端口 %d 已占用或不可用，请确认端口空闲后重试", port)
+	}
+	return listener.Close()
+}
 
 // All methods are called under the owning manager's lock. Only Start can
 // establish ownership. A listener (even on a previously owned port) cannot.

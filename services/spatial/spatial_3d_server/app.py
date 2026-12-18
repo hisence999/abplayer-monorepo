@@ -10,7 +10,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
 import anyio
@@ -45,6 +45,7 @@ from .media_streams import MediaRead, MediaRouteError
 from .models import (
     CacheUsage,
     CreateJobRequest,
+    OutputProfile,
     DeleteResponse,
     HealthResponse,
     JobMetrics,
@@ -221,7 +222,7 @@ def create_app(
     photo_released: anyio.Event | None = None
     photo_waiters = 0
 
-    def _prepare_photo_image(photo_id: int, library: str) -> tuple[Path, Image.Image]:
+    def _prepare_photo_image(photo_id: int, library: str, max_edge: int) -> tuple[Path, Image.Image]:
         path = lookup_photo(photo_id, library)
         if not path:
             raise HTTPException(404, "请刷新图片文件夹")
@@ -229,7 +230,7 @@ def create_app(
             with Image.open(path, formats=("JPEG", "PNG", "WEBP", "BMP")) as src:
                 if src.width * src.height > 64_000_000 or min(src.size) < 64:
                     raise HTTPException(413, "图片尺寸不适合立体转换")
-                src.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+                src.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
                 image = ImageOps.exif_transpose(src).convert("RGB")
                 if min(image.size) < 64:
                     raise HTTPException(413, "图片过窄")
@@ -260,8 +261,11 @@ def create_app(
         return out.getvalue(), model
 
     @app.get("/api/spatial/photos/{photo_id}")
-    async def stereo_photo(photo_id: int, library: str, request: Request):
+    async def stereo_photo(photo_id: int, library: str, request: Request,
+                           max_edge: int = 2048):
         nonlocal photo_busy, photo_released, photo_waiters
+        if not 64 <= max_edge <= 4096:
+            raise HTTPException(422, "单眼图片长边应在 64 到 4096 像素之间")
         if photo_busy and photo_waiters >= 32:
             raise HTTPException(429, "正在处理另一张图片")
         photo_waiters += 1
@@ -280,7 +284,7 @@ def create_app(
                     if wait_event is not None:
                         await wait_event.wait()
             photo_waiters -= 1
-            path, image = await run_in_threadpool(_prepare_photo_image, photo_id, library)
+            path, image = await run_in_threadpool(_prepare_photo_image, photo_id, library, max_edge)
             if await request.is_disconnected():
                 return Response(status_code=499)
             body, model = await run_in_threadpool(_render_photo_sbs, photo_id, library, path, image)
@@ -342,9 +346,12 @@ def create_app(
         )
 
     @app.get("/api/spatial/items", response_model=SpatialItemsResponse)
-    async def list_items() -> SpatialItemsResponse:
+    async def list_items(output_profile: OutputProfile | Literal["all"] = "quest") -> SpatialItemsResponse:
+        # Old Quest clients don't supply a profile and cannot safely play Space Pro
+        # outputs. The desktop queue and management dashboard opt in to both.
         return SpatialItemsResponse(
-            items=manager.list_items(),
+            items=[item for item in manager.list_items()
+                   if output_profile == "all" or item.output_profile == output_profile],
             cache=CacheUsage(**manager.cache.usage_summary(manager.used_bytes)),
         )
 
@@ -380,10 +387,11 @@ def create_app(
         return item
 
     @app.get("/api/spatial/lookup")
-    def lookup_item_by_uri(uri: str = Query(...), library_id: str = "") -> dict[str, Any]:
+    def lookup_item_by_uri(uri: str = Query(...), library_id: str = "",
+                           output_profile: OutputProfile = "quest") -> dict[str, Any]:
         """Check if a 2D video URI (AVM 8770 ticket, Bilibili, YouTube, stream2d, or local path) has an active or ready 3D job."""
         try:
-            item = manager.find_job_by_uri(uri, library_id=library_id)
+            item = manager.find_job_by_uri(uri, library_id=library_id, output_profile=output_profile)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
@@ -399,6 +407,7 @@ def create_app(
         source: str = Query(default="auto"),
         quality: str = Query(default=""),
         max_height: int | None = Query(default=None),
+        output_profile: OutputProfile = "quest",
     ) -> Response:
         """
         Universal 2D video stream endpoint for playing local/AVM/Bilibili/YouTube videos in 2D
@@ -419,7 +428,7 @@ def create_app(
             local_cand_ = Path(unwrapped_)
             if local_cand_.is_absolute():
                 return unwrapped_, hint_src_ or "", local_cand_, None, 0
-            existing_ = manager.find_job_by_uri(unwrapped_)
+            existing_ = manager.find_job_by_uri(unwrapped_, output_profile=output_profile)
             if existing_ is not None:
                 jdir_ = manager.touch_media(existing_.id)
                 if jdir_ is not None:
@@ -769,11 +778,21 @@ def create_app(
         return DeleteResponse(ok=True)
 
     @app.post("/api/spatial/cache/clear-unretained")
-    async def clear_unretained_cache() -> dict[str, Any]:
-        result = await run_in_threadpool(manager.clear_unretained)
-        removed_preview2d = await run_in_threadpool(preview_2d_cache.clear_all)
-        hls2d_store.clear()
-        result["freed_bytes"] += manager.previews_removed(removed_preview2d)
+    async def clear_unretained_cache(request: Request,
+                                     output_profile: OutputProfile | Literal["all"] = "quest") -> dict[str, Any]:
+        local = bool(getattr(request.state, "is_local", False))
+        if output_profile == "all" and not local:
+            raise HTTPException(403, "仅桌面端可以同时清理多个平台的缓存")
+        # Preserve the legacy local single-platform command, while a scoped
+        # headset action never discards another player's shared 2D stream.
+        legacy = (local and "output_profile" not in request.query_params
+                  and all(item.output_profile == "quest" for item in manager.list_items()))
+        result = await run_in_threadpool(manager.clear_unretained, None if output_profile == "all" else output_profile)
+        removed_preview2d = []
+        if output_profile == "all" or legacy:
+            removed_preview2d = await run_in_threadpool(preview_2d_cache.clear_all)
+            hls2d_store.clear()
+            result["freed_bytes"] += manager.previews_removed(removed_preview2d)
         return {
             "ok": not result["failed"],
             **result,

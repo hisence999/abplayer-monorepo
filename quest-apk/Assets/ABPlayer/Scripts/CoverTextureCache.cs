@@ -32,6 +32,11 @@ namespace ABPlayer
         readonly List<RawImage> deadTargets = new();
         long totalBytes;
         int generation, trimEpoch, activeLoads, bindCounter;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+        internal int DebugQueue => queue.Count;
+        internal int DebugLoads => activeLoads;
+        internal int DebugTextures => textures.Count;
+#endif
         public int EvictionEpoch { get; private set; }
 
         public CoverTextureCache(NetworkManager owner) { network = owner; }
@@ -157,7 +162,11 @@ namespace ABPlayer
         {
             if (!target) return;
             string rawUrl = BilibiliClient.NormalizeImageUrl(url);
+#if ABPLAYER_PICO
+            string cacheUrl = rawUrl;
+#else
             string cacheUrl = ResizeBilibiliThumbnailUrl(rawUrl);
+#endif
             if (++bindCounter >= 32 || targets.Count > 128)
             {
                 bindCounter = 0;
@@ -199,45 +208,40 @@ namespace ABPlayer
             Set(target, ph ? ph : Texture2D.grayTexture);
         }
 
+#if ABPLAYER_PICO
         int pacedGeneration = -1, lastTextureFrame = -1;
-        static bool Scrolling
-        {
-            get
-            {
-                var home = CatalogHomeView.Instance;
-                return home && home.Grid && home.Grid.PaceCovers;
-            }
-        }
 
-        // Recycled cards can request a row of images in a single layout pass.
-        // Leave that pass first and recheck demand before starting each request.
+        // A recycled row can bind six images at once. Start work outside its
+        // layout pass, checking demand again before each request.
         IEnumerator PumpScrolling(int version)
         {
-            try
+            // Let a short flick finish first. Bound the wait for a continuous drag.
+            float deadline = Time.unscaledTime + .16f;
+            while (queue.Count > 0)
             {
-                while (queue.Count > 0 && activeLoads < MaxConcurrentLoads)
-                {
-                    yield return null;
-                    if (generation != version || !network || !network.isActiveAndEnabled) yield break;
-                    StartQueued(Scrolling ? 1 : MaxConcurrentLoads);
-                }
+                yield return null;
+                if (version != generation) yield break;
+                if (!network || !network.isActiveAndEnabled) break;
+                if (Time.unscaledTime < deadline && CatalogHomeView.Instance?.Grid?.HandScrolling == true) continue;
+                StartQueued(1);
             }
-            finally
-            {
-                if (pacedGeneration == version) pacedGeneration = -1;
-            }
+            pacedGeneration = -1;
         }
+#endif
 
         void PumpQueue()
         {
-            if (!network || !network.isActiveAndEnabled || queue.Count == 0 ||
-                activeLoads >= MaxConcurrentLoads || pacedGeneration == generation) return;
-            if (Scrolling)
+            if (!network || !network.isActiveAndEnabled) return;
+#if ABPLAYER_PICO
+            if (queue.Count == 0 || pacedGeneration == generation) return;
+            var home = CatalogHomeView.Instance;
+            if (home && home.Grid && home.Grid.PaceCovers)
             {
                 pacedGeneration = generation;
                 network.StartCoroutine(PumpScrolling(generation));
                 return;
             }
+#endif
             StartQueued(MaxConcurrentLoads);
         }
 
@@ -256,6 +260,9 @@ namespace ABPlayer
                 }
                 activeLoads++;
                 budget--;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                FieldDebug.PicoFieldTrace.Current?.CoverStart();
+#endif
                 network.StartCoroutine(Load(nextUrl, item.RawUrl, generation, trimEpoch));
             }
         }
@@ -309,6 +316,9 @@ namespace ABPlayer
 
         IEnumerator Load(string url, string rawFallbackUrl, int version, int loadTrimEpoch)
         {
+#if ABPLAYER_PICO
+            bool paced = pacedGeneration == version;
+#endif
             Texture2D image = null;
             bool ok = false;
             bool canceledRetry = false;
@@ -336,18 +346,25 @@ namespace ABPlayer
                     {
                         yield return request.SendWebRequest();
                         responseCode = request.responseCode;
+#if ABPLAYER_PICO
+                        // Downloads can complete together even if they started on different frames.
+                        while (paced && version == generation && lastTextureFrame == Time.frameCount)
+                            yield return null;
+#endif
                         if (version == generation && request.result == UnityWebRequest.Result.Success)
                         {
-                            // Downloads may finish together, including requests
-                            // that started before scrolling. Keep at most one
-                            // texture handoff per moving frame.
-                            while (version == generation && lastTextureFrame == Time.frameCount && Scrolling)
-                                yield return null;
-                            if (version != generation) break;
-                            if (!HasDemand(url)) { canceledRetry = true; break; }
+#if ABPLAYER_PICO
                             lastTextureFrame = Time.frameCount;
+#endif
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                            var trace = FieldDebug.PicoFieldTrace.Current;
+                            double start = trace != null ? Time.realtimeSinceStartupAsDouble : 0;
+#endif
                             image = DownloadHandlerTexture.GetContent(request);
                             ok = image != null;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                            if (ok) trace?.CoverReady(start, image.width, image.height);
+#endif
                         }
                     }
                     finally
@@ -393,7 +410,12 @@ namespace ABPlayer
             if (!ok)
             {
                 if (!canceledRetry)
+                {
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                    FieldDebug.PicoFieldTrace.Current?.CoverFailed();
+#endif
                     failedUntil[url] = Time.unscaledTime + FailureRetryDelaySeconds;
+                }
                 PumpQueue();
                 yield break;
             }

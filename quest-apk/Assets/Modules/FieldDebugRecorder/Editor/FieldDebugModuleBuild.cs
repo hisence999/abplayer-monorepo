@@ -73,6 +73,7 @@ namespace ABPlayer.Editor
             Debug.Log($"[FieldDebug] Android={HasDefine(NamedBuildTarget.Android)}, Standalone={HasDefine(NamedBuildTarget.Standalone)}, Env={Environment.GetEnvironmentVariable(DefineSymbol) ?? "(unset)"}");
         }
 
+#if !ABPLAYER_PICO
         /// <summary>
         /// Batchmode entrypoint to build a 100% clean Release APK with FieldDebug completely stripped,
         /// without permanently mutating ProjectSettings.
@@ -95,6 +96,7 @@ namespace ABPlayer.Editor
             }
             if (Application.isBatchMode) EditorApplication.Exit(0);
         }
+#endif
 
         public void OnPostGenerateGradleAndroidProject(string library)
         {

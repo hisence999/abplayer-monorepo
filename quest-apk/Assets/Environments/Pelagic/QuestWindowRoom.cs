@@ -1,15 +1,21 @@
 using System.Collections.Generic;
-using Meta.XR.MRUtilityKit;
 using UnityEngine;
+#if !ABPLAYER_PICO
+using Meta.XR.MRUtilityKit;
 using Labels = Meta.XR.MRUtilityKit.MRUKAnchor.SceneLabels;
+#endif
 
 namespace ABPlayer
 {
-    // Translate MRUK planes and labelled volumes into provider-independent geometry.
+    // Translate the active headset's room data into provider-independent geometry.
     sealed class QuestWindowRoom
     {
         MrukRoomRelight provider;
+#if ABPLAYER_PICO
+        Transform room;
+#else
         MRUKRoom room;
+#endif
         int signature;
         bool first = true;
         public bool Pending => provider && provider.WindowRequestPending;
@@ -22,6 +28,11 @@ namespace ABPlayer
         public bool Changed()
         {
             var next = provider ? provider.WindowRoom : null;
+#if ABPLAYER_PICO
+            // The provider replaces the tracking root on a new scan. During a scan
+            // immutable planes can also arrive in batches under the same root.
+            int hash = provider ? provider.WindowPlanes.Count : 0;
+#else
             int hash = 17;
             if (next && next.Anchors != null)
                 foreach (var a in next.Anchors)
@@ -36,6 +47,7 @@ namespace ABPlayer
                         hash = hash*31 + a.VolumeBounds.GetHashCode();
                     }
                 }
+#endif
             if (!first && room == next && signature == hash) return false;
             room = next;
             signature = hash;
@@ -45,6 +57,22 @@ namespace ABPlayer
 
         public Transform Fill(OceanWindows windows)
         {
+#if ABPLAYER_PICO
+            if (!room || !provider) return null;
+            foreach (var plane in provider.WindowPlanes)
+            {
+                Vector2 min = plane.boundary[0], max = min;
+                foreach (var point in plane.boundary)
+                {
+                    min = Vector2.Min(min, point);
+                    max = Vector2.Max(max, point);
+                }
+                var candidate = OceanWindowFit.Inset(new Rect(min, max - min), plane.ceiling);
+                if (OceanWindowFit.Fit(candidate, plane.boundary, out var inside))
+                    windows.Opening(plane.pose, inside);
+            }
+            return windows.Openings > 0 ? room : null;
+#else
             if (!room || room.Anchors == null) return null;
             var space = room.transform.worldToLocalMatrix;
             foreach (var a in room.Anchors)
@@ -73,6 +101,7 @@ namespace ABPlayer
                     windows.Opening(local,inside);
             }
             return windows.Openings > 0 ? room.transform : null;
+#endif
         }
     }
 

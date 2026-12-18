@@ -128,6 +128,9 @@ float2 ABPlayerOnDevice3DWarpUV(float2 uv, float eye)
     return float2(saturate(finalU), uv.y);
 }
 
+#if defined(ABP_PICO_ROOM_MESH)
+#include "PicoFeather.cginc"
+#endif
 // Mirrors FlatVideo.frag::videoAlpha so the screen mesh inherits identical rounded corners
 // and ambient-glow feathering when replacing the flat OVROverlay in On-Device 3D mode.
 float ABPlayerFlatMeshCornerAlpha(float2 eyeUV)

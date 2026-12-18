@@ -258,6 +258,12 @@ namespace ABPlayer
         string ResolvePreviewOrigin()
         {
             string candidate = PreviewOriginOverride;
+#if UNITY_ANDROID && DEVELOPMENT_BUILD && !UNITY_EDITOR
+            // Android replays have no host environment variables. Keep all three
+            // fixture clients on the same private loopback session from startup.
+            if (!string.IsNullOrEmpty(XrReplay.FixtureOrigin))
+                candidate = XrReplay.FixtureOrigin;
+#endif
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
             if (string.IsNullOrWhiteSpace(candidate))
                 candidate = Environment.GetEnvironmentVariable("ABPLAYER_PREVIEW_BILI_ORIGIN");

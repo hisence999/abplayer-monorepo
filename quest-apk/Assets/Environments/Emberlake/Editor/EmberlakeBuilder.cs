@@ -47,8 +47,7 @@ namespace ABPlayer.Editor
                 var android = tex.GetPlatformTextureSettings("Android");
                 android.overridden = true;
                 android.maxTextureSize = tex.maxTextureSize;
-                android.format = panorama ? TextureImporterFormat.ASTC_8x8 :
-                                 map == "flow" ? TextureImporterFormat.ASTC_4x4 : TextureImporterFormat.ASTC_6x6;
+                android.format = map == "flow" ? TextureImporterFormat.ASTC_4x4 : TextureImporterFormat.ASTC_6x6;
                 tex.SetPlatformTextureSettings(android);
                 tex.SaveAndReimport();
             }

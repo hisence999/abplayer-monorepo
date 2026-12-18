@@ -53,17 +53,15 @@ namespace ABPlayer
             if (!filmActive)
             {
                 ClearFilmGlobals();
-                if (lakeSky)
-                {
-                    lakeSky.SetHeadMoving(PassthroughFrostedPanel.IsHeadMovingNow());
-                    lakeSky.SetRuntimeAtmosphere(auroraScale, 0f);
-                }
+                if (lakeSky) lakeSky.SetRuntimeAtmosphere(auroraScale, 0f);
                 return;
             }
 
             float effectiveFilmBrightness = filmBrightness * Mathf.Lerp(1.0f, 1.75f, relight);
+#if ABPLAYER_PICO
             // Water streaks sample the mirror directly, outside the emitter fade.
             if (frame.UsePlaybackLighting) effectiveFilmBrightness *= frame.PlaybackBlend;
+#endif
             float effectiveHalo = Mathf.Lerp(baseHalo, Mathf.Min(0.65f, baseHalo + 0.24f), relight);
             Vector4 centre = new Vector4(frame.ScreenCenter.x, frame.ScreenCenter.y, frame.ScreenCenter.z, 1f);
             Shader.SetGlobalTexture(ScreenTexId, frame.FilmMirrorTexture);
@@ -76,11 +74,7 @@ namespace ABPlayer
                 effectiveHalo,
                 Mathf.Max(16, frame.FilmMirrorWidth)));
 
-            if (lakeSky)
-            {
-                lakeSky.SetHeadMoving(PassthroughFrostedPanel.IsHeadMovingNow());
-                lakeSky.SetRuntimeAtmosphere(auroraScale, auroraFilmTint);
-            }
+            if (lakeSky) lakeSky.SetRuntimeAtmosphere(auroraScale, auroraFilmTint);
         }
 
         public override void OnEnvironmentExit()

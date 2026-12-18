@@ -3,7 +3,9 @@
 package service
 
 import (
+	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"syscall"
@@ -15,6 +17,22 @@ import (
 type fingerprint struct {
 	created windows.Filetime
 	job     windows.Handle
+}
+
+// Winsock can bind 0.0.0.0 even when another process already owns
+// 127.0.0.1:port. Health probes would then go to the wrong process.
+func listenTestPort(addr string) (net.Listener, error) {
+	const exclusiveAddrUse = ^int(windows.SO_REUSEADDR) // Winsock SO_EXCLUSIVEADDRUSE
+	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+		var optionErr error
+		if err := c.Control(func(fd uintptr) {
+			optionErr = windows.SetsockoptInt(windows.Handle(fd), windows.SOL_SOCKET, exclusiveAddrUse, 1)
+		}); err != nil {
+			return err
+		}
+		return optionErr
+	}}
+	return lc.Listen(context.Background(), "tcp4", addr)
 }
 
 func creationTime(h windows.Handle) (windows.Filetime, error) {

@@ -144,13 +144,20 @@ func (a *App) refreshSpatial(parent context.Context) {
 	a.mu.Lock()
 	sc, dir := a.spatialClient, a.settings.SpatialDir
 	a.mu.Unlock()
-	ctx, cancel := context.WithTimeout(parent, 2500*time.Millisecond)
-	sh, err := sc.Health(ctx)
-	cancel()
+	var sh spatial.HealthResponse
+	var err error
+	if !config.IsPicoTest() || a.spatialManager.ManagedRunning() {
+		ctx, cancel := context.WithTimeout(parent, 2500*time.Millisecond)
+		sh, err = sc.Health(ctx)
+		cancel()
+	}
 	a.mu.Lock()
 	if parent.Err() != nil || sc != a.spatialClient || dir != a.settings.SpatialDir {
 		a.mu.Unlock()
 		return
+	}
+	if config.IsPicoTest() && !a.spatialManager.ManagedRunning() {
+		sh = spatial.HealthResponse{}
 	}
 	online := err == nil && sh.OK
 	changed := a.spatialOnline != online || !reflect.DeepEqual(a.spatialHealth, sh)
@@ -196,6 +203,9 @@ func (a *App) stopService(owner service.Ownership, port int, stop func() error) 
 	}
 	if owner != service.External {
 		return errors.New("服务归属已变化，请刷新")
+	}
+	if config.IsPicoTest() {
+		return errors.New("PICO 测试版不能停止外部服务")
 	}
 	a.mu.Lock()
 	win := a.win

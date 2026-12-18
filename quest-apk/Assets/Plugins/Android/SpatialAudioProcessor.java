@@ -311,18 +311,88 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
         }
     }
 
+    // Swan may supply a stale timestamp while a new PCM track starts or
+    // resumes. Media3 counts a backwards step as a whole 32-bit wrap, which
+    // poisons every subsequent timestamp for the lifetime of that track.
+    static boolean usableTimestamp(long previous, long frames, long initialHead, int rate) {
+        if (frames < 0 || frames > 0xffff_ffffL) return false;
+        if (previous < 0) return Math.abs(frames - initialHead) <= rate;
+        // Unsigned distance allows a real wrap, but rejects a short regression
+        // and the opposite jump from a fresh track to a stale high counter.
+        return ((frames - previous) & 0xffff_ffffL) < 0x8000_0000L;
+    }
+
+    private static final class SwanPcmTrack extends android.media.AudioTrack {
+        private long previous = -1;
+        private int skipped;
+
+        SwanPcmTrack(AudioSink.AudioTrackConfig config, android.media.AudioAttributes attributes, int session) {
+            super(attributes, new android.media.AudioFormat.Builder()
+                .setEncoding(config.encoding).setChannelMask(config.channelConfig)
+                .setSampleRate(config.sampleRate).build(), config.bufferSize, MODE_STREAM, session);
+        }
+
+        @Override public boolean getTimestamp(android.media.AudioTimestamp timestamp) {
+            if (!super.getTimestamp(timestamp)) return false;
+            long frames = timestamp.framePosition;
+            long head = previous < 0 ? Integer.toUnsignedLong(getPlaybackHeadPosition()) : 0;
+            if (!usableTimestamp(previous, frames, head, getSampleRate())) {
+                if (++skipped == 1 || (skipped & (skipped - 1)) == 0)
+                    android.util.Log.i("PicoVideo", "audioTimestampSkipped=" + skipped +
+                        " previous=" + previous + " frames=" + frames);
+                return false; // Use the playback head until a valid sample arrives.
+            }
+            previous = frames;
+            return true;
+        }
+
+        @Override public void flush() { super.flush(); previous = -1; }
+        @Override public void stop() { super.stop(); previous = -1; }
+    }
+
     /** Media3's default renderers with this processor and a shorter AudioTrack buffer on the audio sink. */
     static final class Renderers extends DefaultRenderersFactory {
-        Renderers(Context context) { super(context); }
+        private final boolean pico;
+        private final boolean swanPcm;
+        Renderers(Context context) { this(context, false, false); }
+        Renderers(Context context, boolean pico, boolean emulator) {
+            super(context);
+            this.pico = pico;
+            swanPcm = pico && !emulator && "B3110".equals(android.os.Build.MODEL);
+            if (!pico) return;
+            setEnableDecoderFallback(true);
+            if (emulator) {
+                // On the translated swan image the second goldfish AVC codec can
+                // abort in CCodecBufferChannel while a standby frame is released.
+                forceDisableMediaCodecAsynchronousQueueing();
+                android.util.Log.i("PicoVideo", "emulator queue=sync AVC=software-first");
+            }
+            setMediaCodecSelector((mime, secure, tunneled) -> {
+                var available = androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT
+                        .getDecoderInfos(mime, secure, tunneled);
+                if (!mime.startsWith("video/")) return available;
+                // Keep Media3's secure/tunneling filters and ordering inside each group.
+                var preferred = new ArrayList<>(available);
+                if (emulator && "video/avc".equals(mime))
+                    preferred.sort((a, b) -> Boolean.compare(b.softwareOnly, a.softwareOnly));
+                else
+                    preferred.sort((a, b) -> Boolean.compare(b.hardwareAccelerated, a.hardwareAccelerated));
+                return preferred;
+            });
+        }
 
         @Override protected androidx.media3.exoplayer.mediacodec.MediaCodecAdapter.Factory getCodecAdapterFactory() {
             var factory = super.getCodecAdapterFactory();
+            if (!pico) return factory;
             return config -> {
                 if (!config.codecInfo.mimeType.startsWith("video/")) return factory.createAdapter(config);
                 var fmt = config.format;
                 int transfer = fmt.colorInfo == null ? -1 : fmt.colorInfo.colorTransfer;
                 boolean hdr = transfer == android.media.MediaFormat.COLOR_TRANSFER_ST2084 ||
                         transfer == android.media.MediaFormat.COLOR_TRANSFER_HLG;
+                android.util.Log.i("PicoVideo", "decoder=" + config.codecInfo.name +
+                        " hardware=" + config.codecInfo.hardwareAccelerated + " mime=" + fmt.sampleMimeType +
+                        " size=" + fmt.width + "x" + fmt.height + " fps=" + fmt.frameRate + " transfer=" + transfer);
                 if (hdr && android.os.Build.VERSION.SDK_INT >= 31) {
                     var mediaFormat = new android.media.MediaFormat(config.mediaFormat);
                     mediaFormat.setInteger(android.media.MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
@@ -331,7 +401,7 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
                             .createForVideoDecoding(config.codecInfo, mediaFormat, fmt, config.surface, config.crypto);
                     try { return factory.createAdapter(sdr); }
                     catch (IllegalArgumentException | IllegalStateException | java.io.IOException failure) {
-                        android.util.Log.w("VideoOutput", "Codec refused SDR request, retrying source transfer", failure);
+                        android.util.Log.w("PicoVideo", "Codec refused SDR request, retrying source transfer", failure);
                     }
                 }
                 return factory.createAdapter(config);
@@ -339,15 +409,28 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
         }
 
         @Override protected AudioSink buildAudioSink(Context context, boolean enableFloatOutput, boolean enableAudioTrackPlaybackParams) {
-            return new DefaultAudioSink.Builder(context)
+            var builder = new DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioProcessors(new AudioProcessor[] {
                     new SyncDelayProcessor(),
                     new SpatialAudioProcessor(SpatialAudio.CONTROL)
                 })
-                .setAudioTrackBufferSizeProvider(new Buffers())
-                .build();
+                .setAudioTrackBufferSizeProvider(new Buffers());
+            if (swanPcm) builder.setAudioTrackProvider((config, attrs, id, ctx) -> {
+                if (!config.offload && !config.tunneling && config.encoding == C.ENCODING_PCM_16BIT) {
+                    try {
+                        var track = new SwanPcmTrack(config, attrs.getAudioAttributesV21().audioAttributes, id);
+                        if (track.getState() == android.media.AudioTrack.STATE_INITIALIZED) return track;
+                        track.release();
+                    } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException ignored) {
+                        // Retry with the normal device builder and its context.
+                    }
+                    android.util.Log.w("PicoVideo", "audioTimestampGuard=stockFallback");
+                }
+                return DefaultAudioSink.AudioTrackProvider.DEFAULT.getAudioTrack(config, attrs, id, ctx);
+            });
+            return builder.build();
         }
 
         @Override @SuppressWarnings("deprecation")

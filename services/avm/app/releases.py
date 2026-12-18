@@ -20,6 +20,10 @@ REPO_URL = "https://github.com/" + _repo
 BASE = REPO_URL + "/releases/latest/download/"
 
 
+def local_only() -> bool:
+    return os.environ.get("ABPLAYER_PICO_TEST") == "1"
+
+
 def _chunks(name, limit):
     url = BASE + name
     for _ in range(10):
@@ -53,6 +57,9 @@ def _latest():
 
 def check_update():
     result = dict(current=__version__, latest=__version__, update_available=False, download_url="", error="")
+    if local_only():
+        result["error"] = "PICO 测试版仅支持本地更新"
+        return result
     try:
         entry = _latest()
         result["latest"] = entry["version"]
@@ -64,6 +71,8 @@ def check_update():
 
 
 def download(sha256):
+    if local_only():
+        raise HTTPException(409, "PICO 测试版仅支持本地更新")
     # Re-check the entry the user saw. Never stream unverified bytes to the browser.
     if not re.fullmatch("[a-f0-9]{64}", sha256):
         raise HTTPException(400, "无效的更新标识")

@@ -10,7 +10,12 @@ namespace ABPlayer
     internal sealed class EnvironmentFilmSampler
     {
         const string CopyShaderResourcePath = "Shaders/ABPlayerEnvironmentFilmCopy";
+#if ABPLAYER_PICO
+        (string track, int buffer, uint updates) lastFrame;
+        Vector4 lastGain, lastOffset;
+#else
         const float SampleIntervalSeconds = 0.045f; // ~22 Hz cap matches Quest 20 Hz lighting export
+#endif
 
         static readonly int StereoLayoutId = Shader.PropertyToID("_StereoLayout");
         static readonly int SourceIsGammaId = Shader.PropertyToID("_SourceIsGamma");
@@ -21,8 +26,6 @@ namespace ABPlayer
         RenderTexture mirror;
         Texture lastSource;
         uint lastPhotoUpdate;
-        (string track, int buffer, uint updates) lastFrame;
-        Vector4 lastGain, lastOffset;
         string lastSessionId;
         int lastStereoLayout = -1;
         float nextSampleAt;
@@ -34,18 +37,20 @@ namespace ABPlayer
 
         internal static Texture FilmSource(MyVulkanSurfacePlugin player, out int layout)
         {
-            // Mesh depth is paired with one mono frame from the RGB ring.
-            // Do not light the room with a newer decoder image or unpack twice.
-            if (player.OnDevice3DMeshActive && !player.FlatOverlayVisible && player.OnDeviceDepth)
+            layout = player.VideoTextureLayout;
+#if ABPLAYER_PICO
+            // A depth-matched mesh can be several decoder frames behind. Its
+            // bound RGB is one mono image, unlike a pre-rendered SBS surface.
+            if (player.OnDevice3DMeshActive && !player.FlatOverlayVisible)
             {
-                var rgb = player.OnDeviceDepth.ActiveSyncedRgbTexture;
-                if (rgb && rgb.IsCreated())
+                var mat = Relighted.GetSpaitalVideoMaterial();
+                if (mat && mat.mainTexture && mat.HasProperty("_OnDevice3D") && mat.GetFloat("_OnDevice3D") > .5f)
                 {
                     layout = 0;
-                    return rgb;
+                    return mat.mainTexture;
                 }
             }
-            layout = player.StereoLayout;
+#endif
             return player.VideoTexture;
         }
 
@@ -64,14 +69,21 @@ namespace ABPlayer
                 return false;
             }
 
+#if ABPLAYER_PICO
+            int width = Mathf.Clamp(requestedSize.x > 0 ? requestedSize.x * 2 : 512, 32, 2048);
+            int height = Mathf.Clamp(requestedSize.y > 0 ? requestedSize.y * 2 : 288, 32, 2048);
+#else
             int width = Mathf.Clamp(requestedSize.x > 0 ? requestedSize.x : 256, 32, 512);
             int height = Mathf.Clamp(requestedSize.y > 0 ? requestedSize.y : 144, 32, 512);
+#endif
             bool recreated = EnsureMirror(width, height);
+#if ABPLAYER_PICO
             if (!mirror || !mirror.IsCreated())
             {
                 ReleaseMirror();
                 return false;
             }
+#endif
 
             if (photo)
             {
@@ -94,17 +106,20 @@ namespace ABPlayer
             bool playing = player.IsPlaying != null && player.IsPlaying.Value;
             float now = Time.unscaledTime;
 
+            bool sourceChanged = recreated || !hasValidFrame || src != lastSource ||
+                !string.Equals(session, lastSessionId) || layout != lastStereoLayout;
+#if ABPLAYER_PICO
             var stamp = (player.CurrentTrackId, player.NativeBuffersThisSelection, src.updateCount);
-            bool reset = recreated || !hasValidFrame || !string.Equals(session, lastSessionId) ||
-                player.CurrentTrackId != lastFrame.track || layout != lastStereoLayout ||
-                player.ToneGain != lastGain || player.ToneOffset != lastOffset;
-            if (!reset)
-            {
-                // A rotating depth ring should still respect the Quest copy budget.
-                // Paused seeks, in-place frame updates and tone edits must repaint.
-                if (playing && now < nextSampleAt) return true;
-                if (src == lastSource && stamp == lastFrame && (!playing || player.NativeBuffersThisSelection > 0)) return true;
-            }
+            if (!sourceChanged && lastFrame == stamp && lastGain == player.ToneGain && lastOffset == player.ToneOffset &&
+                (!playing || now < nextSampleAt)) return true;
+            lastFrame = stamp;
+            lastGain = player.ToneGain;
+            lastOffset = player.ToneOffset;
+            nextSampleAt = now + (player.NativeBuffersThisSelection > 0 ? .1f : 1f / 60);
+#else
+            if (!sourceChanged && (!playing || now < nextSampleAt))
+                return hasValidFrame;
+#endif
 
             copyMaterial.SetFloat(StereoLayoutId, layout);
             copyMaterial.SetFloat(SourceIsGammaId, Application.platform == RuntimePlatform.Android ? 1f : 0f);
@@ -115,19 +130,21 @@ namespace ABPlayer
             try
             {
                 Graphics.Blit(src, mirror, copyMaterial, 0);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                ResolutionManager.FilmCopies++;
+#endif
             }
             finally
             {
                 RenderTexture.active = prevActive;
             }
 
-            lastFrame = stamp;
-            lastGain = player.ToneGain;
-            lastOffset = player.ToneOffset;
             lastSource = src;
             lastSessionId = session;
             lastStereoLayout = layout;
+#if !ABPLAYER_PICO
             nextSampleAt = now + SampleIntervalSeconds;
+#endif
             hasValidFrame = true;
             return true;
         }
@@ -143,8 +160,13 @@ namespace ABPlayer
 
         bool EnsureMirror(int width, int height)
         {
-            if (mirror && mirror.IsCreated() && mirror.width == width && mirror.height == height)
-                return false;
+#if ABPLAYER_PICO
+            // A paused player won't deliver another frame after an Android surface loss.
+            // Rebuild the mirror and force a fresh copy of the current frame.
+            if (mirror && mirror.IsCreated() && mirror.width == width && mirror.height == height) return false;
+#else
+            if (mirror && mirror.width == width && mirror.height == height) return false;
+#endif
             ReleaseMirror();
             mirror = new RenderTexture(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
             {

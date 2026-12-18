@@ -111,6 +111,31 @@ func TestAvmEnabledLegacyUpgradeAndExplicitFalse(t *testing.T) {
 	})
 }
 
+func TestLastPairingFollowsUSBSelection(t *testing.T) {
+	t.Setenv("ABPLAYER_DATA_DIR", t.TempDir())
+	t.Setenv("ABPLAYER_PICO_EMULATOR_SERIAL", "")
+	cfg := DefaultSettings()
+	cfg.TargetDeviceSerial = "quest"
+	cfg.LastPairing = &PairedReceipt{Serial: "swan", Model: "PICO Space Pro", PushAvm: true}
+	if err := Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := LoadDesktop(true); err != nil || saved.LastPairing != nil {
+		t.Fatal("receipt from a different headset accepted", err)
+	}
+	cfg.TargetDeviceSerial, cfg.LastPairing.Serial = "emulator-5584", "emulator-5584"
+	if err := Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := LoadDesktop(true); err != nil || saved.TargetDeviceSerial != "" || saved.LastPairing != nil {
+		t.Fatal("restored emulator without consent", err)
+	}
+	t.Setenv("ABPLAYER_PICO_EMULATOR_SERIAL", cfg.TargetDeviceSerial)
+	if saved, err := LoadDesktop(true); err != nil || saved.LastPairing == nil || saved.TargetDeviceSerial != cfg.TargetDeviceSerial {
+		t.Fatal("lost explicit emulator selection", err)
+	}
+}
+
 func TestLastPairingPersistsAcrossReload(t *testing.T) {
 	t.Setenv("ABPLAYER_DATA_DIR", t.TempDir())
 	cfg := DefaultSettings()

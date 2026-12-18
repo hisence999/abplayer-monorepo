@@ -126,10 +126,10 @@ Shader "Obsidian Lake/Lake Floor"
                 slope *= bump;
                 // Drop centres are within 9.1 m. The largest ring plus its tail
                 // reaches another 2.4 + 3.2 m, so all three are zero by 15 m.
-                if (water > 0.5h && _DropStrength > 0.001 && dist < 25.6 && dot(xz, xz) < 225.0)
+                UNITY_BRANCH if (water > 0 && _DropStrength != 0 && dist < 25.6 && dot(xz, xz) < 225.0)
                 {
                     float2 rings = DropRing(xz, i.drop0) + DropRing(xz, i.drop1) + DropRing(xz, i.drop2);
-                    slope += (rings * 0.08) * (_DropStrength * saturate(1.6 - dist * 0.0625));
+                    slope += (rings * 0.08) * (water * _DropStrength * saturate(1.6 - dist / 16.0));
                 }
                 // One drop below the screen. Distort both the sky and the film reflection
                 // using the water normal, with no billboard or extra transparent pass.
@@ -162,12 +162,12 @@ Shader "Obsidian Lake/Lake Floor"
                 fres = lerp(fres, 1, lerp(_StoneMirror, _WaterMirror, water));
                 float rough = lerp(_StoneRough, _WaterRough, water);
 
-                half3 reflection = LakeSkyReflection(R, log2(max(1.0, rough * 81.5)));
-                if (R.y > 0.005)
-                    reflection += LakeStarsReflection(mul((float3x3)_LakeCelestial, R), max(pixel, rough), t) * smoothstep(0.0, 0.1, R.y);
+                half3 reflection = LakeSkyReflection(R, log2(max(1.0, rough * 163.0)));
+                UNITY_BRANCH if (R.y > 0.0)
+                    reflection += LakeStars(mul((float3x3)_LakeCelestial, R), max(pixel, rough), t) * smoothstep(0.0, 0.1, R.y);
                 reflection *= ABPHouseLight(.13h);
                 half3 filmAvg = LakeFilmAverage();
-                if (_LakeScreenCenter.w >= 0.5)
+                UNITY_BRANCH if (_LakeScreenCenter.w >= 0.5)
                 {
                     // The film gets its own, much rougher normal so text and detail
                     // dissolve into moving colour; the sky keeps the calmer one.
@@ -191,25 +191,22 @@ Shader "Obsidian Lake/Lake Floor"
                 float2 stoneGx = ddx(stoneUv);
                 float2 stoneGy = ddy(stoneUv);
                 half3 body = half3(0.0012h, 0.0022h, 0.0030h);
-                if (water < 0.5h)
+                UNITY_BRANCH if (water < 0.5h)
                 {
                     half veins = tex2Dgrad(_NoiseTex, stoneUv, stoneGx, stoneGy).a;
                     body = lerp(half3(0.004h, 0.004h, 0.006h), half3(0.022h, 0.017h, 0.030h), veins);
                 }
                 half3 incident = LakeFilmIrradianceWithAvg(i.world, N, filmAvg);
-                half3 light = incident + half3(0.02h, 0.03h, 0.04h) * ABPHouseLight(.13h);
+                half3 light = incident + half3(0.02h, 0.03h, 0.04h)*ABPHouseLight(.13h);
                 half3 color = body * light * (1 - fres) + reflection * fres;
                 // Broad subsurface scatter survives between the sharper wave glints.
-                if (ABPFilmActive()) color += incident * ((.028h + .067h * _ABPFilmImmersion) * water * (1 - fres));
+                if (ABPFilmActive()) color += incident * ((.028h+.067h*_ABPFilmImmersion)*water*(1-fres));
 
                 half rim = (1 - water) * flat * smoothstep(_PlatformRadius - 0.04, _PlatformRadius - 0.015, length(xz));
-                if (rim > 0.001h)
-                {
-                    half3 rimFilm = ABPFilmActive() ? ABPFilmSpill(i.world) * _LakeScreenParams.x : filmAvg;
-                    half3 rimColor = lerp(_RimColor.rgb * ABPHouseLight(.13h), rimFilm * 0.8h, _RimFilm * _LakeScreenCenter.w);
-                    color += rim * rimColor;
-                }
-                return half4(color, 1);
+                UNITY_BRANCH if (rim <= 0) return half4(color, 1);
+                half3 rimFilm = ABPFilmActive() ? ABPFilmSpill(i.world) * _LakeScreenParams.x : filmAvg;
+                half3 rimColor = lerp(_RimColor.rgb*ABPHouseLight(.13h), rimFilm * 0.8h, _RimFilm * _LakeScreenCenter.w);
+                return half4(color + rim * rimColor, 1);
             }
             ENDCG
         }

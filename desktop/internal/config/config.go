@@ -24,7 +24,12 @@ const (
 
 // Overridden by scripts/build_desktop.ps1 from contracts/schema_version.json.
 var DefaultAppID = "com.abplayer.vr"
+var DefaultOutputProfile = "quest"
 var PairingScheme = "abplayer-dist"
+
+// Only main sets this at startup in the -PicoTest binary. Connecting a
+// different headset changes the media profile but never the release channel.
+func IsPicoTest() bool { return DefaultOutputProfile == "pico_space_pro" }
 
 var uuidPattern = regexp.MustCompile(`(?i)^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
@@ -47,30 +52,6 @@ func portFromEnv(key string, fallback int) int {
 		return port
 	}
 	return fallback
-}
-
-type ExternalSourceConfig struct {
-	Name     string `json:"name,omitempty"`
-	Origin   string `json:"origin,omitempty"`
-	Dialect  string `json:"dialect,omitempty"`
-	AuthMode string `json:"auth_mode,omitempty"` // none | password | bearer
-}
-
-func NormalizeExternalAuthMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "password", "bearer", "none":
-		return strings.ToLower(strings.TrimSpace(mode))
-	default:
-		return "password"
-	}
-}
-
-func NormalizeExternalDialect(dialect string) string {
-	d := strings.ToLower(strings.TrimSpace(dialect))
-	if d == "" {
-		return "tvcore-1"
-	}
-	return d
 }
 
 // PairedReceipt records strictly non-sensitive metadata from the last verified
@@ -120,10 +101,8 @@ type Settings struct {
 	PhotoModel         string `json:"photo_model,omitempty"`
 	PreferredLAN       string `json:"preferred_lan,omitempty"`
 	PushBilibili       bool   `json:"push_bilibili"`
-	PushAvm            bool                 `json:"push_avm"`
-	PushSpatial        bool                 `json:"push_spatial"`
-	PushExternal       bool                 `json:"push_external,omitempty"`
-	ExternalSource     ExternalSourceConfig `json:"external_source,omitempty"`
+	PushAvm            bool   `json:"push_avm"`
+	PushSpatial        bool   `json:"push_spatial"`
 	AdbPath            string `json:"adb_path,omitempty"`
 	LastLocalAPK       string `json:"last_local_apk,omitempty"`
 	LastUpdateCheck    int64  `json:"last_update_check,omitempty"`
@@ -136,13 +115,27 @@ func DefaultSettings() Settings {
 	return defaults(false)
 }
 
+func SpatialPort() int {
+	if IsPicoTest() {
+		return 18790
+	}
+	return portFromEnv("SPATIAL_PORT", DefaultSpatialPort)
+}
+
+func AvmPort() int {
+	if IsPicoTest() {
+		return 18770
+	}
+	return portFromEnv("AVM_PORT", DefaultAvmPort)
+}
+
 func defaults(bundled bool) Settings {
 	s := Settings{
 		DataRoot:     AppDataDir(),
 		AvmDbPath:    AvmDB(),
 		DesktopID:    NewUUID(),
-		SpatialPort:  portFromEnv("SPATIAL_PORT", DefaultSpatialPort),
-		AvmPort:      portFromEnv("AVM_PORT", DefaultAvmPort),
+		SpatialPort:  SpatialPort(),
+		AvmPort:      AvmPort(),
 		GitHubRepo:     DefaultGitHubRepo,
 		DownloadMirror: !sysproxy.HasProxy(),
 		GpuProfile:     "auto",
@@ -273,13 +266,18 @@ func LoadDesktop(bundled bool) (Settings, error) {
 		}
 		return s, nil
 	}
+	if IsPicoTest() && !strings.EqualFold(filepath.Clean(disk.DataRoot), s.DataRoot) {
+		// Ignore a copied configuration wholesale, including its desktop ID,
+		// old deployment paths, remote service addresses and USB receipts.
+		return s, nil
+	}
 	// An explicit development root must not inherit another installation's DB.
 	if strings.TrimSpace(os.Getenv("ABPLAYER_DATA_DIR")) == "" && filepath.IsAbs(disk.DataRoot) {
 		s.DataRoot = filepath.Clean(disk.DataRoot)
 		s.AvmDbPath = filepath.Join(s.DataRoot, "avm", "library.db")
 	}
 	if strings.EqualFold(filepath.Clean(disk.DataRoot), s.DataRoot) {
-		if filepath.IsAbs(disk.AvmDbPath) {
+		if !IsPicoTest() && filepath.IsAbs(disk.AvmDbPath) {
 			s.AvmDbPath = filepath.Clean(disk.AvmDbPath)
 		}
 		if filepath.IsAbs(disk.SpatialModelsDir) {
@@ -297,11 +295,11 @@ func LoadDesktop(bundled bool) (Settings, error) {
 	if ValidUUID(disk.DesktopID) {
 		s.DesktopID = disk.DesktopID
 	}
-	if serial := strings.TrimSpace(disk.TargetDeviceSerial); !IsWirelessDeviceSerial(serial) {
+	if serial := strings.TrimSpace(disk.TargetDeviceSerial); validSavedUSB(serial) {
 		s.TargetDeviceSerial = serial
 	}
 	if lp := disk.LastPairing; lp != nil {
-		if serial := strings.TrimSpace(lp.Serial); serial != "" && !IsWirelessDeviceSerial(serial) {
+		if serial := strings.TrimSpace(lp.Serial); validSavedUSB(serial) && (s.TargetDeviceSerial == "" || s.TargetDeviceSerial == serial) {
 			cp := *lp
 			cp.Serial = serial
 			cp.Model = strings.TrimSpace(cp.Model)
@@ -311,10 +309,10 @@ func LoadDesktop(bundled bool) (Settings, error) {
 			s.LastPairing = &cp
 		}
 	}
-	if disk.SpatialPort > 0 {
+	if !IsPicoTest() && disk.SpatialPort > 0 {
 		s.SpatialPort = portFromEnv("SPATIAL_PORT", disk.SpatialPort)
 	}
-	if disk.AvmPort > 0 {
+	if !IsPicoTest() && disk.AvmPort > 0 {
 		s.AvmPort = portFromEnv("AVM_PORT", disk.AvmPort)
 	}
 	if strings.TrimSpace(disk.SpatialDir) != "" {
@@ -351,15 +349,6 @@ func LoadDesktop(bundled bool) (Settings, error) {
 	s.PushBilibili = disk.PushBilibili
 	s.PushAvm = disk.PushAvm
 	s.PushSpatial = disk.PushSpatial
-	s.PushExternal = disk.PushExternal
-	ext := disk.ExternalSource
-	ext.Name = strings.TrimSpace(ext.Name)
-	ext.Origin = strings.TrimRight(strings.TrimSpace(ext.Origin), "/")
-	if ext.Origin != "" || ext.Name != "" || ext.Dialect != "" || ext.AuthMode != "" {
-		ext.Dialect = NormalizeExternalDialect(ext.Dialect)
-		ext.AuthMode = NormalizeExternalAuthMode(ext.AuthMode)
-		s.ExternalSource = ext
-	}
 	s.AdbPath = strings.TrimSpace(disk.AdbPath)
 	s.LastLocalAPK = strings.TrimSpace(disk.LastLocalAPK)
 	if disk.LastUpdateCheck > 0 {
@@ -596,6 +585,17 @@ func scoreLANIP(ip4 net.IP, name string, virtual bool) int {
 		score += 15
 	}
 	return score
+}
+
+var emulatorSerial = regexp.MustCompile(`^emulator-[0-9]+$`)
+
+func AllowedEmulatorSerial(serial string) bool {
+	return emulatorSerial.MatchString(serial) && serial == os.Getenv("ABPLAYER_PICO_EMULATOR_SERIAL")
+}
+
+func validSavedUSB(serial string) bool {
+	return serial != "" && !IsWirelessDeviceSerial(serial) &&
+		(!strings.HasPrefix(serial, "emulator-") || AllowedEmulatorSerial(serial))
 }
 
 // IsWirelessDeviceSerial reports whether an ADB device serial represents a TCP/IP or mDNS wireless endpoint.

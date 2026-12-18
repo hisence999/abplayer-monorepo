@@ -42,19 +42,22 @@ Shader "ABPlayer/SpatialVideoDepthTransition"
         _OutwardFeatherMode ("Outward Feather Mode", Range(0, 1)) = 0
         [HideInInspector] _VirtualEnvFeather ("Virtual Environment Pure Feather", Range(0, 1)) = 0
         [HideInInspector] _PhotoFeather ("Feather mono and stereo stills", Float) = 0
+        [HideInInspector] _SrcBlendAlpha ("Src Blend Alpha", Float) = 1
+        [HideInInspector] _DstBlendAlpha ("Dst Blend Alpha", Float) = 10
     }
     SubShader
     {
         Tags { "Queue"="Transparent-100" "RenderType"="Transparent" }
         ZWrite Off
         ZTest [_ScreenZTest]
-        Blend SrcAlpha OneMinusSrcAlpha, One OneMinusSrcAlpha
+        Blend SrcAlpha OneMinusSrcAlpha, [_SrcBlendAlpha] [_DstBlendAlpha]
         Pass
         {
             CGPROGRAM
             #pragma target 3.0
             #pragma vertex ABPlayerVideoVert
             #pragma multi_compile_instancing
+            #pragma multi_compile_local _ ABP_PICO_ROOM_MESH
             #pragma fragment frag
             #include "ABPlayerVideoSampling.cginc"
             #include "ABPlayerDepthTransition.cginc"
@@ -130,7 +133,11 @@ Shader "ABPlayer/SpatialVideoDepthTransition"
                 if (_SourceIsGamma > 0.5)
                     c.rgb = GammaToLinearSpace(c.rgb);
                 c.rgb = saturate(c.rgb * _VideoToneGain.rgb + _VideoToneOffset.rgb);
+                #if defined(ABP_PICO_ROOM_MESH)
+                c.a = picoMeshAlpha(i.uv);
+                #else
                 c.a *= _ResolutionPaywallAlpha * coverage;
+                #endif
                 return c;
             }
             ENDCG

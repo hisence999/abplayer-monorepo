@@ -67,9 +67,11 @@ namespace ABPlayer
             windows?.Tick();
             bool movie = frame.HasVideo || CatalogHomeView.Instance?.HasPhotoDisplayed == true;
             float dt = Mathf.Min(.075f, Time.unscaledDeltaTime);
+#if ABPLAYER_PICO
             // Follow the player's first-frame fade and hold it through seeks.
             if (frame.UsePlaybackLighting) dim = frame.PlaybackBlend;
             else
+#endif
                 dim = !started ? (movie ? 1f : 0f) :
                     Mathf.MoveTowards(dim, movie ? 1f : 0f, dt * .55f);
             started = true;
@@ -77,6 +79,7 @@ namespace ABPlayer
             float exposure = frame.EnvironmentBrightness / BrightnessController.DEFAULT_BRIGHTNESS;
             exposure = Mathf.Min(exposure, 1f + .32f * (exposure - 1f));
             float cinema = dim;
+#if ABPLAYER_PICO
             if (frame.UsePlaybackLighting)
             {
                 // The common playback fade already lowers the house lights. Keep
@@ -84,6 +87,7 @@ namespace ABPlayer
                 cinema *= .30f;
                 exposure += .18f * Mathf.Clamp01(1f - exposure);
             }
+#endif
             Color tint = frame.HasVideo && frame.FilmLinkEnabled ?
                 frame.AmbientColor * Mathf.Clamp01(frame.Luminance) : Color.black;
             var eye = transform.position + Vector3.up * 1.45f;

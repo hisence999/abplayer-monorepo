@@ -33,6 +33,21 @@ func TestServiceEnvPreservesProxy(t *testing.T) {
 	}
 }
 
+func TestPicoServiceIsolation(t *testing.T) {
+	old := config.DefaultOutputProfile
+	t.Cleanup(func() { config.DefaultOutputProfile = old })
+	config.DefaultOutputProfile = "pico_space_pro"
+	t.Setenv("ABPLAYER_DATA_DIR", t.TempDir())
+	for _, key := range []string{"AVM_DB_PATH", "SPATIAL_CACHE_DIR", "ABPLAYER_PICO_TEST", "BILI_COOKIE", "NUNIF_HOME", "PYTHONPATH"} {
+		t.Setenv(key, "foreign-install")
+	}
+	env := ServiceEnv(false, "AVM_PORT=18770")
+	if !slices.Contains(env, "ABPLAYER_PICO_TEST=1") || !slices.Contains(env, "AVM_PORT=18770") ||
+		!slices.Contains(env, "ABPLAYER_DATA_DIR="+config.AppDataDir()) || strings.Contains(strings.Join(env, ";"), "foreign-install") {
+		t.Fatal("PICO services inherited another installation")
+	}
+}
+
 func TestExtractSingleFileFromZip(t *testing.T) {
 	dir := t.TempDir()
 	zp := filepath.Join(dir, "sample.zip")

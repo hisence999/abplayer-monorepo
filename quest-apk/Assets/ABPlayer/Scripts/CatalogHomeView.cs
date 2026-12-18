@@ -215,6 +215,10 @@ namespace ABPlayer
         }
         public void Navigate(string route)
         {
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            if (FieldDebug.PicoFieldTrace.Current != null)
+                FieldDebug.FieldDebugRecorder.RecordCustomEvent("catalog_navigation", new { route });
+#endif
             if (visible && route == "bilibili" && InUploaderSpace)
             {
                 ExitUploaderSpace();

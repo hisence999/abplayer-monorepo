@@ -22,6 +22,11 @@ namespace ABPlayer
         private bool mountCheckPending;
         private bool userMovedPanel;
         private bool lastUserPresent;
+#if ABPLAYER_PICO
+        private float firstPlacementDeadline;
+        private bool provisionalPlacement;
+        private int lastSettledAnchorFrame;
+#endif
 #endif
         private OVRDisplay display;
         private float ignoreRecenterUntil;
@@ -40,6 +45,11 @@ namespace ABPlayer
             settledAnchorFrames = 0;
             trackingReadySince = -1f;
             mountCheckPending = false;
+#if ABPLAYER_PICO
+            firstPlacementDeadline = -1f;
+            lastSettledAnchorFrame = -1;
+            provisionalPlacement = false;
+#endif
 #endif
         }
 
@@ -56,8 +66,12 @@ namespace ABPlayer
             return rigHasUpdated &&
                 OVRManager.hasVrFocus &&
                 OVRManager.hasInputFocus &&
+#if ABPLAYER_PICO
+                rig && rig.TrackingPoseValid;
+#else
                 OVRPlugin.GetNodePositionTracked(OVRPlugin.Node.Head) &&
                 OVRPlugin.GetNodeOrientationValid(OVRPlugin.Node.Head);
+#endif
         }
 
         bool IsTrackingSettled()
@@ -86,6 +100,23 @@ namespace ABPlayer
             }
             lastUserPresent = presentNow;
 
+#if ABPLAYER_PICO
+            // Some OpenXR runtimes expose a rendered eye pose before the input
+            // device advertises full tracking/focus. Do not strand the menu at
+            // its authored floor height while waiting for those flags.
+            if (firstPlacementDeadline < 0f && OVRManager.hasVrFocus)
+                firstPlacementDeadline = Time.unscaledTime + OriginFallbackSeconds;
+            if (!placedWithTracking && !provisionalPlacement && CenterEye && panel && rig && rig.HasEyeSample &&
+                firstPlacementDeadline >= 0f && OVRManager.hasVrFocus && OVRManager.hasInputFocus &&
+                Time.unscaledTime >= firstPlacementDeadline && !IsTrackingSettled())
+            {
+                provisionalPlacement = true;
+                RepositionPanel();
+                Debug.LogWarning($"[ABPlayerRig] Initial panel from rendered eye {CenterEye.position}, panel={panel.position}, " +
+                    $"anchors={rigHasUpdated} present={presentNow} vr={OVRManager.hasVrFocus} input={OVRManager.hasInputFocus} " +
+                    $"position={OVRPlugin.GetNodePositionTracked(OVRPlugin.Node.Head)} rotation={OVRPlugin.GetNodeOrientationValid(OVRPlugin.Node.Head)}");
+            }
+#endif
             if (placedWithTracking)
             {
                 var posCtrl = CommonData.GetPositionController();
@@ -126,6 +157,9 @@ namespace ABPlayer
                 return;
 #endif
             RepositionPanel();
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            Debug.Log($"[ABPlayerRig] Tracked panel eye={CenterEye.position}, forward={CenterEye.forward} panel={panel.position}");
+#endif
             placedWithTracking = true;
             recenterPending = false;
         }
@@ -149,11 +183,21 @@ namespace ABPlayer
         void OnRigUpdated(OVRCameraRig _)
         {
             rigHasUpdated = true;
+#if ABPLAYER_PICO
+            if ((!unmounted || !placedWithTracking) && CenterEye && HasTrackedHeadPose())
+#else
             if (!unmounted && CenterEye && HasTrackedHeadPose())
+#endif
             {
                 if (trackingReadySince < 0f) trackingReadySince = Time.unscaledTime;
                 if (CenterEye.position.sqrMagnitude > 1e-4f)
                 {
+#if ABPLAYER_PICO
+                    // The rig publishes both Update and onBeforeRender samples.
+                    // A single display frame can only count once towards placement.
+                    if (lastSettledAnchorFrame == Time.frameCount) return;
+                    lastSettledAnchorFrame = Time.frameCount;
+#endif
                     if (settledAnchorFrames < RequiredSettledAnchorFrames) settledAnchorFrames++;
                 }
                 else if (Time.unscaledTime - trackingReadySince >= OriginFallbackSeconds)

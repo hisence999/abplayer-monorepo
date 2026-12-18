@@ -24,6 +24,9 @@ namespace ABPlayer
         public const int PanoLoading = 15;
         public const int PanoToast = 16;
         public const int Pairing = 17;
+#if ABPLAYER_PICO
+        public const int CardHover = 21; // 17–19 are also used by the extra pointers, 20 by scenery.
+#endif
     }
 
     /// <summary>

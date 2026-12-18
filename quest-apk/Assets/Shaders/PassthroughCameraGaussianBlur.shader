@@ -13,6 +13,8 @@ Shader "Hidden/ABPlayer/PassthroughCameraGaussianBlur"
         _SourceToneGain ("Source Tone Gain", Vector) = (1, 1, 1, 1)
         _SourceToneOffset ("Source Tone Offset", Vector) = (0, 0, 0, 0)
         _WrapHorizontal ("Wrap Horizontal", Float) = 0.0
+        [HideInInspector] _PicoTapGrid ("PICO taps and UV step", Vector) = (0, 0, 0, 0)
+        [HideInInspector] _PicoSourceGamma ("PICO encoded video", Float) = 0
     }
     SubShader
     {
@@ -22,6 +24,8 @@ Shader "Hidden/ABPlayer/PassthroughCameraGaussianBlur"
         sampler2D _MainTex, _EdgeColorTex;
         float4 _MainTex_TexelSize;
         float4 _SourceRect, _SourceToneGain, _SourceToneOffset;
+        float4 _PicoTapGrid;
+        float _PicoSourceGamma;
         float _BlurSigma, _EdgeSampleRadius, _EdgeExtensionScale, _DownsampleFactor;
         float _CaptureEdgeFeatherPixels, _CornerRadiusPixels, _UseSourceTone, _WrapHorizontal;
         half4 sampleAt(float2 uv)
@@ -65,16 +69,25 @@ Shader "Hidden/ABPlayer/PassthroughCameraGaussianBlur"
             float2 minUv = rect.xy + 0.5 * texel;
             float2 maxUv = max(minUv, rect.xy + rect.zw - 0.5 * texel);
             float2 centerUv = rect.xy + i.uv * rect.zw;
-            [loop] for(int y=0;y<n;y++) [loop] for(int x=0;x<n;x++)
+            int2 taps = int2(n, n);
+            float2 stride = _MainTex_TexelSize.xy;
+            if (_PicoTapGrid.x > 0.5)
             {
-                float2 tapUv = centerUv + (float2(x,y)-.5*(n-1)) * _MainTex_TexelSize.xy;
+                taps = int2(_PicoTapGrid.xy);
+                stride = _PicoTapGrid.zw;
+            }
+            [loop] for(int y=0;y<taps.y;y++) [loop] for(int x=0;x<taps.x;x++)
+            {
+                float2 tapUv = centerUv + (float2(x,y)-.5*(float2(taps)-1)) * stride;
                 tapUv.x = _WrapHorizontal > 0.5 && rect.z >= 0.999
                     ? (tapUv.x - floor(tapUv.x))
                     : clamp(tapUv.x, minUv.x, maxUv.x);
                 tapUv.y = clamp(tapUv.y, minUv.y, maxUv.y);
                 sum += tex2D(_MainTex, tapUv);
             }
-            half4 col = sum/(n*n);
+            half4 col = sum/(taps.x*taps.y);
+            if (_PicoSourceGamma > 0.5)
+                col.rgb = GammaToLinearSpace(col.rgb);
             if (_UseSourceTone > 0.5)
                 col.rgb = saturate(col.rgb * _SourceToneGain.rgb + _SourceToneOffset.rgb);
             return col;

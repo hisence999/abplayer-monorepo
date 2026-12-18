@@ -7,7 +7,7 @@ using UnityEngine.XR;
 namespace ABPlayer
 {
     /// <summary>
-    /// Unified Quest 3 controller haptic feedback helper.
+    /// Controller haptic feedback helper.
     /// Prefers Unity OpenXR InputDevice.SendHapticImpulse (works natively with Meta XR OpenXR)
     /// and falls back to OVRInput.SetControllerVibration if no XR InputDevice is valid.
     /// Automatically listens to left/right RayInteractor Hover -> Select transitions so every
@@ -95,6 +95,13 @@ namespace ABPlayer
             var common = CommonData.Instance;
             if (common)
             {
+#if ABPLAYER_PICO
+                var rig = CommonData.GetOVRCameraRig();
+                if ((rig && ((rig.leftPinch && rig.leftPinch.Pressed) || (rig.rightPinch && rig.rightPinch.Pressed))) ||
+                    (common.leftHandRayInteractor && common.leftHandRayInteractor.State == InteractorState.Select) ||
+                    (common.rightHandRayInteractor && common.rightHandRayInteractor.State == InteractorState.Select))
+                    return true;
+#else
                 bool controllerInteracting =
                     (common.rightControllerRayInteractor && common.rightControllerRayInteractor.State != InteractorState.Disabled && common.rightControllerRayInteractor.HasCandidate) ||
                     (common.leftControllerRayInteractor && common.leftControllerRayInteractor.State != InteractorState.Disabled && common.leftControllerRayInteractor.HasCandidate);
@@ -105,6 +112,7 @@ namespace ABPlayer
                         (common.leftHandActiveState && common.leftHandActiveState.Active);
                     if (handsActive) return true;
                 }
+#endif
             }
             try
             {
@@ -119,6 +127,10 @@ namespace ABPlayer
         public static void Pulse(bool left, float amplitude, float duration, float frequency = 0.5f)
         {
             if (Application.platform != RuntimePlatform.Android) return;
+#if ABPLAYER_PICO
+            if (!OVRManager.hasInputFocus ||
+                !OVRInput.GetControllerPositionTracked(left ? OVRInput.Controller.LTouch : OVRInput.Controller.RTouch)) return;
+#endif
             float now = Time.unscaledTime;
             ref float last = ref (left ? ref lastLeftAt : ref lastRightAt);
             if (now - last < MinIntervalSeconds) return;

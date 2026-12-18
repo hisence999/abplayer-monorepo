@@ -18,7 +18,9 @@ namespace ABPlayer
         OVRManager ovrManager;
         CustomRenderTexture average;
         MyVulkanSurfacePlugin player;
+#if !ABPLAYER_PICO
         OVRPassthroughColorLut darkAlbedoLut;
+#endif
         Color sample = Color.white, smoothed = Color.white;
         Color ambientTint = Color.white;
         float videoEnergy = 0.5f;
@@ -29,6 +31,7 @@ namespace ABPlayer
         Texture bound, requestedTexture;
         string boundSession, requestedSession;
         int averageSubmittedFrame = -1;
+        Texture lastSampledTexture;
         bool averageInitialized, averageReadbackDirty;
         int lastSampledNativeBuffers = -1;
         int lastSampledStereoLayout = -1;
@@ -69,6 +72,10 @@ namespace ABPlayer
         internal float VideoEnergy => videoEnergy;
         internal bool UsingDarkAlbedoLut => lutActiveOnLayer && currentLutWeight > 0.002f;
         internal float CurrentLutWeight => currentLutWeight;
+#if ABPLAYER_PICO
+        internal bool MeanReady => player && sampled && boundSession == player.currentTrackedPlaySessionId;
+        internal Color FrameMean => MeanReady ? RecoverTrueAverage(sample) : Color.black;
+#endif
 
         void Start()
         {
@@ -139,6 +146,20 @@ namespace ABPlayer
                     averageSubmittedFrame = -1;
                     averageReadbackDirty = false;
                 }
+#if ABPLAYER_PICO
+                // A depth slot rotates every presentation. Keep the decoder
+                // texture as selection key so that rotation cannot starve readback.
+                var screen = Relighted.GetScreenTransform();
+                var mesh = !inVirtualEnv && !player.FlatOverlayVisible && screen &&
+                    screen.TryGetComponent<MeshRenderer>(out var renderer) && renderer.enabled ? renderer.sharedMaterial : null;
+                var shown = player.PresentedLightSource(mesh, out var sequence, out _, out var held);
+                int layout = held ? 0 : player.VideoTextureLayout;
+                int buffers = held ? unchecked((int)sequence) : player.NativeBuffersThisSelection;
+#else
+                var shown = source;
+                int layout = player.StereoLayout;
+                int buffers = player.NativeBuffersThisSelection;
+#endif
                 // CustomRenderTexture.Update queues work for the next frame. Read a sample
                 // only after a fresh video lighting frame has actually updated on the GPU.
                 if (!pending && averageReadbackDirty && averageSubmittedFrame >= 0 &&
@@ -154,21 +175,23 @@ namespace ABPlayer
                     Application.platform == RuntimePlatform.Android,
                     rtRecreated,
                     averageInitialized,
-                    sourceChanged,
-                    player.StereoLayout, lastSampledStereoLayout,
-                    player.NativeBuffersThisSelection, lastSampledNativeBuffers,
+                    sourceChanged || lastSampledTexture != shown,
+                    layout, lastSampledStereoLayout,
+                    buffers, lastSampledNativeBuffers,
                     player.IsPlaying.Value, player.PositionMs, lastSampledDesktopPosMs,
                     Time.unscaledTime, nextDesktopSampleAt);
                 if (sourceDirty)
                 {
+                    if (lastSampledTexture != shown || sourceChanged) average.material.SetTexture("_Tex", shown);
+                    lastSampledTexture = shown;
                     average.Update();
                     averageSubmittedFrame = Time.frameCount;
                     averageReadbackDirty = true;
                     averageInitialized = true;
                     readbackErrorRetries = 0;
                     nextReadbackRetryAt = 0f;
-                    lastSampledNativeBuffers = player.NativeBuffersThisSelection;
-                    lastSampledStereoLayout = player.StereoLayout;
+                    lastSampledNativeBuffers = buffers;
+                    lastSampledStereoLayout = layout;
                     lastSampledDesktopPosMs = player.PositionMs;
                     nextDesktopSampleAt = Time.unscaledTime + LightingSampleIntervalSeconds;
                 }
@@ -241,7 +264,8 @@ namespace ABPlayer
                 }
                 else if (immersiveRelight)
                 {
-                    Color target = MapImmersiveColor(sample, intensity, lutSupported && darkAlbedoLut != null && darkAlbedoLut.IsValid,
+                    Color target = MapImmersiveColor(sample, intensity,
+                        LutValid,
                         Relighted.HasActiveRoomRelightMesh, out Color pureTint, out float energy);
                     smoothed = Color.Lerp(smoothed, target, .12f);
                     ambientTint = Color.Lerp(ambientTint, pureTint, .12f);
@@ -255,9 +279,13 @@ namespace ABPlayer
                 }
             }
             if (layer && roomVisible)
+#if ABPLAYER_PICO
+                layer.colorScale = new Vector4(smoothed.r, smoothed.g, smoothed.b, 1f);
+#else
                 layer.colorScale = VirtualEnvironmentManager.RoomWindowsVisible
                     ? new Vector4(smoothed.r * .79f, smoothed.g * .94f, smoothed.b, 1f)
                     : new Vector4(smoothed.r, smoothed.g, smoothed.b, 1f);
+#endif
         }
 
         void OnReadback(AsyncGPUReadbackRequest request)
@@ -293,6 +321,15 @@ namespace ABPlayer
             nextReadbackRetryAt = Time.unscaledTime + delay;
         }
 
+#if ABPLAYER_PICO
+        // Use the same no-LUT curve as Quest until a real RGB lookup table
+        // is attached. A scalar exposure for middle grey is not a colour LUT.
+        const bool LutValid = false;
+        bool EnsureDarkAlbedoLut() => LutValid;
+        void ApplyLutWeight(float weight) => currentLutWeight = 0;
+        void ClearLutFromLayer() => currentLutWeight = 0;
+#else
+        bool LutValid => lutSupported && darkAlbedoLut != null && darkAlbedoLut.IsValid;
         bool EnsureDarkAlbedoLut()
         {
             if (darkAlbedoLut != null && darkAlbedoLut.IsValid) return true;
@@ -403,6 +440,9 @@ namespace ABPlayer
             }
         }
 
+        void OnDestroy() => DisposeLut();
+#endif
+
         void OnDisable()
         {
             ClearLutFromLayer();
@@ -412,7 +452,6 @@ namespace ABPlayer
             readbackErrorRetries = 0;
             nextReadbackRetryAt = 0f;
         }
-        void OnDestroy() => DisposeLut();
 
         static float Logistic(float x) => 1f / (1f + Mathf.Exp(-8f * x));
 

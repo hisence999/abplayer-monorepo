@@ -67,6 +67,24 @@ func TestIsolatedStorage(t *testing.T) {
 	}
 }
 
+func TestPicoStorageIgnoresOtherInstallations(t *testing.T) {
+	old := config.DefaultOutputProfile
+	t.Cleanup(func() { config.DefaultOutputProfile = old })
+	config.DefaultOutputProfile = "pico_space_pro"
+	root, foreign := t.TempDir(), t.TempDir()
+	for _, key := range []string{"SPATIAL_CACHE_DIR", "SPATIAL_MODELS_DIR", "SPATIAL_NUNIF_DIR", "SPATIAL_SUBTITLE_MODEL"} {
+		t.Setenv(key, foreign)
+	}
+	if err := os.WriteFile(filepath.Join(foreign, "model.bin"), []byte("weights"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	paths := resolveStorage(config.Settings{DataRoot: root})
+	if paths.models != filepath.Join(root, "spatial", "models") || paths.cache != filepath.Join(root, "spatial", "cache") ||
+		paths.nunif != filepath.Join(root, "spatial", "vendor", "nunif") || subtitleModel(paths) != "" {
+		t.Fatal("stale shell overrides moved PICO storage")
+	}
+}
+
 func TestManagedPathsFollowConfiguredRoot(t *testing.T) {
 	t.Setenv("ABPLAYER_DATA_DIR", t.TempDir())
 	t.Setenv("SPATIAL_CACHE_DIR", "")
@@ -275,6 +293,9 @@ func TestSpatialClientCacheAndProgress(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/spatial/health":
 			_ = json.NewEncoder(w).Encode(HealthResponse{OK: true, GPU: "Test GPU", Version: "0.1.0"})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/spatial/items":
+			if r.URL.Query().Get("output_profile") != "all" {
+				t.Error("desktop queue must display both platforms")
+			}
 			_, _ = w.Write([]byte(`{"items":[{"id":"id1","status":"buffering","metrics":{"realtime_factor":1.05,"source_fps":30,"output_fps":30,"encode_fps":31.5,"disk_bytes":1024,"stage":"rendering","updated_at":1765500000}}],"cache":{"used_bytes":1024,"limit_bytes":4096}}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/spatial/items/id1/retain":
 			retainedCalled.Store(true)
@@ -283,6 +304,9 @@ func TestSpatialClientCacheAndProgress(t *testing.T) {
 			focusedCalled.Store(true)
 			_ = json.NewEncoder(w).Encode(Item{ID: "id1", Focused: true})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/spatial/cache/clear-unretained":
+			if r.URL.Query().Get("output_profile") != "all" {
+				t.Error("clear scope must match the desktop queue")
+			}
 			clearedCalled.Store(true)
 			_, _ = w.Write([]byte(`{"ok":true,"removed":["id1","id2"],"removed_count":2,"failed":[],"freed_bytes":5368709120,"removed_preview2d":["preview"]}`))
 		default:
@@ -351,13 +375,13 @@ func TestSubmitLocalJobModes(t *testing.T) {
 			wantOffline := mode == Full || mode == Priority
 			gotProfile := body["render_profile"]
 			if body["library_id"] != "library" || body["source"] != "local" || body["quality_preset"] != "fast" || body["focus"] != nil || body["retained"] != nil ||
-				mode == Auto && body["mode"] != nil || mode != Auto && body["mode"] != string(mode) ||
+				body["output_profile"] != "pico_space_pro" || mode == Auto && body["mode"] != nil || mode != Auto && body["mode"] != string(mode) ||
 				wantOffline && gotProfile != "offline" || !wantOffline && gotProfile != nil {
 				t.Errorf("unexpected submit body: %+v", body)
 			}
 			_, _ = w.Write([]byte(`{"id":"clip","mode":"prewarm","render_profile":"offline","width":5120,"height":1440,"metrics":{"stage":"prewarmed_idle","encode_fps":null,"realtime_factor":null}}`))
 		}))
-		out, err := NewClient(srv.URL).SubmitLocalJob(t.Context(), "clip.mp4", "clip", "", "library", mode)
+		out, err := NewClient(srv.URL).SubmitLocalJob(t.Context(), "clip.mp4", "clip", "", "library", mode, "pico_space_pro")
 		srv.Close()
 		if err != nil || out.Metrics.Stage != "prewarmed_idle" || out.Metrics.EncodeFPS != 0 || out.Mode != Prewarm ||
 			out.RenderProfile != "offline" || out.Width != 5120 || out.Height != 1440 {

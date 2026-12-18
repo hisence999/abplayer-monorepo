@@ -27,6 +27,28 @@ namespace ABPlayer.FieldDebug
             return player.GetStatic<AndroidJavaObject>("currentActivity");
         }
 
+#if ABPLAYER_PICO
+        internal static int ThermalStatus()
+        {
+            try
+            {
+                using var activity = CurrentActivity();
+                using var power = activity.Call<AndroidJavaObject>("getSystemService", "power");
+                return power.Call<int>("getCurrentThermalStatus");
+            }
+            catch (Exception) { return -1; }
+        }
+
+        internal static int AndroidPid()
+        {
+            try
+            {
+                using var process = new AndroidJavaClass("android.os.Process");
+                return process.CallStatic<int>("myPid");
+            }
+            catch (Exception) { return 0; }
+        }
+#endif
 
         public static bool Start(string outputPath, int maxWidth = 640, int maxHeight = 360, int fps = 30, int bitrate = 1_500_000)
         {
@@ -75,7 +97,11 @@ namespace ABPlayer.FieldDebug
 
         public static bool StartTelemetry(string sessionDir)
         {
+            #if ABPLAYER_PICO
+            const string method = "startPicoTelemetry";
+            #else
             const string method = "startTelemetry";
+            #endif
             try { return RecorderClass.CallStatic<bool>(method, sessionDir); }
             catch (Exception ex)
             {

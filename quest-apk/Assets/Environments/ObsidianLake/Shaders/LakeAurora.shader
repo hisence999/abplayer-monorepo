@@ -15,7 +15,7 @@ Shader "Hidden/Obsidian Lake/Aurora Sky"
             #pragma vertex vert
             #pragma fragment frag
             #include "LakeCommon.cginc"
-            #define STEPS 14
+            #define STEPS 24
 
             sampler2D _NoiseTex;
             float _AuroraScale, _AuroraBrightness, _AuroraFilmTint, _AuroraAngle, _AuroraClock;
@@ -81,7 +81,7 @@ Shader "Hidden/Obsidian Lake/Aurora Sky"
                 float2 gx = ddx(sheet), gy = ddy(sheet);
 
                 half3 aurora = 0;
-                if (d.y > 0.002 && _AuroraBrightness > 0.001)
+                UNITY_BRANCH if (d.y > 0.0 && _AuroraBrightness > 0.0)
                 {
                     [unroll] for (int k = 0; k < STEPS; k++)
                     {
@@ -97,7 +97,7 @@ Shader "Hidden/Obsidian Lake/Aurora Sky"
                     // One hue rotation for the whole sky, measured from the green base of the
                     // curtains. Mixing colours directly greys out complementary pairs, and a
                     // film hue opposite to green fades the turn out instead of flipping it.
-                    if (_AuroraFilmTint > 0.001 && _LakeScreenCenter.w >= 0.5)
+                    UNITY_BRANCH if (_AuroraFilmTint > 0.0 && _LakeScreenCenter.w >= 0.5)
                     {
                         float3 film = ToHsv(LakeFilmAverage());
                         float turn = frac(film.x - 0.40 + 0.5) - 0.5;
@@ -111,7 +111,7 @@ Shader "Hidden/Obsidian Lake/Aurora Sky"
 
                 float el = i.uv.y * i.uv.y * 1.5707963;
                 float ridge = LakeRidge(atan2(d.x, d.z));
-                float aa = 3.14159 * max(i.uv.y, 0.02) / 128.0 * 1.5;
+                float aa = 3.14159 * max(i.uv.y, 0.02) / 256.0 * 1.5;
                 half mountain = 1 - smoothstep(ridge - aa, ridge + aa, el);
                 return half4(sky + aurora, mountain);
             }

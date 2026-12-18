@@ -1,3 +1,4 @@
+#if ABPLAYER_PICO
 using UnityEngine;
 
 namespace ABPlayer
@@ -162,12 +163,18 @@ namespace ABPlayer
                     filter.SetVector(Gain, tone);
                     filter.SetVector(Offset, bias);
                     Graphics.Blit(rgb, sourceGrid, filter, 0);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                    ResolutionManager.FilmGrids++;
+#endif
                 }
                 // Never sample the render target being written. A new session
                 // must not sample any uninitialized or previous track texels.
                 filter.SetTexture(History, clear || rates.x >= 1f ? Texture2D.blackTexture : current);
                 filter.SetVector(Adaptation, new Vector4(rates.x, rates.y, camp ? 1f : 0f, 0));
                 Graphics.Blit(sourceGrid, previous, filter, 1);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                ResolutionManager.FilmFilters++;
+#endif
                 (current, previous) = (previous, current);
             }
             finally { RenderTexture.active = active; }
@@ -254,3 +261,4 @@ namespace ABPlayer
         }
     }
 }
+#endif

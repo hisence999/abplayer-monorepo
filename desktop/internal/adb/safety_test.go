@@ -21,12 +21,12 @@ func TestStopListenerRefusesUnidentifiedImage(t *testing.T) {
 
 func TestQuestSelectionAndQuoting(t *testing.T) {
 	d := ParseDevices("phone device model:Other\nusb1 device device:eureka\nusb2 device model:Quest_3S\n192.168.1.50:5555 device model:Quest_3S\nadb-2G0YC-xYz1._adb-tls-connect._tcp device model:Quest_3\nadb-2G0YC._adb._tcp. device product:eureka\nfour offline product:panther")
-	if SelectQuest(d, "") != nil || SelectQuest(d, "phone") != nil || SelectQuest(d, "four") != nil ||
-		SelectQuest(d, "192.168.1.50:5555") != nil || SelectQuest(d[3:4], "") != nil ||
-		SelectQuest(d, "adb-2G0YC-xYz1._adb-tls-connect._tcp") != nil || SelectQuest(d[4:5], "") != nil ||
-		SelectQuest(d, "adb-2G0YC._adb._tcp.") != nil || SelectQuest(d[5:6], "") != nil ||
-		SelectQuest(d, "usb1") != &d[1] || SelectQuest(d, "usb2") != &d[2] ||
-		SelectQuest(d[:2], "usb2") != nil || SelectQuest(d[:2], "") != &d[1] {
+	if SelectHeadset(d, "") != nil || SelectHeadset(d, "phone") != nil || SelectHeadset(d, "four") != nil ||
+		SelectHeadset(d, "192.168.1.50:5555") != nil || SelectHeadset(d[3:4], "") != nil ||
+		SelectHeadset(d, "adb-2G0YC-xYz1._adb-tls-connect._tcp") != nil || SelectHeadset(d[4:5], "") != nil ||
+		SelectHeadset(d, "adb-2G0YC._adb._tcp.") != nil || SelectHeadset(d[5:6], "") != nil ||
+		SelectHeadset(d, "usb1") != &d[1] || SelectHeadset(d, "usb2") != &d[2] ||
+		SelectHeadset(d[:2], "usb2") != nil || SelectHeadset(d[:2], "") != &d[1] {
 		t.Fatal("unsafe fallback, wireless acceptance, or ambiguous device list")
 	}
 	// Even if a caller omits Wireless: true on a struct literal, OnlineQuest/SelectQuest must reject wireless serials.
@@ -34,7 +34,7 @@ func TestQuestSelectionAndQuoting(t *testing.T) {
 		{Serial: "192.168.1.50:5555", State: "device", Model: "Quest 3"},
 		{Serial: "adb-2G0YC-abc._adb-tls-connect._tcp", State: "device", Product: "eureka"},
 	}
-	if manual[0].OnlineQuest() || manual[1].OnlineQuest() || SelectQuest(manual, "") != nil {
+	if manual[0].OnlineQuest() || manual[1].OnlineQuest() || SelectHeadset(manual, "") != nil {
 		t.Fatal("struct-literal wireless devices bypassed OnlineQuest/SelectQuest")
 	}
 	if got := shellQuote("abplayer-dist://config?url=a'b&code=123"); got != `'abplayer-dist://config?url=a'\''b&code=123'` {

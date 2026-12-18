@@ -100,6 +100,55 @@ def make_media(root, run=None, preset=None, cover_pattern="lines"):
                         "-movflags","+faststart",str(root/"seek.mp4")],check=True)
 
 
+def check_pico_wave3(preset, steps, counts):
+    """Functional replay checks only. Real headset timings remain in wave3_metrics.py."""
+    scene = preset.removeprefix("wave3-pico-")
+    windows = {
+        "grid": (), "loss": ("before-seek", "after-seek"),
+        "settings": ("flat", "chrome", "depth", "settings", "return"),
+        "switch": ("flat", "chrome", "depth", "switch4"),
+        "stereo": ("sbs", "tb", "vr180", "vr360"), "pc": ("pc2", "pc4"),
+    }
+    if scene not in windows:
+        return ["unknown PICO functional scene"]
+    events = {step["name"]: step.get("details") or {} for step in steps}
+    errors = []
+    for label in windows[scene]:
+        detail = events.get("frames-" + label, {})
+        if (detail.get("frames", 0) < 4 or detail.get("buffers", 0) < 3 or detail.get("advanced", 0) < 500
+                or min(detail.get("width", 0), detail.get("height", 0)) <= 0):
+            errors.append(label + " missing native video progress")
+        if detail.get("OnDevice3DActive") != (label in ("depth", "settings", "return", "switch4")):
+            errors.append(label + " depth state")
+    expected = {"spatialCatalogs": 1}
+    if scene in ("grid", "loss"):
+        expected.update(avmCatalogs=1, wave3Cover=1)
+    if scene == "grid":
+        tasks = events.get("pico-tasks", {})
+        if (events.get("pico-grid", {}).get("total") != 72 or tasks.get("total") != 120 or
+                not 0 < tasks.get("visible", 0) < 120 or tasks.get("changed", 0) <= 0):
+            errors.append("catalog/task virtualization")
+    if scene == "loss":
+        expected.update(outage=3, wave3Recovered=1, localStream=1)
+        if counts.get("spatialOffline") or events.get("pico-recovered", {}).get("state") != "Online":
+            errors.append("library did not recover")
+        if events.get("pico-outage-2", {}).get("state") != "Offline":
+            errors.append("library did not report outage")
+    if scene == "switch":
+        expected.update(wave3_switch4=1)
+        if events.get("pico-switch", {}).get("clicks") != 5:
+            errors.append("rapid switch")
+    if scene == "settings":
+        expected.update(wave3_flat=1)
+        if len({events.get("frames-" + label, {}).get("generation") for label in windows[scene]}) != 1:
+            errors.append("settings changed decoder")
+    if scene == "stereo":
+        expected.update({"wave3_" + label: 1 for label in windows[scene]})
+    if scene == "pc":
+        expected.update(wave3_pc2=1, wave3_pc4=1)
+    return errors + [key for key, minimum in expected.items() if counts.get(key, 0) < minimum]
+
+
 def serve(root, counts, replay_id=None, preset=None, role=None):
     movie_id = 1000000000 + int(replay_id[:7], 16) if replay_id else 17
     media_prefix = "/api/quest/media/" + (replay_id or "fixture")
@@ -111,17 +160,50 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
     removed = set()
     avm_sessions = {}
     pairing_receipts = {}
+    qr_polls = {}
+    if preset == "pico-bili" and role == "spatial":
+        # Match the actual stream to the requested tier. Higher DASH tiers are metadata probes only.
+        subprocess.run([shutil.which("ffmpeg") or "ffmpeg", "-v", "error", "-y",
+                        "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=20",
+                        "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=20",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", "baseline",
+                        "-preset", "ultrafast", "-g", "30", "-ac", "2", "-c:a", "aac",
+                        "-movflags", "+faststart", str(root / "bili-720.mp4")], check=True)
+        subprocess.run([shutil.which("ffmpeg") or "ffmpeg", "-v", "error", "-y",
+                        "-i", str(root / "bili-720.mp4"), "-map", "0:a:0", "-c:a", "copy",
+                        "-movflags", "+faststart", str(root / "bili-audio.mp4")], check=True)
     library_id = "c39546d3-a8d8-4480-8563-a0685de89155"
     duration = 360 if preset == "wave2-long" else 20 if replay_id else 8
     perf = bool(replay_id and (preset or "").startswith("wave3-"))
+    pico_perf = perf and preset.startswith("wave3-pico-")
+    if pico_perf and role == "spatial":
+        ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+        if preset in ("wave3-pico-grid", "wave3-pico-loss"):
+            make_media(root, preset="panel-sweep")
+        elif preset == "wave3-pico-pc":
+            # Use a second real, smaller H.264 rendition alongside the 3840x1080 player-contract HLS.
+            subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(root / "b.mp4"), "-c", "copy",
+                            "-hls_time", "1", "-hls_list_size", "0", "-hls_segment_filename",
+                            str(root / "b-%02d.ts"), str(root / "b.m3u8")], check=True)
+        elif preset == "wave3-pico-stereo":
+            subprocess.run([ffmpeg, "-v", "error", "-y", "-i", str(root / "pano.mp4"),
+                            "-vf", "scale=3840:960:flags=neighbor,setsar=1", "-c:v", "libx264",
+                            "-preset", "ultrafast", "-threads", "3", "-g", "30", "-c:a", "copy",
+                            "-movflags", "+faststart", str(root / "pano360.mp4")], check=True)
     if perf:
         for i in range(120):
             name = ("pc4", "pc5")[i] if i < 2 else f"task-{i}"
+            if pico_perf and i == 1:
+                name = "pc2"
             cache_jobs[name] = dict(id=name, source="local", source_uri=f"fixture/{replay_id}/{name}",
                 title=f"Calibration {i+1}", status="ready_full", quality_preset="quality", progress=1,
                 duration_seconds=30, buffered_seconds=30, stereo_mode="sbs", projection="flat",
                 width=5120 if i == 1 else 3840, height=1440 if i == 1 else 1080,
                 hls_url=f"/perf/{'pc5' if i == 1 else 'pc4'}/index.m3u8", cover_url="/media/a.jpg")
+            if pico_perf:
+                cache_jobs[name].update(width=1920 if i == 1 else 3840, height=540 if i == 1 else 1080,
+                    duration_seconds=20, buffered_seconds=20,
+                    hls_url="/wave3pc/b.m3u8" if i == 1 else "/wave3pc/a.m3u8")
     if preset == "wave2-seek":
         cache_jobs["seek"] = dict(id="seek", source="local", source_uri=f"fixture/{replay_id}/seek",
             title="Seek fixture", status="ready_partial", quality_preset="quality", progress=.2,
@@ -147,6 +229,19 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
     for i in range(18):
         bili_bvids[f"list-{i}"] = f"BV1l1s7{i:05d}"
     bvid_to_name = {bv: nm for nm, bv in bili_bvids.items()}
+
+    def bili_duration(name):
+        if name == "plain":
+            if preset == "pico-bili":
+                return 20
+            if not replay_id:
+                return 28
+        return 8
+
+    def bili_audio(origin):
+        path = "/bili-media/audio/30280.mp4" if preset == "pico-bili" else "/media/a.mp4"
+        return {"id": 30280, "bandwidth": 192000, "codecid": 0, "codecs": "mp4a.40.2",
+                "mimeType": "audio/mp4", "baseUrl": origin + path}
     wbi_mixin_tab = (
         46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
         27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
@@ -451,6 +546,8 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                         return
                     return self.send_error(503)
                 if parsed.path == "/api/health":
+                    if pico_perf and counts["outage"]:
+                        counts["wave3Recovered"] += 1
                     return self.json(dict(ok=True, library_id=library_id))
             query = parse_qs(parsed.query)
             if parsed.path == "/api/v1/modes":
@@ -611,7 +708,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     if term and term not in title.lower():
                         continue
                     bvid = bili_bvids[name]
-                    dur = 28 if not replay_id and name == "plain" else 8
+                    dur = bili_duration(name)
                     rows.append({
                         "bvid": bvid,
                         "aid": 1000000 + idx,
@@ -629,6 +726,50 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     })
                 return rows
 
+            if preset == "pico-bili":
+                origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
+                if parsed.path == "/x/passport-login/web/qrcode/generate":
+                    counts["bili_qr_generate"] += 1
+                    key = "fixture-q" + str(len(qr_polls) + 1)
+                    qr_polls[key] = 0
+                    return self.json({"code": 0, "data": {"qrcode_key": key, "url": origin + "/login/" + key}})
+                if parsed.path == "/x/passport-login/web/qrcode/poll":
+                    counts["bili_qr_poll"] += 1
+                    key = query.get("qrcode_key", [""])[0]
+                    if key not in qr_polls:
+                        return self.json({"code": 0, "data": {"code": 86038}})
+                    index = qr_polls[key]
+                    qr_polls[key] += 1
+                    if key == "fixture-q1":
+                        return self.json({"code": 0, "data": {"code": (86101, 86090, 86038)[min(index, 2)]}})
+                    url = origin + "/callback?SESSDATA=fixture_web_sess&bili_jct=fixture_csrf&DedeUserID=9527001"
+                    return self.json({"code": 0, "data": {"code": 0, "url": url}})
+                if parsed.path == "/main/suggest":
+                    counts["bili_suggest"] += 1
+                    tags = [{"value": "plain calibration"}, {"value": "plain cinema"}] if query.get("term") == ["plain"] else []
+                    return self.json({"code": 0, "result": {"tag": tags}})
+                if parsed.path in ("/x/v3/fav/folder/created/list", "/x/v3/fav/folder/created/list-all",
+                                   "/x/v3/fav/resource/list"):
+                    if "SESSDATA=fixture_web_sess" not in self.headers.get("Cookie", ""):
+                        return self.json({"code": -101})
+                    if parsed.path.startswith("/x/v3/fav/folder/"):
+                        counts["bili_fav_folders"] += 1
+                        if query.get("up_mid") != ["9527001"]:
+                            return self.send_error(400, "Expected fixture user")
+                        if parsed.path.endswith("/created/list") and query.get("pn") != ["1"]:
+                            return self.send_error(400, "Unexpected favorite folder page")
+                        folder = {"id": 101, "title": "回放收藏", "media_count": 2}
+                        return self.json({"code": 0, "data": {"count": 1, "has_more": False, "list": [folder]}})
+                    if query.get("order") != ["mtime"] or query.get("platform") != ["web"]:
+                        return self.send_error(400, "Missing web favorite parameters")
+                    counts["bili_fav_items"] += 1
+                    if query.get("media_id") != ["101"] or query.get("pn") not in (["1"], ["2"]):
+                        return self.send_error(400, "Invalid fixture page")
+                    first = query["pn"] == ["1"]
+                    rows = bili_archive_rows()
+                    row = rows[0 if first else 1]
+                    items = [{**row, "upper": row["owner"], "cover": row["pic"]}, {**rows[2], "attr": 9}]
+                    return self.json({"code": 0, "data": {"medias": items, "has_more": first}})
             if parsed.path == "/x/frontend/finger/spi":
                 counts["bili_spi"] += 1
                 return self.json({"code": 0, "data": {"b_3": "fixture-buvid3", "b_4": "fixture-buvid4"}})
@@ -681,7 +822,11 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     return self.json({"code": -101, "message": "账号未登录"})
                 if mode == "unauth":
                     return self.json({"code": -101, "message": "账号未登录"})
+                cookie_hdr = self.headers.get("Cookie", "")
+                if "SESSDATA=fixture-expired" in cookie_hdr:
+                    counts["bili_login_rejected"] += 1
                 if has_valid_bili_auth_cookie():
+                    counts["bili_login_ok"] += 1
                     return self.json({"code": 0, "data": {
                         "isLogin": True,
                         "mid": 9527001,
@@ -767,7 +912,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 bvid = query.get("bvid", ["BV1p1a1n0001"])[0]
                 name = bvid_to_name.get(bvid, "plain")
                 idx = bili_names.index(name) if name in bili_names else 0
-                dur = 28 if not replay_id and name == "plain" else 8
+                dur = bili_duration(name)
                 origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
                 return self.json({"code": 0, "data": {
                     "bvid": bvid,
@@ -779,7 +924,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     "owner": {"mid": 9000 + idx, "name": "影像校准组" if name == "plain" else "Fixture", "face": origin + "/media/a.jpg"},
                     "pages": [
                         {"page": 1, "cid": 2000000 + idx, "part": "主校准段", "duration": dur},
-                        {"page": 2, "cid": 3000000 + idx, "part": "副校准段", "duration": 8},
+                        {"page": 2, "cid": 3000000 + idx, "part": "副校准段", "duration": dur if preset == "pico-bili" else 8},
                     ],
                 }})
             if parsed.path in ("/x/player/wbi/playurl", "/x/player/playurl"):
@@ -792,10 +937,17 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 is_logged_in = "SESSDATA=fixture_web_sess" in cookie_hdr
                 if is_logged_in and "try_look" in query:
                     counts["bili_playurl_try_look_violation"] += 1
+                if preset == "pico-bili":
+                    if query.get("fnval") == ["1"]:
+                        counts["bili_durl"] += 1
+                        return self.json({"code": 0, "data": {"quality": 64, "timelength": 20000,
+                            "durl": [{"order": 1, "length": 20000, "url": origin + "/bili-media/plain/64.mp4"}]}})
+                    if query.get("fnval") == ["4048"] and "try_look" not in query and query.get("qn") == ["127"]:
+                        counts["bili_dash_max"] += 1
                 bvid = query.get("bvid", ["BV1p1a1n0001"])[0]
                 qn_req = query.get("qn", [""])[0]
                 name = bvid_to_name.get(bvid, "plain")
-                dur = 28 if not replay_id and name == "plain" else 8
+                dur = bili_duration(name)
                 origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
                 if bvid == "BV1v1p4k0001":
                     if (not is_logged_in or "try_look" in query or
@@ -851,7 +1003,6 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     "timelength": dur * 1000,
                     "support_formats": [
                         {"quality": 120, "new_description": "4K 超清"},
-                        {"quality": 127, "new_description": "8K 超高清"},
                         {"quality": 116, "new_description": "1080P60 高帧率"},
                         {"quality": 80, "new_description": "1080P 高清"},
                         {"quality": 64, "new_description": "720P 高清"},
@@ -862,18 +1013,11 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                             {"id": 126, "width": 3840, "height": 2160, "frameRate": "30", "bandwidth": 22000000, "codecid": 12, "codecs": "dvh1.05.06", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/126.mp4"},
                             {"id": 125, "width": 3840, "height": 2160, "frameRate": "30", "bandwidth": 20000000, "codecid": 12, "codecs": "hev1.2.4.L153.B0", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/125.mp4"},
                             {"id": 120, "width": 3840, "height": 2160, "frameRate": "30", "bandwidth": 16000000, "codecid": 12, "codecs": "hev1.1.6.L150.90", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/120.mp4"},
-                            {"id": 127, "width": 7680, "height": 4320, "codecid": 12, "codecs": "dvh1.05.06", "baseUrl": f"{origin}/bili-media/{name}/invalid-8k.mp4"},
                             {"id": 116, "width": 1920, "height": 1080, "frameRate": "60000/1001", "bandwidth": 9000000, "codecid": 7, "codecs": "avc1.64002a", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/116.mp4"},
                             {"id": 80, "width": 1920, "height": 1080, "frameRate": "30", "bandwidth": 5000000, "codecid": 7, "codecs": "avc1.640028", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/80.mp4"},
                             {"id": 64, "width": 1280, "height": 720, "frameRate": "30", "bandwidth": 2500000, "codecid": 7, "codecs": "avc1.64001f", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/64.mp4"},
                         ],
-                        "audio": [
-                            # Surround and an unspecified AAC both have higher bitrates.
-                            # Prefer the explicit stereo stream for the headset spatial mix.
-                            {"id": 30281, "bandwidth": 512000, "channel_count": 6, "codecs": "mp4a.40.2", "baseUrl": f"{origin}/media/surround.mp4"},
-                            {"id": 30282, "bandwidth": 256000, "codecs": "mp4a.40.2", "baseUrl": f"{origin}/media/unspecified.mp4"},
-                            {"id": 30280, "bandwidth": 192000, "channelCount": 2, "codecid": 0, "codecs": "mp4a.40.2", "mimeType": "audio/mp4", "baseUrl": f"{origin}/media/a.mp4"},
-                        ],
+                        "audio": [bili_audio(origin)],
                     },
                 }})
             if parsed.path in ("/x/player/wbi/v2", "/x/player/v2"):
@@ -969,6 +1113,8 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 counts["bili_pgc_playurl"] += 1
                 origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
                 return self.json({"code": 0, "data": {"video_info": {
+                    **({"quality": 64, "durl": [{"order": 1, "length": 20000,
+                         "url": origin + "/bili-media/plain/64.mp4"}]} if preset == "pico-bili" else {}),
                     "timelength": 28000,
                     "support_formats": [
                         {"quality": 120, "new_description": "4K 超清"},
@@ -980,9 +1126,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                             {"id": 120, "width": 3840, "height": 2160, "frameRate": "30", "bandwidth": 16000000, "codecid": 12, "codecs": "hev1.1.6.L150.90", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/plain/120.mp4"},
                             {"id": 80, "width": 1920, "height": 1080, "frameRate": "30", "bandwidth": 5000000, "codecid": 7, "codecs": "avc1.640028", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/plain/80.mp4"},
                         ],
-                        "audio": [
-                            {"id": 30280, "bandwidth": 192000, "codecid": 0, "codecs": "mp4a.40.2", "mimeType": "audio/mp4", "baseUrl": f"{origin}/media/a.mp4"},
-                        ],
+                        "audio": [bili_audio(origin)],
                     },
                 }}})
             if parsed.path in ("/pgc/player/web/v2/playurl", "/pgc/player/web/playurl"):
@@ -996,15 +1140,15 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 counts["bili_pgc_playurl"] += 1
                 origin = f"http://127.0.0.1:{18791 if replay_id else self.server.server_port}"
                 payload_info = {
+                    **({"quality": 64, "durl": [{"order": 1, "length": 20000,
+                         "url": origin + "/bili-media/plain/64.mp4"}]} if preset == "pico-bili" else {}),
                     "timelength": 28000,
                     "dash": {
                         "duration": 28,
                         "video": [
                             {"id": 80, "width": 1920, "height": 1080, "frameRate": "30", "bandwidth": 5000000, "codecid": 7, "codecs": "avc1.640028", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/plain/80.mp4"},
                         ],
-                        "audio": [
-                            {"id": 30280, "bandwidth": 192000, "codecid": 0, "codecs": "mp4a.40.2", "mimeType": "audio/mp4", "baseUrl": f"{origin}/media/a.mp4"},
-                        ],
+                        "audio": [bili_audio(origin)],
                     },
                 }
                 return self.json({"code": 0, "result": {"video_info": payload_info} if parsed.path.endswith("/v2/playurl") else payload_info})
@@ -1120,7 +1264,8 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     return self.json({"code": "WIFI_LOGIN", "message": "portal"})
                 toview_rows = bili_archive_rows()[:2]
                 if toview_rows:
-                    toview_rows[0] = {**toview_rows[0], "cid": 3000000, "progress": 5, "page": {"page": 2, "cid": 3000000, "duration": 8}}
+                    toview_rows[0] = {**toview_rows[0], "cid": 3000000, "progress": 5,
+                                      "page": {"page": 2, "cid": 3000000, "duration": 20 if preset == "pico-bili" else 8}}
                 return self.json({"code": 0, "data": {"list": toview_rows}})
             if parsed.path == "/api/spatial/feeds":
                 source = query.get("source",["bilibili"])[0]
@@ -1309,15 +1454,34 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                      tail_media: "mono.mp4" if preset == "wave2-parts" else "a.mp4"}
             chart = re.fullmatch(r"/api/cover/(\d+)", parsed.path) if preset == "panel-sweep" else None
             bili_stream = re.fullmatch(r"/bili-media/([a-z0-9-]+)/(\d+(?:-[a-z0-9]+)?)\.mp4", parsed.path)
-            if perf and re.fullmatch(r"/perf/pc[45]/(index\.m3u8|\d{3}\.ts)", parsed.path):
+            if pico_perf and re.fullmatch(r"/wave3pc/([ab]\.m3u8|(?:b|segment)-\d{2}\.ts)", parsed.path):
+                path = root / parsed.path.removeprefix("/wave3pc/")
+                if path.suffix == ".ts":
+                    counts["wave3_pc2" if path.name.startswith("b-") else "wave3_pc4"] += 1
+            elif perf and re.fullmatch(r"/perf/pc[45]/(index\.m3u8|\d{3}\.ts)", parsed.path):
                 counts[parsed.path.split("/")[2]] += 1
                 path = root / parsed.path.removeprefix("/perf/")
             elif perf and re.fullmatch(r"/api/cover/\d+", parsed.path):
                 path = root / f"chart-{(int(parsed.path.split('/')[-1])-movie_id) % 12}.png"
+                if pico_perf:
+                    counts["wave3Cover"] += 1
             elif bili_stream:
                 counts["bili_stream"] += 1
+                # A failed converted track falls back to the original and a
+                # 410 triggers one URL refresh. Keep both unavailable until retry.
+                if preset == "faults" and counts["brokenMedia"]:
+                    counts["faultOriginalResponses"] += 1
+                    return self.send_error(410)
+                if preset == "faults" and counts["faultOriginalResponses"]:
+                    counts["restoredOriginal"] += 1
                 slug = bili_stream.group(1)
                 path = root / ("mono.mp4" if replay_id else "seek.mp4" if slug == "plain" else "a.mp4")
+                if preset == "pico-bili" and bili_stream.group(2) == "64":
+                    counts["bili_720"] += 1
+                    path = root / "bili-720.mp4"
+                elif preset == "pico-bili" and parsed.path == "/bili-media/audio/30280.mp4":
+                    counts["bili_audio"] += 1
+                    path = root / "bili-audio.mp4"
             elif parsed.path == "/api/spatial/stream2d":
                 counts["stream2d"] += 1
                 if parse_qs(parsed.query).get("source") == ["local"]:
@@ -1328,6 +1492,8 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     path = root / "mono-long.mp4"
                 elif perf or not replay_id or (preset or "").startswith("wave2-"):
                     name = parse_qs(parsed.query).get("uri", [""])[0].split("/")[-1]
+                    if pico_perf and name in ("flat", "switch4", "sbs", "tb", "vr180", "vr360"):
+                        counts["wave3_" + name] += 1
                     if name in ("sbs", "tb", "vr180", "vr360"):
                         path = root / {"sbs": "a.mp4", "tb": "tb.mp4", "vr180": "pano.mp4", "vr360": "pano.mp4"}[name]
                         if perf and name == "vr360" and (root / "pano360.mp4").is_file():

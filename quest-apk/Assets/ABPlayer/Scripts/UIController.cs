@@ -52,6 +52,10 @@ namespace ABPlayer
         readonly System.Collections.Generic.Dictionary<CanvasGroup, Tween> handleFades = new();
         public bool ChromeVisible { get; private set; } = true;
         public float ChromeAlpha { get; private set; } = 1f;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+        internal bool DebugSettingsOpen => settingsOverlay;
+        internal float DebugToolbarAlpha => groups != null && groups.Length > 3 && groups[3] ? groups[3].alpha : 0;
+#endif
         public bool IsPhotoViewing => photoViewing;
         bool InMediaView => inFeed || photoViewing;
         public Vector3 CurrentSwipeTiltOffset => currentTiltPos;
@@ -493,6 +497,13 @@ namespace ABPlayer
             pressedOnUI = PointingAtUI();
             var activeRay = detector ? detector.ActiveGestureRay : null;
             pressedOnScreen = !pressedOnUI && PointingAtScreen(activeRay);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            if (FieldDebug.PicoFieldTrace.Current != null)
+                FieldDebug.FieldDebugRecorder.RecordCustomEvent("pinch_target", new {
+                    pointer = activeRay ? activeRay.Identifier : -1, pressedOnUI, pressedOnScreen, settingsOverlay,
+                    barHovered = topBar && topBar.IsBarHovered, isImmersiveUIMode, ChromeVisible
+                });
+#endif
             if (!pressedOnScreen || !CanRunScreenSwipe()) return;
             var screen = ResolveActiveMediaScreen();
             if (!screen) return;
@@ -821,6 +832,10 @@ namespace ABPlayer
         {
             if (settingsOverlay == open) return;
             settingsOverlay = open;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            if (FieldDebug.PicoFieldTrace.Current != null)
+                FieldDebug.FieldDebugRecorder.RecordCustomEvent("settings_overlay", new { open, ChromeVisible });
+#endif
             EnvironmentDockButton.Instance?.ClosePopup();
             if (open)
             {
@@ -885,8 +900,7 @@ namespace ABPlayer
                 tween.Stop(this);
                 return;
             }
-            float dur = PassthroughFrostedPanel.IsHeadMovingNow() ? 0f : duration;
-            tween.Play(this, dur, t => group.alpha = Mathf.Lerp(start, target, t));
+            tween.Play(this, duration, t => group.alpha = Mathf.Lerp(start, target, t));
         }
 
         internal void RefreshHiddenHandles()

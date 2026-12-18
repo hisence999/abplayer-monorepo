@@ -41,6 +41,9 @@ namespace ABPlayer
             InitializeConnectionSettings();
             appliedAvmToken = Connections.TokenFor(avmOrigin);
             ExternalSources.RefreshLocalProviders(notify: true);
+#if ABPLAYER_PICO && !UNITY_EDITOR
+            OVRManager.InputFocusAcquired += OnExternalFocusReturned;
+#endif
             var repo = Catalog;
             repo.SyncInitialAvailability();
             if (repo.Bilibili.LoggedIn)
@@ -465,7 +468,7 @@ namespace ABPlayer
             else
             {
                 externalSources.RefreshLocalProviders(notify: true);
-                CatalogHomeView.Instance?.OnExternalAppResumed();
+                OnExternalFocusReturned();
             }
         }
 
@@ -473,11 +476,24 @@ namespace ABPlayer
         {
             if (!hasFocus) return;
             externalSources?.RefreshLocalProviders(notify: true);
+            OnExternalFocusReturned();
+        }
+
+        void OnExternalFocusReturned()
+        {
+#if ABPLAYER_PICO && !UNITY_EDITOR
+            // A 2D login window can return XR input without an Android resume.
+            if (!OVRManager.hasInputFocus) return;
+            externalSources?.RecheckLocalBindingOnNextRequest();
+#endif
             CatalogHomeView.Instance?.OnExternalAppResumed();
         }
 
         void OnDestroy()
         {
+#if ABPLAYER_PICO && !UNITY_EDITOR
+            OVRManager.InputFocusAcquired -= OnExternalFocusReturned;
+#endif
             externalSources?.UnbindActiveLocal();
             if (ReferenceEquals(PlaybackSourceResolverRegistry.Current, repository))
                 PlaybackSourceResolverRegistry.Current = null;

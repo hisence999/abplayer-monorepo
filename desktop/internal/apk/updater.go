@@ -26,6 +26,28 @@ import (
 // manifest must never be allowed to choose the trusted signing key.
 var ReleaseCertSHA256 string
 
+// The Space Pro development build has a different signing key from Quest.
+// Never take this value from the candidate APK or a remote release manifest.
+var PicoCertSHA256 string
+
+func VerifyLocalSignature(path string, pico bool) error {
+	signer, err := verifiedSigner(path)
+	if err != nil {
+		return err
+	}
+	expected := ReleaseCertSHA256
+	if pico {
+		expected = PicoCertSHA256
+		if config.IsPicoTest() && !validDigest(expected) {
+			return errors.New("请使用已配置 PICO 签名证书的测试桌面")
+		}
+	}
+	if expected != "" && !strings.EqualFold(signer, expected) {
+		return errors.New("APK 签名与当前平台不匹配，未安装。请换用与桌面配套的同签名 APK")
+	}
+	return nil
+}
+
 var repoFormat = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 var apkName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_+.-]*\.apk$`)
 var exeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_+.-]*\.exe$`)
@@ -166,6 +188,9 @@ func validDigest(s string) bool {
 }
 
 func (u *Updater) doRequest(ctx context.Context, repo, filename, rangeHeader string) (*http.Response, error) {
+	if config.IsPicoTest() {
+		return nil, errors.New("PICO 测试版仅支持本地更新")
+	}
 	if !repoFormat.MatchString(repo) {
 		return nil, errors.New("GitHub 仓库格式需为 owner/repo")
 	}
@@ -181,6 +206,9 @@ func (u *Updater) doRequest(ctx context.Context, repo, filename, rangeHeader str
 }
 
 func (u *Updater) get(ctx context.Context, repo, filename string) (*http.Response, error) {
+	if config.IsPicoTest() {
+		return nil, errors.New("PICO 测试版仅支持本地更新")
+	}
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
@@ -246,6 +274,9 @@ func (u *Updater) FetchLatest(ctx context.Context, repo string) (*ReleaseInfo, e
 }
 
 func (u *Updater) DownloadReleaseAPK(ctx context.Context, rel *ReleaseInfo, destDir string, progress func(int64, int64, float64)) (string, error) {
+	if config.IsPicoTest() {
+		return "", errors.New("PICO 测试版仅支持本地更新")
+	}
 	if rel == nil || rel.APKAsset == nil || !apkName.MatchString(rel.APKAsset.Name) || !filepath.IsLocal(rel.APKAsset.Name) {
 		return "", errors.New("无效的 APK 文件名")
 	}
@@ -986,44 +1017,34 @@ func DiscoverLocalAPK(abPlayerDir, explicitPath string) *LocalAPK {
 	return discoverLocalAPKIn(exeDir, abPlayerDir, explicitPath)
 }
 
-// PICO builds share the Quest app ID. Never offer the Quest release or
-// a remembered Quest path as a Space Pro install candidate.
+func discoverLocalAPKIn(exeDir, abPlayerDir, explicitPath string) *LocalAPK {
+	return discoverForPlatform(exeDir, abPlayerDir, explicitPath, false)
+}
+
+// DiscoverPicoAPK deliberately never includes generic or Quest release names.
 func DiscoverPicoAPK() *LocalAPK {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil
 	}
-	return discoverPicoAPKIn(filepath.Dir(exe))
+	return discoverForPlatform(filepath.Dir(exe), "", "", true)
 }
 
-func discoverPicoAPKIn(dir string) *LocalAPK {
-	return localAPK(filepath.Join(dir, "ABPlayer-PICO.apk"), true)
-}
-
-func localAPK(path string, adjacent bool) *LocalAPK {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil
-	}
-	return &LocalAPK{
-		Path: path, Name: filepath.Base(path), Size: info.Size(),
-		ModTime: info.ModTime(), Adjacent: adjacent,
-	}
-}
-
-func discoverLocalAPKIn(exeDir, abPlayerDir, explicitPath string) *LocalAPK {
+func discoverForPlatform(exeDir, abPlayerDir, explicitPath string, pico bool) *LocalAPK {
 	type candidate struct {
 		path     string
 		adjacent bool
 	}
 	var candidates []candidate
-	if dir := strings.TrimSpace(exeDir); dir != "" {
+	if pico {
+		candidates = append(candidates, candidate{filepath.Join(exeDir, "ABPlayer-PICO.apk"), true})
+	} else if dir := strings.TrimSpace(exeDir); dir != "" {
 		candidates = append(candidates,
 			candidate{filepath.Join(dir, "ABPlayer-Release.apk"), true},
 			candidate{filepath.Join(dir, "ABPlayer.apk"), true},
 		)
 	}
-	if p := strings.TrimSpace(explicitPath); p != "" && !strings.EqualFold(filepath.Base(p), "ABPlayer-PICO.apk") {
+	if p := strings.TrimSpace(explicitPath); p != "" {
 		adj := exeDir != "" && strings.EqualFold(filepath.Clean(filepath.Dir(p)), filepath.Clean(exeDir))
 		candidates = append(candidates, candidate{p, adj})
 	}
@@ -1034,8 +1055,15 @@ func discoverLocalAPKIn(exeDir, abPlayerDir, explicitPath string) *LocalAPK {
 		)
 	}
 	for _, cand := range candidates {
-		if found := localAPK(cand.path, cand.adjacent); found != nil {
-			return found
+		info, err := os.Stat(cand.path)
+		if err == nil && !info.IsDir() {
+			return &LocalAPK{
+				Path:     cand.path,
+				Name:     filepath.Base(cand.path),
+				Size:     info.Size(),
+				ModTime:  info.ModTime(),
+				Adjacent: cand.adjacent,
+			}
 		}
 	}
 	return nil

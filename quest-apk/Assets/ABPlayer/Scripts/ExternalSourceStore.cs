@@ -32,6 +32,10 @@ namespace ABPlayer
         public bool HasAuthUi;
         public string[] AuthModes = Array.Empty<string>();
         public bool IsBound;
+#if ABPLAYER_PICO && !UNITY_EDITOR
+        internal float RebindAfter;
+        internal int BindingRevision;
+#endif
         public string LastError = "";
     }
 
@@ -380,6 +384,10 @@ namespace ABPlayer
                         AuthMode = existing?.AuthMode ?? ExternalSourceRules.AuthBearer,
                         Secret = existing?.Secret ?? "",
                         IsBound = existing?.IsBound == true,
+#if ABPLAYER_PICO && !UNITY_EDITOR
+                        RebindAfter = existing?.RebindAfter ?? 0,
+                        BindingRevision = existing?.BindingRevision ?? 0,
+#endif
                         LastError = existing?.LastError ?? ""
                     });
                 }
@@ -404,10 +412,23 @@ namespace ABPlayer
                     }
                 }
             }
+            // Focus returns from provider activities while an endpoint handshake may still be pending.
+            if (!changed) return;
             localEndpoints.Clear();
             localEndpoints.AddRange(next);
-            if (changed) RebuildEndpointList(notify);
+            RebuildEndpointList(notify);
         }
+
+#if ABPLAYER_PICO && !UNITY_EDITOR
+        internal void RecheckLocalBindingOnNextRequest()
+        {
+            var ep = ActiveEndpoint;
+            // Coalesce Android and XR callbacks. On Swan the freeze/unbind can
+            // finish just after focus returns. Never wake an unused provider.
+            if (ep?.Kind == ExternalEndpointKind.LocalBoundService && ep.IsBound)
+                ep.RebindAfter = Time.realtimeSinceStartup + .25f;
+        }
+#endif
 
         public IEnumerator EnsureLocalBound(ExternalSourceEndpoint ep, Action<bool, string> done, bool forceRefresh = false)
         {
@@ -417,15 +438,37 @@ namespace ABPlayer
                 yield break;
             }
 #if UNITY_ANDROID && !UNITY_EDITOR
+#if ABPLAYER_PICO
+            int revision = ep.BindingRevision;
+            while (ep.RebindAfter > Time.realtimeSinceStartup && ActiveEndpoint == ep)
+                yield return null;
+            if (ActiveEndpoint != ep)
+            {
+                done?.Invoke(false, "已切换外部源");
+                yield break;
+            }
+            // A concurrent request may already have started the replacement.
+            forceRefresh = ep.RebindAfter > 0 || (forceRefresh && revision == ep.BindingRevision);
+            ep.RebindAfter = 0;
+            if (forceRefresh) ep.BindingRevision++;
+#endif
+            if (forceRefresh) ep.IsBound = false;
             try
             {
                 using var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
                 using var activity = player.GetStatic<AndroidJavaObject>("currentActivity");
                 using var bridge = new AndroidJavaClass("com.abplayer.xr.ExternalProviderBridge");
-                if (!bridge.CallStatic<bool>("bindProvider", activity, ep.PackageName, ep.ServiceName, forceRefresh))
+#if ABPLAYER_PICO
+                const string bind = "bindProviderWithWake";
+                const string failed = "启动本机插件服务失败，请确认插件支持前台唤醒";
+#else
+                const string bind = "bindProvider";
+                const string failed = "启动本机插件服务失败";
+#endif
+                if (!bridge.CallStatic<bool>(bind, activity, ep.PackageName, ep.ServiceName, forceRefresh))
                 {
                     ep.IsBound = false;
-                    ep.LastError = "启动本机插件服务失败";
+                    ep.LastError = failed;
                     done?.Invoke(false, ep.LastError);
                     yield break;
                 }
@@ -438,9 +481,19 @@ namespace ABPlayer
                 yield break;
             }
 
+#if ABPLAYER_PICO
+            // Allow the foreground wake (9s) and the normal Messenger handshake (8s).
+            float deadline = Time.realtimeSinceStartup + 17f;
+#else
             float deadline = Time.realtimeSinceStartup + 8f;
+#endif
             while (Time.realtimeSinceStartup < deadline)
             {
+                if (ActiveEndpoint != ep)
+                {
+                    done?.Invoke(false, "已切换外部源");
+                    yield break;
+                }
                 string raw = "{}";
                 try
                 {
@@ -453,7 +506,8 @@ namespace ABPlayer
                     var obj = JObject.Parse(raw);
                     string pkg = (string)obj["packageName"] ?? "";
                     string st = (string)obj["state"] ?? "";
-                    if (pkg == ep.PackageName && st == "ready")
+                    bool sameService = pkg == ep.PackageName && (string)obj["serviceName"] == ep.ServiceName;
+                    if (sameService && st == "ready")
                     {
                         string origin = (string)obj["origin"] ?? "";
                         if (!ExternalSourceRules.IsLoopbackOrigin(origin))
@@ -475,7 +529,7 @@ namespace ABPlayer
                         done?.Invoke(true, "");
                         yield break;
                     }
-                    if (pkg == ep.PackageName && st == "error")
+                    if (sameService && st == "error")
                     {
                         ep.IsBound = false;
                         ep.LastError = ((string)obj["error"] ?? "").Trim();
@@ -545,6 +599,9 @@ namespace ABPlayer
             for (int i = 0; i < localEndpoints.Count; i++)
             {
                 localEndpoints[i].IsBound = false;
+#if ABPLAYER_PICO && !UNITY_EDITOR
+                localEndpoints[i].RebindAfter = 0;
+#endif
                 localEndpoints[i].Origin = "";
                 localEndpoints[i].MediaOrigin = "";
                 localEndpoints[i].Secret = "";

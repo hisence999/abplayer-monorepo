@@ -1,5 +1,6 @@
 package com.abplayer.xr;
 
+import android.app.Activity;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -13,8 +14,10 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.Message;
 import android.os.Messenger;
+import android.os.SystemClock;
 import android.util.Log;
 import java.net.URI;
 import java.util.List;
@@ -46,6 +49,7 @@ public final class ExternalProviderBridge {
     private static final String TAG = "ExtProviderBridge";
     public static final String ACTION_MEDIA_PROVIDER = "com.abplayer.action.MEDIA_PROVIDER";
     public static final String ACTION_MEDIA_PROVIDER_AUTH = "com.abplayer.action.MEDIA_PROVIDER_AUTH";
+    private static final String ACTION_MEDIA_PROVIDER_WAKE = "com.abplayer.action.MEDIA_PROVIDER_WAKE";
     public static final String EXTRA_MODE_ID = "com.abplayer.extra.MODE_ID";
     private static final String META_LABEL = "com.abplayer.provider.label";
     private static final String META_DIALECT = "com.abplayer.provider.dialect";
@@ -62,6 +66,9 @@ public final class ExternalProviderBridge {
     private static ServiceConnection activeConn;
     private static Messenger serviceMessenger;
     private static long bindGeneration = 0L;
+    private static long bindingStartedAt;
+    private static int wakeRequestCode;
+    private static boolean wakeForceRefresh;
 
     private static String state = "idle";
     private static String activePackage = "";
@@ -85,7 +92,7 @@ public final class ExternalProviderBridge {
     }
 
     @SuppressWarnings("deprecation")
-    private static List<ResolveInfo> queryAuthActivities(PackageManager pm, Intent intent) {
+    private static List<ResolveInfo> queryActivities(PackageManager pm, Intent intent) {
         if (Build.VERSION.SDK_INT >= 33) {
             return pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0));
         }
@@ -93,14 +100,18 @@ public final class ExternalProviderBridge {
     }
 
     private static ActivityInfo findExportedAuthActivity(PackageManager pm, String pkg) {
+        return findProviderActivity(pm, pkg, ACTION_MEDIA_PROVIDER_AUTH);
+    }
+
+    private static ActivityInfo findProviderActivity(PackageManager pm, String pkg, String action) {
         if (pm == null || pkg == null || pkg.isEmpty()) {
             return null;
         }
-        Intent authIntent = new Intent(ACTION_MEDIA_PROVIDER_AUTH);
-        authIntent.addCategory(Intent.CATEGORY_DEFAULT);
-        authIntent.setPackage(pkg);
-        authIntent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
-        List<ResolveInfo> acts = queryAuthActivities(pm, authIntent);
+        Intent intent = new Intent(action);
+        intent.addCategory(Intent.CATEGORY_DEFAULT);
+        intent.setPackage(pkg);
+        intent.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+        List<ResolveInfo> acts = queryActivities(pm, intent);
         if (acts == null) {
             return null;
         }
@@ -268,6 +279,7 @@ public final class ExternalProviderBridge {
 
     private static void handleEndpointReply(long replyGen, Bundle data) {
         synchronized (LOCK) {
+            if (serviceMessenger == null) return;
             if (replyGen != 0) {
                 if ((bindGeneration & 0x7fffffffL) != replyGen) {
                     return;
@@ -335,6 +347,101 @@ public final class ExternalProviderBridge {
         return tag;
     }
 
+    // PICO can detach the Android service while leaving the loopback server and
+    // Messenger alive. Sending another message alone won't restore a bound UID.
+    private static boolean bindPicoLocked(Context context, String pkg, String svc, boolean forceRefresh) {
+        boolean same = pkg.equals(activePackage) && svc.equals(activeService);
+        if (same && wakeRequestCode != 0) return true;
+        if (same && activeConn != null) {
+            if ("binding".equals(state) && SystemClock.elapsedRealtime() - bindingStartedAt < 8000L) return true;
+            if (!forceRefresh && "ready".equals(state) && serviceMessenger != null
+                    && serviceMessenger.getBinder().isBinderAlive()) return true;
+
+            // Register the replacement first. Dropping the last client of a healthy
+            // service can stop its core and invalidate the current playback session.
+            Context previousContext = boundAppContext;
+            ServiceConnection previous = activeConn;
+            activeConn = null;
+            try {
+                boolean bound = bindProvider(context, pkg, svc, true);
+                Log.i(TAG, "provider_rebind pkg=" + pkg + " accepted=" + bound);
+                return bound;
+            } finally {
+                releaseConnection(previousContext, previous);
+            }
+        }
+        return bindProvider(context, pkg, svc, forceRefresh);
+    }
+
+    // PICO may reject a cold BIND_AUTO_CREATE. Only the selected provider can opt into
+    // a foreground wake. Never substitute the login activity or accept endpoint extras.
+    public static boolean bindProviderWithWake(Context context, String packageName, String serviceName, boolean forceRefresh) {
+        String pkg = safeTrim(packageName);
+        String svc = safeTrim(serviceName);
+        if (context == null || pkg.isEmpty() || svc.isEmpty()) return false;
+        synchronized (LOCK) {
+            if (bindPicoLocked(context, pkg, svc, forceRefresh)) return true;
+            if (!(context instanceof Activity) || pkg.equals(context.getPackageName())) return false;
+            Activity activity = (Activity) context;
+            ActivityInfo info = findProviderActivity(activity.getPackageManager(), pkg, ACTION_MEDIA_PROVIDER_WAKE);
+            if (info == null) {
+                Log.w(TAG, "wake_unsupported pkg=" + pkg);
+                return false;
+            }
+            Intent intent = new Intent(ACTION_MEDIA_PROVIDER_WAKE)
+                    .setComponent(new ComponentName(pkg, info.name))
+                    .addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+            final int code = 0x6000 | (int) (bindGeneration & 0x0fff);
+            wakeRequestCode = code;
+            wakeForceRefresh = forceRefresh;
+            state = "waking";
+            activeError = "";
+            Handler ui = new Handler(Looper.getMainLooper());
+            ui.post(() -> {
+                synchronized (LOCK) {
+                    if (wakeRequestCode != code) return;
+                    try {
+                        if (activity.isFinishing() || activity.isDestroyed()) {
+                            wakeRequestCode = 0;
+                            setErrorLocked("播放器已退出，取消唤醒插件");
+                            return;
+                        }
+                        activity.startActivityForResult(intent, code);
+                        Log.i(TAG, "wake_requested pkg=" + pkg);
+                    } catch (RuntimeException ex) {
+                        wakeRequestCode = 0;
+                        setErrorLocked("无法打开插件启动页，请更新插件后重试");
+                        Log.w(TAG, "wake_failed pkg=" + pkg + " err=" + ex.getClass().getSimpleName());
+                    }
+                }
+            });
+            ui.postDelayed(() -> {
+                synchronized (LOCK) {
+                    if (wakeRequestCode != code) return;
+                    wakeRequestCode = 0;
+                    setErrorLocked("等待插件前台启动超时，请重试");
+                }
+            }, 9000);
+            return true;
+        }
+    }
+
+    static boolean onWakeResult(Activity activity, int requestCode, int resultCode) {
+        synchronized (LOCK) {
+            if (wakeRequestCode == 0 || requestCode != wakeRequestCode) return false;
+            wakeRequestCode = 0;
+            if (resultCode != Activity.RESULT_OK) {
+                setErrorLocked("插件前台启动失败或已取消，请重试");
+            } else {
+                // Exactly one ordinary bind. A second refusal must not reopen the activity.
+                boolean bound = bindProvider(activity, activePackage, activeService, wakeForceRefresh);
+                Log.i(TAG, "wake_rebind pkg=" + activePackage + " accepted=" + bound);
+                if (!bound) setErrorLocked("插件已唤醒，系统仍拒绝绑定服务");
+            }
+            return true;
+        }
+    }
+
     public static boolean bindProvider(Context context, String packageName, String serviceName) {
         return bindProvider(context, packageName, serviceName, false);
     }
@@ -400,6 +507,7 @@ public final class ExternalProviderBridge {
             activePackage = pkg;
             activeService = svc;
             state = "binding";
+            bindingStartedAt = SystemClock.elapsedRealtime();
             activeError = "";
             activeOrigin = "";
             activeMediaOrigin = "";
@@ -539,6 +647,7 @@ public final class ExternalProviderBridge {
 
     private static void unbindLocked() {
         bindGeneration++;
+        wakeRequestCode = 0;
         ServiceConnection conn = activeConn;
         Context ctx = boundAppContext;
         activeConn = null;
@@ -554,6 +663,10 @@ public final class ExternalProviderBridge {
         activeAuthMode = "bearer";
         activeToken = "";
         activeError = "";
+        releaseConnection(ctx, conn);
+    }
+
+    private static void releaseConnection(Context ctx, ServiceConnection conn) {
         if (conn != null && ctx != null) {
             try {
                 ctx.unbindService(conn);

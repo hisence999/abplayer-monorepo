@@ -36,14 +36,28 @@ namespace ABPlayer
         public const int LandscapeHeight = 192;
         public const int PortraitWidth = 192;
         public const int PortraitHeight = 320;
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+        public const int MaxRingRgbWidth = 3840;
+        public const int MaxRingRgbHeight = 2160;
+        // The translated ARM player has no device GPU delegate. Physical PICO devices still try GPU first.
+        static int AndroidGpu => MyVulkanSurfacePlugin.Instance && MyVulkanSurfacePlugin.Instance.IsPicoEmulator() ? 0 : 1;
+        static int AndroidWorkers => AndroidGpu == 0 ? 1 : Mathf.Clamp(SystemInfo.processorCount, 1, 6);
+#else
         public const int MaxRingRgbWidth = 1280;
         public const int MaxRingRgbHeight = 720;
+        const int AndroidGpu = 0;
+        const int AndroidWorkers = 3;
+#endif
 
         public const float DefaultStereoStrength = 0.018f;
         public const float MinStereoStrength = 0.006f;
         public const float MaxStereoStrength = 0.030f;
         public const float DefaultConvergence = 0.50f;
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+        public const float DefaultInferenceHz = 120f;
+#else
         public const float DefaultInferenceHz = 30f;
+#endif
         public const string StrengthPrefsKey = "ABPlayer.OnDevice3D.Strength.v2";
 
         // 4 slots give clean separation across displayed / inFlight / readback / latestWrite
@@ -130,9 +144,9 @@ namespace ABPlayer
             public static extern int abp_depth_get_info(
                 IntPtr engine,
                 out EngineInfo outInfo,
-                StringBuilder backendBuf,
+                [Out] byte[] backendBuf,
                 int backendCap,
-                StringBuilder errBuf,
+                [Out] byte[] errBuf,
                 int errCap);
 
             [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
@@ -155,6 +169,12 @@ namespace ABPlayer
                 [Out] ushort[] outR16,
                 int outCapElements,
                 out ResultMeta outMeta);
+
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+            public static extern int abp_depth_try_acquire_fp16(
+                IntPtr engine, IntPtr outHalf, int outCapElements, out ResultMeta outMeta);
+#endif
 
             [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
             public static extern int abp_depth_run_selftest(
@@ -225,8 +245,17 @@ namespace ABPlayer
         public RenderTexture ActiveDepthTexture => HasValidDepth ? currentOutputDepthRt : null;
         public RenderTexture ActiveSyncedRgbTexture =>
             (HasValidDepth && displayedSlot >= 0 && displayedSlot < RingSlotCount) ? slots[displayedSlot].rgbFull : null;
-
-        internal long ActiveSyncedPtsMs => ActiveSyncedRgbTexture ? slots[displayedSlot].mediaPtsMs : -1L;
+#if ABPLAYER_PICO
+        internal bool TryPresentedRgb(Texture texture, out long sequence, out long pts)
+        {
+            sequence = pts = -1;
+            if (!texture || texture != ActiveSyncedRgbTexture) return false;
+            var slot = slots[displayedSlot];
+            sequence = slot.frameSeq;
+            pts = slot.mediaPtsMs;
+            return true;
+        }
+#endif
 
         public float TargetInferenceHz { get; set; } = DefaultInferenceHz;
         public float StereoStrength { get; private set; } = DefaultStereoStrength;
@@ -252,6 +281,15 @@ namespace ABPlayer
         Material preprocessMat;
         Material postMat;
         Texture2D rawDepthTex;
+        CommandBuffer depthCommands;
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+        // The swan ARM translation layer can crash in Unity's immediate
+        // single-channel R16 -> RHalf ImageFilters::Blit path.
+        const int DepthGuard = 32;
+        const ushort DepthCanary = 0xaba5;
+        ushort[] emulatorRgbaHalf;
+        GCHandle emulatorDepthPin;
+#endif
         bool rawDepthUsesR16 = true;
         ushort[] rawDepthBuffer;
         byte[] rawDepthRgba32Buffer;
@@ -283,8 +321,11 @@ namespace ABPlayer
         float currentDepthMix;
         float targetDepthMix;
 
-        readonly StringBuilder nativeBackendSb = new StringBuilder(64);
-        readonly StringBuilder nativeErrSb = new StringBuilder(256);
+        // IL2CPP replaces a marshalled StringBuilder with a buffer just large
+        // enough for the last value. A short "Initializing" would truncate the
+        // next backend name and an empty error string could hide a later error.
+        readonly byte[] nativeBackend = new byte[64];
+        readonly byte[] nativeError = new byte[256];
 
         void Awake()
         {
@@ -450,9 +491,8 @@ namespace ABPlayer
                 needsTemporalReset = true;
                 displayedSlot = -1;
                 inFlightSlot = -1;
-                readbackSlot = -1;
+                CancelPendingReadback();
                 latestWriteSlot = -1;
-                readbackToken++;
                 currentDepthMix = 0f;
                 targetDepthMix = 1f;
                 nextSubmitAt = 0f;
@@ -483,10 +523,9 @@ namespace ABPlayer
             UsingAndroidNativeOverlay = false;
             IsActive = false;
             HasValidDepth = false;
-            readbackToken++;
+            CancelPendingReadback();
             displayedSlot = -1;
             inFlightSlot = -1;
-            readbackSlot = -1;
             latestWriteSlot = -1;
             latestVideoTexture = null;
             currentOutputDepthRt = null;
@@ -523,8 +562,7 @@ namespace ABPlayer
             nextSubmitAt = 0f;
             lastSubmittedFrameSeq = -1L;
             lastSubmittedPtsMs = -1L;
-            readbackToken++;
-            readbackSlot = -1;
+            CancelPendingReadback();
             inFlightSlot = -1;
             latestWriteSlot = -1;
             nativeGeneration++;
@@ -567,8 +605,7 @@ namespace ABPlayer
                 nativeGeneration++;
                 if (engineHandle != IntPtr.Zero)
                     Native.abp_depth_reset_temporal(engineHandle, nativeGeneration);
-                readbackToken++;
-                readbackSlot = -1;
+                CancelPendingReadback();
                 inFlightSlot = -1;
                 latestWriteSlot = -1;
                 lastSubmittedFrameSeq = -1L;
@@ -668,6 +705,15 @@ namespace ABPlayer
             return -1;
         }
 
+        void CancelPendingReadback()
+        {
+            readbackToken++;
+            // Invalidating the callback does not stop an in-flight Vulkan copy.
+            // Remove this texture from the ring until the request itself releases it.
+            if (readbackSlot >= 0) slots[readbackSlot].rgbSmall = null;
+            readbackSlot = -1;
+        }
+
         void TryDispatchReadback()
         {
             if (!IsActive || engineHandle == IntPtr.Zero || engineState != Native.StateReady) return;
@@ -687,8 +733,20 @@ namespace ABPlayer
             int token = readbackToken;
             int submitNativeGen = nativeGeneration;
 
-            AsyncGPUReadback.Request(slots[chosenSlot].rgbSmall, 0, TextureFormat.RGBA32, req =>
-                OnSmallRgbReadback(req, chosenSlot, token, submitNativeGen));
+            RenderTexture source = slot.rgbSmall;
+            try
+            {
+                AsyncGPUReadback.Request(source, 0, TextureFormat.RGBA32, req =>
+                {
+                    if (token != readbackToken) ReleaseRt(ref source);
+                    else OnSmallRgbReadback(req, chosenSlot, token, submitNativeGen);
+                });
+            }
+            catch
+            {
+                readbackSlot = -1;
+                throw;
+            }
         }
 
         void OnSmallRgbReadback(AsyncGPUReadbackRequest req, int slotIdx, int token, int submitNativeGen)
@@ -724,7 +782,7 @@ namespace ABPlayer
                 inFlightSlot = slotIdx;
                 lastSubmittedFrameSeq = slot.frameSeq;
                 lastSubmittedPtsMs = slot.mediaPtsMs;
-                nextSubmitAt = Time.unscaledTime + (1f / Mathf.Clamp(TargetInferenceHz, 4f, 30f));
+                nextSubmitAt = Time.unscaledTime + (1f / Mathf.Clamp(TargetInferenceHz, 4f, DefaultInferenceHz));
             }
         }
 
@@ -767,15 +825,19 @@ namespace ABPlayer
                 ApplyMaterialState(Relighted.GetSpaitalVideoMaterial(), player != null && player.OnDevice3DMeshActive);
         }
 
+        static string ReadNativeText(byte[] buffer, string fallback)
+        {
+            int end = Array.IndexOf(buffer, (byte)0);
+            return end == 0 ? fallback : Encoding.UTF8.GetString(buffer, 0, end < 0 ? buffer.Length : end);
+        }
+
         void PollEngineState()
         {
-            nativeBackendSb.Clear();
-            nativeErrSb.Clear();
-            int st = Native.abp_depth_get_info(engineHandle, out var info, nativeBackendSb, nativeBackendSb.Capacity, nativeErrSb, nativeErrSb.Capacity);
+            int st = Native.abp_depth_get_info(engineHandle, out var info, nativeBackend, nativeBackend.Length, nativeError, nativeError.Length);
             if (st != engineState)
             {
                 engineState = st;
-                ActiveBackendName = nativeBackendSb.Length > 0 ? nativeBackendSb.ToString() : "None";
+                ActiveBackendName = ReadNativeText(nativeBackend, "None");
                 if (st == Native.StateReady)
                 {
                     Debug.Log($"[OnDeviceDepth] Native engine ready: backend={ActiveBackendName} fullGpu={info.fully_gpu_accelerated} in={info.input_width}x{info.input_height} init={info.init_ms:F1}ms");
@@ -783,17 +845,40 @@ namespace ABPlayer
                 }
                 else if (st == Native.StateError)
                 {
-                    LastError = nativeErrSb.Length > 0 ? nativeErrSb.ToString() : "Native LiteRT engine error";
+                    LastError = ReadNativeText(nativeError, "Native LiteRT engine error");
                     Debug.LogError($"[OnDeviceDepth] Native engine failed, rolling back to 2D: {LastError}");
                     Deactivate();
                 }
             }
         }
 
+        int AcquireDepth(out Native.ResultMeta meta)
+        {
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            if (emulatorRgbaHalf != null)
+            {
+                int pixels = modelWidth * modelHeight;
+                IntPtr ptr = IntPtr.Add(emulatorDepthPin.AddrOfPinnedObject(), DepthGuard * sizeof(ushort));
+                int got = Native.abp_depth_try_acquire_fp16(engineHandle, ptr, pixels, out meta);
+                for (int i = 0; i < DepthGuard; i++)
+                {
+                    if (rawDepthBuffer[i] == DepthCanary && rawDepthBuffer[DepthGuard + pixels + i] == DepthCanary)
+                        continue;
+                    LastError = "Native depth output crossed the frame boundary";
+                    Debug.LogError("[OnDeviceDepth] " + LastError);
+                    Deactivate();
+                    return -1;
+                }
+                return got;
+            }
+#endif
+            return Native.abp_depth_try_acquire_r16(engineHandle, rawDepthBuffer, rawDepthBuffer.Length, out meta);
+        }
+
         void PollCompletedDepth()
         {
             if (engineState != Native.StateReady || rawDepthBuffer == null || rawDepthTex == null) return;
-            int got = Native.abp_depth_try_acquire_r16(engineHandle, rawDepthBuffer, rawDepthBuffer.Length, out var meta);
+            int got = AcquireDepth(out var meta);
             if (got != 1) return;
 
             int matchedSlot = inFlightSlot;
@@ -822,6 +907,16 @@ namespace ABPlayer
             try
             {
                 // 1. Upload 131 KB R16 depth map (or RGBA32 fallback if GPU lacks R16) to Unity GPU texture.
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+                if (emulatorRgbaHalf != null)
+                {
+                    // All post passes consume red only. Keep the model output at FP16.
+                    for (int i = 0; i < modelWidth * modelHeight; i++)
+                        emulatorRgbaHalf[4 * i] = rawDepthBuffer[i + DepthGuard];
+                    rawDepthTex.SetPixelData(emulatorRgbaHalf, 0);
+                }
+                else
+#endif
                 if (rawDepthUsesR16)
                 {
                     rawDepthTex.SetPixelData(rawDepthBuffer, 0);
@@ -860,7 +955,7 @@ namespace ABPlayer
                         postMat.SetTexture(PropRgbTex, slot.rgbSmall);
                         postMat.SetTexture(PropPrevRgbTex, prevSmallRgbRt);
                         postMat.SetFloat(PropResetTemporal, resetEma ? 1f : 0f);
-                        Graphics.Blit(rawDepthTex, nextDepth, postMat, PostPassTemporalEma);
+                        DepthBlit(rawDepthTex, nextDepth, postMat, PostPassTemporalEma, depthCommands);
                         Graphics.Blit(slot.rgbSmall, prevSmallRgbRt);
                         emaPingPong = !emaPingPong;
                         needsTemporalReset = false;
@@ -869,7 +964,7 @@ namespace ABPlayer
 
                     ConditionDepthForDisplay(
                         postMat, conditionSrc, dilatedDepthRt, blurTmpDepthRt, refinedDepthRt,
-                        activeIsPortrait, Convergence);
+                        activeIsPortrait, Convergence, depthCommands);
                 }
                 finally
                 {
@@ -914,6 +1009,18 @@ namespace ABPlayer
             }
         }
 
+        static void DepthBlit(Texture source, RenderTexture target, Material material, int pass, CommandBuffer commands)
+        {
+            if (commands == null)
+            {
+                Graphics.Blit(source, target, material, pass);
+                return;
+            }
+            commands.Clear();
+            commands.Blit(source, target, material, pass);
+            Graphics.ExecuteCommandBuffer(commands);
+        }
+
         public static void ConditionDepthForDisplay(
             Material postMaterial,
             Texture sourceDepth,
@@ -921,7 +1028,7 @@ namespace ABPlayer
             RenderTexture blurTmpRt,
             RenderTexture outputRt,
             bool isPortrait,
-            float convergence)
+            float convergence, CommandBuffer commands = null)
         {
             var prevActive = RenderTexture.active;
             try
@@ -929,14 +1036,14 @@ namespace ABPlayer
                 float sigmaX = isPortrait ? PortraitSigmaX : LandscapeSigmaX;
                 float sigmaY = isPortrait ? PortraitSigmaY : LandscapeSigmaY;
                 postMaterial.SetFloat(PropFgDilation, DefaultFgDilation);
-                Graphics.Blit(sourceDepth, dilatedRt, postMaterial, PostPassDilate);
+                DepthBlit(sourceDepth, dilatedRt, postMaterial, PostPassDilate, commands);
                 postMaterial.SetFloat(PropInvTwoSigma2, 0.5f / (sigmaX * sigmaX));
-                Graphics.Blit(dilatedRt, blurTmpRt, postMaterial, PostPassBlurX);
+                DepthBlit(dilatedRt, blurTmpRt, postMaterial, PostPassBlurX, commands);
                 postMaterial.SetFloat(PropInvTwoSigma2, 0.5f / (sigmaY * sigmaY));
                 postMaterial.SetFloat(PropConvergence, convergence);
                 postMaterial.SetFloat(PropBorderTaperX, 0.04f);
                 postMaterial.SetFloat(PropBorderTaperY, 0.0f);
-                Graphics.Blit(blurTmpRt, outputRt, postMaterial, PostPassBlurYAndTaper);
+                DepthBlit(blurTmpRt, outputRt, postMaterial, PostPassBlurYAndTaper, commands);
             }
             finally
             {
@@ -983,7 +1090,11 @@ namespace ABPlayer
                 screenMat.SetFloat(PropSourceIsGamma, Application.platform == RuntimePlatform.Android ? 1f : 0f);
 
             Transform screenTr = Relighted.GetScreenTransform();
-            if (screenTr && Application.platform == RuntimePlatform.Android)
+            if (screenTr && Application.platform == RuntimePlatform.Android
+#if ABPLAYER_PICO
+                && !(MyVulkanSurfacePlugin.Instance && MyVulkanSurfacePlugin.Instance.UsingMeshVideoOutput)
+#endif
+            )
             {
                 Vector3 scale = screenTr.localScale;
                 float h = Mathf.Max(0.001f, scale.y);
@@ -1098,10 +1209,9 @@ namespace ABPlayer
                 Native.abp_depth_destroy(engineHandle);
                 engineHandle = IntPtr.Zero;
             }
-            readbackToken++;
+            CancelPendingReadback();
             displayedSlot = -1;
             inFlightSlot = -1;
-            readbackSlot = -1;
             latestWriteSlot = -1;
             HasValidDepth = false;
             currentOutputDepthRt = null;
@@ -1138,7 +1248,7 @@ namespace ABPlayer
                     {
                         engineHandle = Native.abp_depth_create_from_fd_async(
                             fd, off, len, libDir, cacheDir, cacheKey,
-                            useGpu: 0, gpuPriorityLow: 0, kernelBatchSize: 3);
+                            useGpu: AndroidGpu, gpuPriorityLow: 0, kernelBatchSize: AndroidWorkers);
                     }
                     finally { CloseAndroidAfd(afd); }
                 }
@@ -1147,7 +1257,7 @@ namespace ABPlayer
                     string extracted = EnsureAndroidExtractedModel(modelFile);
                     engineHandle = Native.abp_depth_create_async(
                         extracted, libDir, cacheDir, cacheKey,
-                        useGpu: 0, gpuPriorityLow: 0, kernelBatchSize: 3);
+                        useGpu: AndroidGpu, gpuPriorityLow: 0, kernelBatchSize: AndroidWorkers);
                 }
             }
             else
@@ -1353,20 +1463,38 @@ namespace ABPlayer
 
         void EnsureDepthResources()
         {
-            rawDepthBuffer = new ushort[modelWidth * modelHeight];
+            int pixels = modelWidth * modelHeight;
+            RenderTextureFormat depthFmt = ChooseDepthRenderTextureFormat();
             rawDepthUsesR16 = SystemInfo.SupportsTextureFormat(TextureFormat.R16);
-            rawDepthRgba32Buffer = rawDepthUsesR16 ? null : new byte[modelWidth * modelHeight * 4];
+            TextureFormat upload = rawDepthUsesR16 ? TextureFormat.R16 : TextureFormat.RGBA32;
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            if (AndroidGpu == 0 && SystemInfo.SupportsTextureFormat(TextureFormat.RGBAHalf) &&
+                SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.ARGBHalf))
+            {
+                depthCommands = new CommandBuffer { name = "PICO depth post" };
+                upload = TextureFormat.RGBAHalf;
+                depthFmt = RenderTextureFormat.ARGBHalf;
+                emulatorRgbaHalf = new ushort[pixels * 4];
+                rawDepthBuffer = new ushort[pixels + 2 * DepthGuard];
+                for (int i = 0; i < DepthGuard; i++)
+                    rawDepthBuffer[i] = rawDepthBuffer[DepthGuard + pixels + i] = DepthCanary;
+                emulatorDepthPin = GCHandle.Alloc(rawDepthBuffer, GCHandleType.Pinned);
+                Debug.Log("[OnDeviceDepth] PICO emulator FP16 guarded upload, RGBAHalf command buffer");
+            }
+            else
+#endif
+            {
+                rawDepthBuffer = new ushort[pixels];
+                rawDepthRgba32Buffer = rawDepthUsesR16 ? null : new byte[pixels * 4];
+            }
             rawDepthTex = new Texture2D(
-                modelWidth, modelHeight,
-                rawDepthUsesR16 ? TextureFormat.R16 : TextureFormat.RGBA32,
+                modelWidth, modelHeight, upload,
                 mipChain: false, linear: true)
             {
                 filterMode = FilterMode.Bilinear,
                 wrapMode = TextureWrapMode.Clamp,
                 hideFlags = HideFlags.HideAndDontSave
             };
-
-            RenderTextureFormat depthFmt = ChooseDepthRenderTextureFormat();
 
             dilatedDepthRt = CreateRt(modelWidth, modelHeight, depthFmt, RenderTextureReadWrite.Linear);
             blurTmpDepthRt = CreateRt(modelWidth, modelHeight, depthFmt, RenderTextureReadWrite.Linear);
@@ -1430,6 +1558,12 @@ namespace ABPlayer
 
         void ReleaseDepthResources()
         {
+            depthCommands?.Release();
+            depthCommands = null;
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            if (emulatorDepthPin.IsAllocated) emulatorDepthPin.Free();
+            emulatorRgbaHalf = null;
+#endif
             for (int i = 0; i < RingSlotCount; i++)
             {
                 if (slots[i] == null) continue;

@@ -1,4 +1,5 @@
 """Exercise the APK verifier's real exit status with corrupted members read in memory."""
+import argparse
 from pathlib import Path
 import struct
 import subprocess
@@ -153,24 +154,31 @@ def cases(apk):
 
 
 def main():
-    if len(sys.argv) not in (2, 3):
-        raise SystemExit("Usage: python Tools/test_verify_xr_apk.py <APK>")
-    apk = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("apk", type=Path)
+    parser.add_argument("case", nargs="?")
+    parser.add_argument("--pico", action="store_true")
+    parser.add_argument("--native-bridge", type=Path)
+    args = parser.parse_args()
+    apk = args.apk.resolve()
+    flags = ["--pico"] if args.pico else []
+    if args.native_bridge:
+        flags.extend(["--native-bridge", str(args.native_bridge.resolve())])
     mutations = cases(apk)
-    if len(sys.argv) == 3:
-        changes, _ = mutations[sys.argv[2]]
+    if args.case is not None:
+        changes, _ = mutations[args.case]
         original_read = ZipFile.read
 
         def read(archive, member, *args, **kwargs):
             data = original_read(archive, member, *args, **kwargs)
             return changes[member](data) if member in changes else data
 
-        sys.argv = [verifier.__file__, str(apk)]
+        sys.argv = [verifier.__file__, str(apk), *flags]
         with patch.object(ZipFile, "read", read):
             return verifier.main()
 
     for name, (_, reason) in mutations.items():
-        run = subprocess.run([sys.executable, "-B", __file__, str(apk), name], capture_output=True, text=True)
+        run = subprocess.run([sys.executable, "-B", __file__, str(apk), name, *flags], capture_output=True, text=True)
         if run.returncode != 1 or f"FAIL {apk}:" not in run.stderr or reason not in run.stderr:
             raise RuntimeError(f"{name}: unexpected exit {run.returncode}\n{run.stdout}\n{run.stderr}")
         print(f"PASS {name} (verifier exit 1)")

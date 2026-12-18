@@ -14,7 +14,11 @@ namespace ABPlayer.FieldDebug
     public sealed class FieldDebugTopBarWidget : MonoBehaviour
     {
         public const float BrowseButtonWidth = 92f;
+#if ABPLAYER_PICO
         public const float BrowseRightReserve = 212f;
+#else
+        public const float BrowseRightReserve = 108f;
+#endif
         public const float PlaybackButtonWidth = 66f;
         public const float PlaybackRightReserve = 74f;
 
@@ -38,8 +42,10 @@ namespace ABPlayer.FieldDebug
         {
             var btn = CreatePill(header, style, BrowseButtonWidth, height, false);
             Box((RectTransform)btn.transform, style.panel.x - style.inset - BrowseButtonWidth, y, BrowseButtonWidth, height);
+#if ABPLAYER_PICO
             var logs = CreatePill(header, style, BrowseButtonWidth, height, false, true);
             Box((RectTransform)logs.transform, style.panel.x - style.inset - 2 * BrowseButtonWidth - 12f, y, BrowseButtonWidth, height);
+#endif
             return btn;
         }
 
@@ -116,8 +122,7 @@ namespace ABPlayer.FieldDebug
             bool vid = FieldDebugRecorder.VideoActive;
             int sec = st == FieldDebugState.Recording ? Mathf.FloorToInt(FieldDebugRecorder.ElapsedSeconds) : -1;
 
-            bool changed = forceColors || st != lastVisualState || vid != lastVideoActive;
-            if (changed)
+            if (forceColors || st != lastVisualState || vid != lastVideoActive)
             {
                 lastVisualState = st;
                 lastVideoActive = vid;
@@ -147,7 +152,7 @@ namespace ABPlayer.FieldDebug
                 button.interactable = st != FieldDebugState.Finalizing;
             }
 
-            if (sec != lastShownSeconds || changed)
+            if (sec != lastShownSeconds || forceColors)
             {
                 lastShownSeconds = sec;
                 if (dot && st == FieldDebugState.Recording)
@@ -156,7 +161,9 @@ namespace ABPlayer.FieldDebug
                 {
                     FieldDebugState.RequestingPermission => compact ? "授权" : "授权中",
                     FieldDebugState.Finalizing => compact ? "保存" : "保存中",
+#if ABPLAYER_PICO
                     FieldDebugState.Recording when !compact && logButton == vid => "停止",
+#endif
                     FieldDebugState.Recording => $"{sec / 60:00}:{sec % 60:00}",
                     _ => logButton ? "LOG" : "REC"
                 };

@@ -1,4 +1,4 @@
-#if UNITY_EDITOR
+#if ABPLAYER_PICO && UNITY_EDITOR
 using System;
 using System.IO;
 using UnityEditor.SceneManagement;

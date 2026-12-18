@@ -217,7 +217,7 @@ def check_deep_links(app, launcher):
     require(sorted(found) == sorted(expected), "expected independent external playback and distribution pairing filters")
 
 
-def check_manifest(apk, debug, expected_code=None, expected_name=None):
+def check_manifest(apk, debug, expected_code=None, expected_name=None, pico=False):
     root = manifest_tree(apk.read("AndroidManifest.xml"))
     require(root.get("package") == PACKAGE, "incorrect applicationId")
     code = int(root.get(ANDROID + "versionCode", "0"))
@@ -253,7 +253,16 @@ def check_manifest(apk, debug, expected_code=None, expected_name=None):
     require("com.unity3d.player.appui.AppUIActivity" not in all_activities,
             "unused transitive AppUIActivity survived manifest merger alongside AbPlayerActivity")
     meta = {m.get(ANDROID + "name"): m.get(ANDROID + "value") for m in activity.findall("meta-data")}
-    require(meta.get("com.oculus.vr.focusaware") == "true", "AbPlayerActivity missing com.oculus.vr.focusaware=true")
+    if pico:
+        xr = {n.get(ANDROID + "name"): n.get(ANDROID + "value") for n in app.findall("meta-data")}
+        require(xr.get("pvr.app.type") == "vr", "missing PICO immersive application declaration")
+        require(xr.get("enable_scene_anchor") == "1", "PICO scene anchor capability missing")
+        require(xr.get("pvr.sdk.version") == "Unity_OpenXR_6.3.2", "wrong PICO XR SDK")
+        require(xr.get("unityplayer.SkipPermissionsDialog") == "true",
+                "PICO room and camera access must stay opt-in after the first XR frame")
+        require(not any(k.startswith("com.oculus.") for k in (*meta, *xr)), "Quest manifest in PICO package")
+    else:
+        require(meta.get("com.oculus.vr.focusaware") == "true", "AbPlayerActivity missing com.oculus.vr.focusaware=true")
     has_vr_main = False
     has_video_view = False
     has_ext_mimes = False
@@ -263,7 +272,7 @@ def check_manifest(apk, debug, expected_code=None, expected_name=None):
         categories = {n.get(ANDROID + "name") for n in f.findall("category")}
         datas = f.findall("data")
         if ("android.intent.action.MAIN" in actions and "android.intent.category.LAUNCHER" in categories
-                and "com.oculus.intent.category.VR" in categories):
+                and (pico or "com.oculus.intent.category.VR" in categories)):
             has_vr_main = True
         if "android.intent.action.VIEW" in actions and "android.intent.category.DEFAULT" in categories:
             if any(d.get(ANDROID + "mimeType") == "video/*" for d in datas):
@@ -280,11 +289,22 @@ def check_manifest(apk, debug, expected_code=None, expected_name=None):
     require(label == "AB Player", f"unexpected app label {label!r}")
     features = {n.get(ANDROID + "name") for n in root.findall("uses-feature")}
     permissions = {n.get(ANDROID + "name") for n in root.findall("uses-permission")}
-    require("oculus.software.overlay_keyboard" in features, "missing Quest overlay keyboard feature")
+    if pico:
+        require(app.get(ANDROID + "networkSecurityConfig"), "PICO LAN network config missing")
+        required = {"com.picovr.permission.SPATIAL_DATA", "com.picovr.permission.EYE_TRACKING",
+                    "com.picovr.permission.HAND_TRACKING", "android.permission.CAMERA"}
+        require(required <= permissions, "PICO permissions missing " + str(required - permissions))
+        for feature in ("android.hardware.camera", "android.hardware.camera.autofocus"):
+            matches = [n for n in root.findall("uses-feature") if n.get(ANDROID + "name") == feature]
+            require(matches and all(n.get(ANDROID + "required") == "false" for n in matches),
+                    f"PICO {feature} must remain optional")
+        require(not any(k.startswith(("com.oculus.", "oculus.")) for k in features | permissions), "Oculus feature in PICO APK")
+    else:
+        require("oculus.software.overlay_keyboard" in features, "missing Quest overlay keyboard feature")
+        require("com.oculus.permission.BOUNDARY_VISIBILITY" in permissions,
+                "missing contextual com.oculus.permission.BOUNDARY_VISIBILITY permission")
     require("com.oculus.feature.BOUNDARYLESS_APP" not in features,
             "global BOUNDARYLESS_APP declared alongside immersive VR360 mode")
-    require("com.oculus.permission.BOUNDARY_VISIBILITY" in permissions,
-            "missing contextual com.oculus.permission.BOUNDARY_VISIBILITY permission")
     native_libs = {
         n.get(ANDROID + "name"): n.get(ANDROID + "required", "true")
         for n in app.findall("uses-native-library")
@@ -649,16 +669,19 @@ def dev_default_addresses(project):
     return set(private_addresses(source.read_bytes()))
 
 
-def audit(path, debug, expected_code=None, expected_name=None):
+def audit(path, debug, expected_code=None, expected_name=None, pico=False, native_bridge=None):
     with ZipFile(path) as apk:
         names = set(apk.namelist())
         require(len(names) == len(apk.infolist()), "duplicate ZIP member")
-        activity, label, app, permissions, code, version_name = check_manifest(apk, debug, expected_code, expected_name)
+        activity, label, app, permissions, code, version_name = check_manifest(apk, debug, expected_code, expected_name, pico)
         bridge = ABI + "libvulkansurface.so"
         expected = {bridge, SHADER, NOTICES, UNITY + "level0", UNITY + "globalgamemanagers", UNITY + "globalgamemanagers.assets",
                     UNITY + "RuntimeInitializeOnLoads.json", UNITY + "Managed/Metadata/global-metadata.dat"}
+        meta_libs = {"libOVRPlugin.so", "libmrutilitykitshared.so"}
+        pico_libs = {"libPxrPlatform.so"}
         expected.update(ABI + n for n in ("libil2cpp.so", "libunity.so", "libUnityOpenXR.so", "libopenxr_loader.so",
-                                           "libOVRPlugin.so", "libmrutilitykitshared.so", *DEPTH_LIBS))
+                                           *(pico_libs if pico else meta_libs), *DEPTH_LIBS))
+        require(not ({Path(n).name for n in names} & (meta_libs if pico else pico_libs)), "cross-platform XR plugin")
         expected.update("assets/Depth/" + m for m in DEPTH_MODELS)
         require(not expected - names, "missing APK members: " + str(sorted(expected - names)))
         leaked = [n for n in names if n.lower().endswith(".dll") or "x86_64" in n.lower() or "midas_v21_small_256" in n.lower() or "dav2_s_" in n.lower()]
@@ -703,14 +726,33 @@ def audit(path, debug, expected_code=None, expected_name=None):
         startup_scene, composition, startup_bindings = check_unity(apk)
         native = apk.read(bridge)
         exports = elf_exports(native)
-        compiled = PROJECT / "Library/ABPlayerVulkanSurface/libvulkansurface.so"
+        compiled = native_bridge or PROJECT / "Library/ABPlayerVulkanSurface/libvulkansurface.so"
+        if native_bridge:
+            require(compiled.is_file(), "compiled Vulkan bridge missing")
         if compiled.is_file():
             require(native == compiled.read_bytes(), "packaged Vulkan bridge differs from the compiled ARM64 library")
         required_exports = {JNI, "UnityPluginLoad", "UnityPluginUnload", "GetUpdateTextureFunction",
                             "GetSurfaceEventBase", "TryTakeSurfaceFrame", "JNI_OnUnload"}
+        room_exports = {"PicoRoomProc", "PicoRoomSession", "PicoRoomSkipPaused", "PicoRoomTint",
+                        "PicoRoomStep", "PicoRoomReceiver", "PicoRoomClose"}
+        if pico:
+            required_exports.update(room_exports)
+        else:
+            require(not room_exports.intersection(exports), "PICO passthrough bridge in Quest package")
         require(required_exports <= exports, "missing ELF exports: " + str(sorted(required_exports - exports)))
         methods = managed_methods(apk.read(UNITY + "Managed/Metadata/global-metadata.dat"))
         missing = PLAYER_METHODS - methods.get("ABPlayer.MyVulkanSurfacePlugin", set())
+        if pico:
+            missing |= {"OnPicoVideoSurface", "OnPicoSourceHeight"} - methods.get("ABPlayer.MyVulkanSurfacePlugin", set())
+            require(all(control in shader for control in (b"uHdrTransfer", b"uSharedMono", b"uRoomTransmission")),
+                    "PICO shader controls missing")
+            symbols = {b"InitializePicoPlayer", b"BindPicoSurface", b"RetirePicoSurface", b"EnablePicoMeshOutput",
+                       b"SetFlatRoomTransmission", b"SetPicoSceneVideo"}
+            for entry in names:
+                if entry.endswith(".dex"):
+                    dex = apk.read(entry)
+                    symbols = {name for name in symbols if name + b"\0" not in dex}
+            require(not symbols, f"PICO JNI methods missing: {symbols}")
         require(not missing, "missing managed player methods: " + str(sorted(missing)))
         require("OnExternalLaunchJson" in methods.get("ABPlayer.ExternalPlaybackBridge", set()),
                 "missing ABPlayer.ExternalPlaybackBridge.OnExternalLaunchJson in IL2CPP metadata")
@@ -731,7 +773,8 @@ def audit(path, debug, expected_code=None, expected_name=None):
                          for m in startup["root"])
         require(has_replay == debug, "replay startup registration mismatch")
         required = {JAVA_NAMESPACE + "." + name for name in CORE} | MEDIA3
-        required.add(JAVA_NAMESPACE + ".DecodeCapabilities")
+        if pico:
+            required |= {"com.psmart.aosoperation.SysActivity", JAVA_NAMESPACE + ".DecodeCapabilities"}
         classes = set()
         words = RETIRED + ("performancetestruninfo", "performancetestrunsettings") + (() if debug else ("abplayer-loopback-fixture", ":18791", ":18792"))
         markers = [(w, w.lower().encode(enc)) for w in words for enc in ("utf8", "utf-16le", "utf-16be")]
@@ -740,6 +783,8 @@ def audit(path, debug, expected_code=None, expected_name=None):
         dex_count = 0
         provider_symbols = {"discoverProvidersJson", "bindProvider", "getBoundStateJson", "trimMemory",
                             "unbindProvider", "saveExternalSourceCredential", "loadExternalSourceCredential"}
+        if pico:
+            provider_symbols.update({"bindProviderWithWake", "com.abplayer.action.MEDIA_PROVIDER_WAKE"})
         pairing_symbols = {PAIRING_SCHEME, "SetPairingPrompt", "OnPairingKey", "OnExternalConfigJson",
                            "TakePendingConfigJson", "AcknowledgeConfig", "saveAvmCredential", "loadAvmCredential"}
         for name in sorted(names):
@@ -777,6 +822,12 @@ def audit(path, debug, expected_code=None, expected_name=None):
         )
         require(field_debug_absent or field_debug_complete,
                 "incomplete or partially leaked FieldDebug payload (DEX, manifest, permission, or managed metadata)")
+        if pico:
+            require(("PicoRoomFrameCounts" in exports) == field_debug_complete,
+                    "OpenXR layer probe must be exported only in PICO FieldDebug builds")
+            for name in ("FieldDebugRecorder", "FieldDebugTopBarWidget", "PicoFieldTrace"):
+                require(("ABPlayer.FieldDebug." + name in methods) == field_debug_complete,
+                        f"{name} does not match Android FieldDebug components")
         return dict(build="Debug" if debug else "Release", package=PACKAGE, versionCode=code,
                     versionName=version_name, label=label, activity=activity,
                     pairingScheme=PAIRING_SCHEME, dexFiles=dex_count, dexClasses=len(classes), coreClasses=sorted(CORE), jni=JNI,
@@ -811,13 +862,18 @@ def check_source_addresses(project):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("apk", type=Path)
+    parser.add_argument("--pico", action="store_true", help="verify the Space Pro package instead of Quest")
+    parser.add_argument("--field-debug", choices=("present", "absent"), help="require or exclude field diagnostics")
+    parser.add_argument("--native-bridge", type=Path, help="compare against the isolated project's ARM64 build")
     parser.add_argument("--version-code", type=int, help="expected android:versionCode in the binary manifest")
     parser.add_argument("--version-name", help="expected android:versionName in the binary manifest")
     parser.add_argument("--replay", choices=("present", "absent"), help="explicitly require a Debug or Release player")
     args = parser.parse_args()
     debug = args.replay == "present" if args.replay else args.apk.stem.lower().endswith("-debug")
     try:
-        report = audit(args.apk, debug, args.version_code, args.version_name)
+        report = audit(args.apk, debug, args.version_code, args.version_name, args.pico, args.native_bridge)
+        if args.field_debug:
+            require(report["fieldDebug"] == (args.field_debug == "present"), "FieldDebug build type mismatch")
         report["sourceFilesScanned"] = check_source_addresses(PROJECT)
         with args.apk.open("rb") as stream:
             report["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()

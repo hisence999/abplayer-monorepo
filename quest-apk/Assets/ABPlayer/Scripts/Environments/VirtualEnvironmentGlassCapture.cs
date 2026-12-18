@@ -12,11 +12,19 @@ namespace ABPlayer
     internal sealed class VirtualEnvironmentGlassCapture : MonoBehaviour
     {
         const string ConvertShaderPath = "Shaders/ABPlayerEnvCubemapToEquirect";
+#if ABPLAYER_PICO
+        const int CubemapResolution = 512;
+        const int EquirectWidth = 2048;
+        const int EquirectHeight = 1024;
+        const float SteadyFaceIntervalActiveSeconds = 1f / 60;
+        const float SteadyFaceIntervalIdleSeconds = .1f;
+#else
         const int CubemapResolution = 128;
         const int EquirectWidth = 512;
         const int EquirectHeight = 256;
         const float SteadyFaceIntervalActiveSeconds = 0.25f;
-        const float SteadyFaceIntervalIdleSeconds = 1.50f;
+        const float SteadyFaceIntervalIdleSeconds = 0.60f;
+#endif
 
         static readonly int EnvCubeId = Shader.PropertyToID("_EnvCube");
         static readonly int ExposureId = Shader.PropertyToID("_Exposure");
@@ -41,6 +49,12 @@ namespace ABPlayer
         public int Version { get; private set; }
         public int CaptureEpoch { get; private set; }
         public bool HasValidCapture => hasValidCapture && equirect && equirect.IsCreated();
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+        internal int LastCaptureFrame { get; private set; } = -1;
+        internal int LastFace { get; private set; } = -1;
+        internal bool LastCaptureGlass { get; private set; }
+        internal double LastSubmitMs { get; private set; }
+#endif
 
         internal void Initialize(int environmentLayer)
         {
@@ -62,17 +76,25 @@ namespace ABPlayer
         public bool CaptureFace(RenderTexture target, Vector3 eyePosition, int face, bool simplifyForGlass = false)
         {
             if (!captureCamera || !target || !target.IsCreated()) return false;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            ResolutionManager.GlassFaces++;
+            LastCaptureFrame = Time.frameCount;
+            LastCaptureGlass = simplifyForGlass;
+            LastFace = face;
+            double start = Time.realtimeSinceStartupAsDouble;
+#endif
             captureCamera.transform.SetPositionAndRotation(eyePosition, Quaternion.identity);
-            if (!simplifyForGlass)
-                return captureCamera.RenderToCubemap(target, 1 << face);
-            Shader.SetGlobalFloat(GlassCaptureId, 1f);
+            if (simplifyForGlass) Shader.SetGlobalFloat(GlassCaptureId, 1f);
             try
             {
                 return captureCamera.RenderToCubemap(target, 1 << face);
             }
             finally
             {
-                Shader.SetGlobalFloat(GlassCaptureId, 0f);
+                if (simplifyForGlass) Shader.SetGlobalFloat(GlassCaptureId, 0f);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                LastSubmitMs = (Time.realtimeSinceStartupAsDouble-start)*1000;
+#endif
             }
         }
 

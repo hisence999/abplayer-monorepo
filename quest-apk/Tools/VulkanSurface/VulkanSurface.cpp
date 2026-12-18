@@ -66,10 +66,12 @@ PFN_vkGetInstanceProcAddr UNITY_INTERFACE_API intercept(PFN_vkGetInstanceProcAdd
     return getProc;
 }
 
-struct Pending { AHardwareBuffer* buffer = nullptr; int32_t id = 0; };
+struct Pending { AHardwareBuffer* buffer = nullptr; int32_t id = 0; bool scene = false; };
 std::mutex mailbox;
 bool accepting = false;
-Pending pending;
+// Two scene frames can arrive between Unity render events. Keep them in
+// producer order. Only one image may be published to Unity at a time.
+Pending pending, following;
 FrameView published;
 JavaVM* vm;
 jclass playerClass;
@@ -89,16 +91,18 @@ void returnImage(int32_t id) {
 }
 
 void drain(bool closingDevice) {
-    Pending unused;
+    Pending unused[2];
     {
         std::lock_guard<std::mutex> guard(mailbox);
         if (closingDevice) accepting = false;
-        unused = std::exchange(pending, {});
+        unused[0] = std::exchange(pending, {});
+        unused[1] = std::exchange(following, {});
         published = {};
     }
-    if (unused.buffer) {
-        AHardwareBuffer_release(unused.buffer);
-        returnImage(unused.id);
+    for (auto& frame : unused) {
+        if (!frame.buffer) continue;
+        AHardwareBuffer_release(frame.buffer);
+        returnImage(frame.id);
     }
     if (frames) frames->drain(context.graphicsQueue);
     retirements.clear();
@@ -153,7 +157,8 @@ void UNITY_INTERFACE_API render(int event, void* data) {
     {
         std::lock_guard<std::mutex> guard(mailbox);
         if (published.texture || !pending.buffer) return;
-        input = std::exchange(pending, {});
+        input = pending;
+        pending = std::exchange(following, {});
     }
     auto view = frames->acquire(state.commandBuffer, input.buffer, input.id);
     AHardwareBuffer_release(input.buffer);
@@ -190,12 +195,13 @@ extern "C" int UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API TryTakeSurfaceFrame(Fr
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_com_abplayer_xr_PlayerAPI_SendHardwareBufferToNative(
-    JNIEnv* env, jobject player, jobject hardwareBuffer, jint id) {
+    JNIEnv* env, jobject player, jobject hardwareBuffer, jint id, jboolean scene) {
     if (!hardwareBuffer || !id) return JNI_FALSE;
     auto* buffer = AHardwareBuffer_fromHardwareBuffer(env, hardwareBuffer);
     if (!buffer) return JNI_FALSE;
     std::lock_guard<std::mutex> guard(mailbox);
-    if (!accepting || pending.buffer) return JNI_FALSE;
+    if (!accepting || (pending.buffer && (!scene || !pending.scene || following.buffer || published.texture)))
+        return JNI_FALSE;
     if (!playerClass) {
         auto local = env->GetObjectClass(player);
         if (!local) return JNI_FALSE;
@@ -206,7 +212,8 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_abplayer_xr_PlayerAPI_SendHardwar
         if (!playerClass) return JNI_FALSE;
     }
     AHardwareBuffer_acquire(buffer);
-    pending = {buffer, id};
+    auto& slot = pending.buffer ? following : pending;
+    slot = {buffer, id, scene == JNI_TRUE};
     return JNI_TRUE;
 }
 

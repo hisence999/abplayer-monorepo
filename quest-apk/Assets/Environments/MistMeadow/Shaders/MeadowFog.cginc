@@ -11,7 +11,6 @@ float4 _MeadowScreenRight;   // xyz: half-width vector
 float4 _MeadowScreenUp;      // xyz: half-height vector
 sampler2D _MeadowScreenEdgeTex;
 sampler2D _HorizonTex;
-float _ABPlayerGlassCapture; // >0.5 during low-res blurred frosted-glass cubemap capture
 static const float3 MeadowPanoramaOrigin = float3(0,1.55,0);
 
 inline half MeadowExposure()
@@ -41,7 +40,7 @@ inline half3 MeadowFilmGroundLight(float3 worldPos, half3 surfaceAlbedo)
 {
     if (_MeadowScreenCenter.w <= 0.001) return 0;
     UNITY_BRANCH if (ABPFilmActive())
-        return ABPFilmDiffuse(worldPos, float3(0, 1, 0)) * (surfaceAlbedo * 1.85h + .04h) * _MeadowScreenCenter.w;
+        return ABPFilmDiffuse(worldPos,float3(0,1,0)) * (surfaceAlbedo*1.85h+.04h) * _MeadowScreenCenter.w;
     float3 right = _MeadowScreenRight.xyz;
     float3 up = _MeadowScreenUp.xyz;
     float rLen = max(length(right), 0.1);
@@ -69,8 +68,8 @@ inline half3 MeadowFilmMistLight(float3 worldPos, float3 viewDir)
     UNITY_BRANCH if (ABPFilmActive())
     {
         float3 toPanel = _MeadowScreenCenter.xyz - _WorldSpaceCameraPos;
-        half align = saturate(dot(viewDir, toPanel) * rsqrt(max(dot(toPanel, toPanel), .001)));
-        return ABPFilmSpill(worldPos) * ((.17h + .28h * align * align) * _MeadowScreenCenter.w);
+        half align = saturate(dot(viewDir,toPanel)*rsqrt(max(dot(toPanel,toPanel),.001)));
+        return ABPFilmSpill(worldPos) * ((.17h+.28h*align*align)*_MeadowScreenCenter.w);
     }
     float3 right = _MeadowScreenRight.xyz;
     float3 up = _MeadowScreenUp.xyz;
@@ -83,53 +82,12 @@ inline half3 MeadowFilmMistLight(float3 worldPos, float3 viewDir)
     float3 closest = _MeadowScreenCenter.xyz + rDir * cl.x + uDir * cl.y;
     float3 toScreen = closest - worldPos;
     float dist2 = dot(toScreen, toScreen);
-    float clampedDist2 = max(dist2, 0.04);
-    float invDist = rsqrt(clampedDist2);
-    float dist = clampedDist2 * invDist;
-    float mistAtten = (2.35 / (1.0 + dist2 * 0.065)) * exp(-dist * 0.04545455);
+    float dist = sqrt(max(dist2, 0.04));
+    float mistAtten = (2.35 / (1.0 + dist2 * 0.065)) * exp(-dist / 22.0);
     float3 toCenter = normalize(_MeadowScreenCenter.xyz - _WorldSpaceCameraPos);
-    float align = saturate(dot(viewDir, toCenter));
-    float forwardScatter = 0.48 + 0.52 * (align * align);
+    float forwardScatter = 0.48 + 0.52 * pow(saturate(dot(viewDir, toCenter)), 2.2);
     half3 filmCol = MeadowSampleScreenDirColor(rel, rDir, uDir, rLen, uLen);
     return filmCol * (half)(mistAtten * forwardScatter * _MeadowScreenCenter.w * 0.42);
-}
-
-// Combined surface bounce + atmospheric mist bounce with a single screen-edge texture fetch.
-inline half3 MeadowFilmSurfaceAndMistLight(float3 worldPos, float3 viewDir, half3 surfaceAlbedo, half airTransmittance)
-{
-    if (_MeadowScreenCenter.w <= 0.001) return 0;
-    UNITY_BRANCH if (ABPFilmActive())
-        return MeadowFilmGroundLight(worldPos, surfaceAlbedo) * airTransmittance
-             + MeadowFilmMistLight(worldPos, viewDir) * (0.65h * (1.0h - airTransmittance));
-    float3 right = _MeadowScreenRight.xyz;
-    float3 up = _MeadowScreenUp.xyz;
-    float rLen = max(length(right), 0.1);
-    float uLen = max(length(up), 0.1);
-    float3 rDir = right / rLen;
-    float3 uDir = up / uLen;
-    float3 sn = normalize(cross(rDir, uDir));
-    float3 front = dot(_WorldSpaceCameraPos - _MeadowScreenCenter.xyz, sn) > 0 ? sn : -sn;
-    float3 rel = worldPos - _MeadowScreenCenter.xyz;
-    float2 cl = clamp(float2(dot(rel, rDir), dot(rel, uDir)), -float2(rLen, uLen), float2(rLen, uLen));
-    float3 closest = _MeadowScreenCenter.xyz + rDir * cl.x + uDir * cl.y;
-    float3 toScreen = closest - worldPos;
-    float dist2 = dot(toScreen, toScreen);
-    float clampedDist2 = max(dist2, 0.04);
-    float invDist = rsqrt(clampedDist2);
-    float dist = clampedDist2 * invDist;
-    float expDist = exp(-dist * 0.04545455);
-    float areaScale = max(0.85, rLen * uLen * 4.0);
-    float groundAtten = (areaScale / (dist2 + 1.15 + areaScale * 0.35)) * expDist;
-    float frontLobe = lerp(0.55, 1.0, smoothstep(-0.55, 0.35, dot(-toScreen * invDist, front)));
-    float mistAtten = (2.35 / (1.0 + dist2 * 0.065)) * expDist;
-    float3 toCenter = normalize(_MeadowScreenCenter.xyz - _WorldSpaceCameraPos);
-    float align = saturate(dot(viewDir, toCenter));
-    float forwardScatter = 0.48 + 0.52 * (align * align);
-    half3 filmCol = MeadowSampleScreenDirColor(rel, rDir, uDir, rLen, uLen);
-    half strength = (half)_MeadowScreenCenter.w;
-    half3 groundBounce = (surfaceAlbedo * 2.15h + 0.055h) * (half)(groundAtten * frontLobe) * airTransmittance;
-    half mistTerm = (half)(mistAtten * forwardScatter * 0.273) * (1.0h - airTransmittance);
-    return filmCol * (groundBounce + mistTerm) * strength;
 }
 
 inline half3 MeadowFilmSkyGlow(float3 worldDir)
@@ -143,15 +101,12 @@ inline half3 MeadowFilmSkyGlow(float3 worldDir)
     float3 uDir = up / uLen;
     float3 toCenter = normalize(_MeadowScreenCenter.xyz - _WorldSpaceCameraPos);
     float align = saturate(dot(worldDir, toCenter));
-    float a2 = align * align;
-    float a3 = a2 * align;
-    float a5 = a3 * a2;
-    half glow = (half)(a3 * 0.22 + (a5 * a5) * 0.12);
-    half3 filmCol = ABPFilmActive() ? ABPFilmSample(float2(dot(worldDir, rDir), dot(worldDir, uDir)), 2.0) :
+    half glow = (half)(pow(align, 3.0) * 0.22 + pow(align, 10.0) * 0.12);
+    half3 filmCol = ABPFilmActive() ? ABPFilmSample(float2(dot(worldDir,rDir),dot(worldDir,uDir)),2.0) :
         MeadowSampleScreenDirColor(worldDir * 6.0, rDir, uDir, rLen, uLen);
     // Keep the far horizon in shadow. Scatter above the panel without
     // cutting a glowing line between the sky and unlit grass.
-    half haze = lerp(1, .065h * smoothstep(-.035, .22, worldDir.y), _ABPFilmImmersion);
+    half haze = lerp(1,.065h*smoothstep(-.035,.22,worldDir.y),_ABPFilmImmersion);
     return filmCol * (glow * (half)_MeadowScreenCenter.w) * haze;
 }
 
@@ -213,37 +168,33 @@ half3 MeadowHorizonLight(float3 eye, float3 direction)
     return tex2Dlod(_HorizonTex,float4(MeadowPanoramaUV(bearing),0,3)).rgb;
 }
 
-half4 MeadowAirAtDist(float3 localPosition, float3 eye, float range)
-{
-    float safeRange = max(range, 0.001);
-    float3 direction = (localPosition - eye) / safeRange;
-    // Resolve the air between the eye and the nearby grasses. Beyond that
-    // stretch, accumulate distant haze continuously out to the horizon.
-    float localPath = min(safeRange, 36.0);
-    float3 nearby = direction * localPath;
-    float drift = _Time.y * 0.055;
-    float density = 0.44 * MeadowGroundDensity(eye + nearby * 0.36, drift)
-                  + 0.56 * MeadowGroundDensity(eye + nearby * 0.79, drift);
-    float opticalDepth = localPath * (0.0038 + 0.039 * density)
-                       + (safeRange - localPath) * (0.027 + 0.013 * density);
-    half3 air = MeadowAirlight(direction);
-    float transmission = exp2(-1.4427 * opticalDepth * 20.0 / MeadowVisibility());
-    // The outer field disappears into the same photographed horizon as the sky.
-    UNITY_BRANCH if (safeRange > 12.0)
-    {
-        half3 horizon = MeadowHorizonLight(eye, direction);
-        half extraFog = saturate((20 - MeadowVisibility()) * 0.07h) * 0.53h;
-        horizon = lerp(horizon, air, extraFog);
-        air = lerp(air, horizon, smoothstep(12, 61, safeRange));
-        transmission *= 1.0 - smoothstep(95, 159, safeRange);
-    }
-    return half4(air, transmission);
-}
-
 half4 MeadowAirAt(float3 localPosition)
 {
     float3 eye = MeadowEye();
-    return MeadowAirAtDist(localPosition, eye, length(localPosition - eye));
+    float3 ray = localPosition - eye;
+    float range = max(length(ray), 0.001);
+    float3 direction = ray/range;
+    // Resolve the air between the eye and the nearby grasses. Beyond that
+    // stretch, accumulate distant haze continuously out to the horizon.
+    float localPath = min(range,36.0);
+    float3 nearby = direction*localPath;
+    float drift = _Time.y * 0.055;
+    float density = 0.44*MeadowGroundDensity(eye+nearby*0.36,drift)
+                  + 0.56*MeadowGroundDensity(eye+nearby*0.79,drift);
+    float opticalDepth = localPath*(0.0038+0.039*density)
+                       + (range-localPath)*(0.027+0.013*density);
+    half3 air = MeadowAirlight(direction);
+    float transmission = exp2(-1.4427*opticalDepth*20.0/MeadowVisibility());
+    // The outer field disappears into the same photographed horizon as the sky.
+    UNITY_BRANCH if (range > 12.0)
+    {
+        half3 horizon = MeadowHorizonLight(eye,direction);
+        half extraFog = saturate((20-MeadowVisibility())*0.07h)*0.53h;
+        horizon = lerp(horizon,air,extraFog);
+        air = lerp(air,horizon,smoothstep(12,61,range));
+        transmission *= 1.0-smoothstep(95,159,range);
+    }
+    return half4(air,transmission);
 }
 
 half3 MeadowGrassTops(half cover)

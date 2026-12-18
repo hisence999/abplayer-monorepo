@@ -19,6 +19,9 @@ namespace ABPlayer
     {
         static string root;
         public static string FixtureOrigin { get; private set; }
+#if ABPLAYER_PICO
+        internal static string RoomScenario { get; private set; }
+#endif
         public static bool Running { get; private set; }
         public static bool Completed { get; private set; }
         public static bool Passed { get; private set; }
@@ -152,6 +155,9 @@ namespace ABPlayer
             }
 #endif
             run = tokens[0]; preset = tokens[1];
+#if ABPLAYER_PICO
+            RoomScenario = preset;
+#endif
             captureHeadset = tokens.Length == 3;
             File.Delete(file);
             output = Path.Combine(root, "runs", run);
@@ -162,10 +168,23 @@ namespace ABPlayer
             Failure = null;
             Running = true;
             stage = "scene";
+#if ABPLAYER_PICO && UNITY_ANDROID && DEVELOPMENT_BUILD
+            stack.Push(PicoTour());
+#else
             stack.Push(Tour());
+#endif
         }
 
         static T Find<T>() where T : Component => Object.FindFirstObjectByType<T>(FindObjectsInactive.Include);
+
+        static bool FlatVisible(MyVulkanSurfacePlugin player)
+        {
+#if ABPLAYER_PICO
+            return player.FlatVideoVisible;
+#else
+            return player.FlatOverlayVisible;
+#endif
+        }
 
         IEnumerator Tour()
         {
@@ -190,6 +209,11 @@ namespace ABPlayer
             }
             if (preset == "player-contract")
             {
+#if ABPLAYER_PICO
+                // Mesh output participates in the normal feed's visibility lifecycle.
+                vm.NavigateTo(ViewModel.PlayerView.FeedStreamView);
+                yield return Until("player-contract-feed", () => vm.CurrentView.Value.IsFeedStream);
+#endif
                 yield return VerifyPlayerContract(player, network.spatialOrigin, (name,data) => Record(name,data));
                 yield break;
             }
@@ -229,9 +253,26 @@ namespace ABPlayer
             }
             if (preset == "blocked-ray")
             {
+                yield return AimAway();
                 disabledRay = input.Ray;
                 wasRayEnabled = disabledRay.enabled;
                 disabledRay.enabled = false;
+#if ABPLAYER_PICO
+                var target = CatalogButton("AVM 片匣");
+                var probe = target.gameObject.AddComponent<ReplayProbe>();
+                var rect = (RectTransform)target.transform;
+                input.Target = rect.TransformPoint(rect.rect.center);
+                yield return Frames(7);
+                input.Trigger(true);
+                yield return Frames(7);
+                input.Trigger(false);
+                yield return Frames(7);
+                Record("blocked-ray", new { probe.downs, probe.ups, probe.clicks, home.Source });
+                Require(!disabledRay.enabled && probe.downs == 0 && probe.ups == 0 && probe.clicks == 0 &&
+                    home.Source != "local", "disabled ray activated a button");
+                Destroy(probe);
+                yield break;
+#endif
             }
             if (preset=="blocked-ray") { yield return Click(CatalogButton("AVM 片匣"),"open-discovery"); yield break; }
             if (preset=="keyboard") { yield return QuestSearchEntry(home); yield break; }
@@ -240,17 +281,27 @@ namespace ABPlayer
             {
                 yield return LocalCatalog(home);
                 string id=home.VisibleCards.First(c=>c.Media.MovieId>0).Media.Key;
-                yield return Click(home.Drawer.Front.GetComponentsInChildren<Button>().First(b=>b.name=="立即播放 2D"),"play-avm-mono");
+                yield return Click(home.Drawer.Front.GetComponentsInChildren<Button>().First(b=>b.name is "立即播放" or "2D 播放"),"play-avm-mono");
                 bool prematureFrame = false;
                 yield return Until("avm-mono-playing", () =>
                 {
                     if (player.currentTrackedContentId != id) return false;
-                    prematureFrame |= player.FlatOverlayVisible && player.LastResumeOutcome != "rendered";
-                    return player.FlatOverlayVisible && player.HasFrame && player.IsPlaying.Value && player.PositionMs > 1600 &&
+#if ABPLAYER_PICO && UNITY_ANDROID && DEVELOPMENT_BUILD
+                    prematureFrame |= FlatVisible(player) && player.FirstPresentedMs < 1250;
+#else
+                    prematureFrame |= FlatVisible(player) && player.LastResumeOutcome != "rendered";
+#endif
+                    return FlatVisible(player) && player.HasFrame && player.IsPlaying.Value && player.PositionMs > 1600 &&
                         Mathf.Abs(player.AspectRatio.Value - 16f/9f) < .025f;
                 }, 32);
+#if ABPLAYER_PICO && UNITY_ANDROID && DEVELOPMENT_BUILD
+                Record("avm-first-visible-after-resume", new { prematureFrame, player.PositionMs, player.FirstPresentedMs });
+                Require(!prematureFrame && Math.Abs(player.FirstPresentedMs - 1500) <= 250,
+                    "AVM first frame missed 1500ms ticket bookmark: " + player.FirstPresentedMs);
+#else
                 Require(!prematureFrame && player.LastResumeOutcome == "rendered", "AVM exposed a frame before the ticket bookmark");
                 Record("avm-first-visible-after-resume", new { prematureFrame, positionMs=player.PositionMs, outcome=player.LastResumeOutcome });
+#endif
                 yield return PlaybackHandles(false);
                 var glow = Relighted.GetGlowingMesh();
                 var pose = new Pose(rig.transform.position, rig.transform.rotation);
@@ -272,6 +323,10 @@ namespace ABPlayer
                 yield break;
             }
             if (preset=="presentation") yield return CatalogPresentation(home);
+#if ABPLAYER_PICO
+            yield return Until("PICO converted fixture", () => home.VisibleCards.Any(c =>
+                c.Media?.Uri?.EndsWith("/ready") == true && home.Repository.Find(c.Media) != null));
+#endif
             var fixtureCard=home.VisibleCards.First(c=>c.Media.Uri.EndsWith("/ready"));
             Button card=fixtureCard.OpenButton;
             string selectedId=fixtureCard.Media.Key;
@@ -288,12 +343,28 @@ namespace ABPlayer
             player.PlaybackRequested += OnPlay;
             try
             {
+#if ABPLAYER_PICO
+                bool useCache = preset is "formats" or "faults";
+                if (useCache)
+                {
+                    var media = fixtureCard.Media;
+                    var item = home.Repository.Find(media);
+                    Require(item?.Full == true && item.Layout == "sbs", "missing converted SBS fixture");
+                    home.Play(media, explicitCache: item, force3D: true);
+                }
+                else
+#endif
                 yield return Click(card, "play-card");
                 yield return Until("video-first-frame", () => sessions == 1 && player.HasFrame && player.VideoTexture &&
                     player.currentTrackedContentId == selectedId && !string.IsNullOrEmpty(player.currentTrackedPlaySessionId), 32);
                 if (Application.platform == RuntimePlatform.Android)
-                    yield return Until("native-surface-with-frame", () => player.FlatOverlayVisible && player.PositionMs > 0 &&
+#if ABPLAYER_PICO
+                    yield return Until("native-surface-with-frame", () => FlatVisible(player) && player.PositionMs > 0 &&
+                        player.StereoLayout == (useCache ? 1 : 0) && player.HighestResolutionP.Value == (useCache ? 1080 : 2160), 12);
+#else
+                    yield return Until("native-surface-with-frame", () => FlatVisible(player) && player.PositionMs > 0 &&
                         player.HighestResolutionP.Value == 1080, 12);
+#endif
                 else Require(player.VideoTexture.width == 3840 && player.VideoTexture.height == 1080, "decoded source dimensions");
                 Require(vm.CurrentView.Value.IsFeedStream, "selected card did not open player");
                 if (preset == "faults")
@@ -312,13 +383,18 @@ namespace ABPlayer
                     input.HandOffset = Vector3.zero;
                     Require(player.currentTrackedPlaySessionId == dragSession, "drag or tracking loss changed content");
                     Require(sessions == 1, "tracking loss committed a swipe");
-                    string oldSession = player.currentTrackedPlaySessionId;
                     yield return ChangeFault(network.spatialOrigin, "break-stream");
-                    yield return Until("native-terminal-error", () => player.PlaybackError != null && !player.HasFrame, 45);
+                    var manager = PlayerApp.GetVideoPlayerManager();
+                    yield return Until("native-terminal-error", () => manager.HasTerminalPlaybackError &&
+                        !manager.IsLoadingVisual && !player.HasFrame, 45);
+                    string oldSession = player.currentTrackedPlaySessionId;
+                    int beforeRetry = sessions;
+                    Record("terminal-error", new { sessions, player.LastPlaybackErrorCode, player.HasFrame });
                     yield return ChangeFault(network.spatialOrigin, "restore-stream");
                     yield return Click(Find<VideoProgressController>().playButton, "retry-failed-stream");
-                    yield return Until("retry-new-decoder", () => player.PlaybackError == null && player.HasFrame &&
-                        player.IsPlaying.Value && player.currentTrackedPlaySessionId != oldSession, 30);
+                    yield return Until("retry-new-decoder", () => sessions > beforeRetry && player.PlaybackError == null &&
+                        player.HasFrame && FlatVisible(player) && player.IsPlaying.Value && player.PositionMs > 0 &&
+                        player.currentTrackedContentId == selectedId && player.currentTrackedPlaySessionId != oldSession, 30);
                     Record("after-first-frame-recovery", new { sessions, newSession = player.currentTrackedPlaySessionId != oldSession });
                     yield break;
                 }
@@ -333,6 +409,9 @@ namespace ABPlayer
                     yield return Click(brightness.backButton, "brightness-back");
                     yield return Until("brightness-panel-closed", () => !brightness.brightnessMode &&
                         Mathf.Abs(brightness.topBarBackGround.sizeDelta.x - brightness.GetExpandedTopBarWidth()) < 1f);
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+                    yield return CheckPicoFeatherControl(Relighted.GetOVRPassthroughLayer());
+#endif
                 }
                 if (preset == "formats") yield return Formats(player);
                 if (preset == "tour")
@@ -377,14 +456,27 @@ namespace ABPlayer
                 }
             }
             string Tag(string track,string session,string value) => string.Join(((char)31).ToString(),track,content,session,value);
-            bool Visible() => player.HasFrame && player.VideoTexture && (!android || player.FlatOverlayVisible && player.NativeBuffersThisSelection > 0);
+            bool Visible()
+            {
+#if ABPLAYER_PICO
+                // The standalone decoder has no feed. Give it the mesh binding
+                // normally set by VideoPlayerManager.RefreshPlaybackState.
+                if (player.HasFrame && player.UsingMeshVideoOutput && !FlatVisible(player))
+                    PlayerApp.GetVideoUIManager().SetVideoContentVisible(!player.resumeTransitionActive);
+#endif
+                return player.HasFrame && player.VideoTexture && (!android || FlatVisible(player) && player.NativeBuffersThisSelection > 0);
+            }
+            bool externalSurface = android;
+#if ABPLAYER_PICO
+            externalSurface &= !player.UsingMeshVideoOutput;
+#endif
             AndroidJavaObject probe = android ? new AndroidJavaObject("com.abplayer.xr.OutputProbe", player.PlayerAPI) : null;
             IntPtr surface = IntPtr.Zero;
             try {
                 player.StopSession();
                 player.SetVr180FlatPreviewEnabled(false);
                 player.SetStereoLayout(0);
-                if (android) {
+                if (externalSurface) {
                     yield return WaitFor("initial flat window", () => player.FlatOverlay && player.FlatOverlay.externalSurfaceObject != IntPtr.Zero);
                     surface = player.FlatOverlay.externalSurfaceObject;
                 }
@@ -399,7 +491,7 @@ namespace ABPlayer
                         player.OnTrackedPlaybackError("untagged");
                     }
                     yield return WaitFor("restart " + n, () => Visible() && player.PositionMs >= 150 && player.IsPlaying.Value);
-                    Require(!android || surface == player.FlatOverlay.externalSurfaceObject, "flat window was recreated");
+                    Require(!externalSurface || surface == player.FlatOverlay.externalSurfaceObject, "flat window was recreated");
                     oldTrack = player.CurrentTrackId;
                     if (n == 5) break;
                     player.StopSession();
@@ -407,7 +499,7 @@ namespace ABPlayer
                         string.IsNullOrEmpty(player.currentTrackedPlaySessionId) && string.IsNullOrEmpty(player.currentTrackedContentId) &&
                         (!android || probe.Call<int>("decoderCount") == 0), "stopped session retained a decoder or playback state");
                 }
-                record("five-stops-and-restarts",new { cycles=5, surfaceReused=android, firstFrames=6 });
+                record("five-stops-and-restarts",new { cycles=5, surfaceReused=externalSurface, firstFrames=6 });
                 long start = player.PositionMs;
                 Require(player.PrepareSecondaryTrack(live,content,session,start,1,headers), "prepare HLS secondary");
                 yield return WaitFor("decoded secondary while primary advances", () => player.SecondaryReady && player.PositionMs >= start+150 && Visible());
@@ -633,7 +725,7 @@ namespace ABPlayer
                 playing = player && player.IsPlaying.Value, decoderError = player?.PlaybackError,
                 unityTextureWidth = player && player.VideoTexture ? player.VideoTexture.width : 0,
                 unityTextureHeight = player && player.VideoTexture ? player.VideoTexture.height : 0,
-                nativeEyeResolution = player?.HighestResolutionP.Value, flatVisible = player && player.FlatOverlayVisible,
+                nativeEyeResolution = player?.HighestResolutionP.Value, flatVisible = player && FlatVisible(player),
                 nativeBuffers = player?.NativeBuffersThisSelection,
                 nativeCreates = player?.NativeCreates, nativeChanges = player?.NativeChanges,
                 flatSurface = overlay && overlay.externalSurfaceObject != IntPtr.Zero,

@@ -4,11 +4,16 @@ package service
 
 import (
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 )
 
 type fingerprint struct{ process *os.Process }
+
+func listenTestPort(addr string) (net.Listener, error) {
+	return net.Listen("tcp4", addr)
+}
 
 func start(cmd *exec.Cmd) (fingerprint, error) {
 	err := cmd.Start()

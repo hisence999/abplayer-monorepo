@@ -20,6 +20,7 @@ import static android.opengl.GLES20.*;
 /** One EGL owner for both compositor windows. Each decoder has its own OES texture. */
 final class VideoOutput {
     interface Events {
+        default void picoSurfaceState(int layerId, int state) {}
         void inputReady(Input input, Surface surface);
         void prepared(Input input);
         void presented(Input input, boolean pano, long mediaMs, boolean switched);
@@ -33,13 +34,64 @@ final class VideoOutput {
         volatile long requestedMs;
         volatile int layout, width, height;
         volatile float pixelRatio = 1;
+        volatile int decoderDrops;
+        int sourceTransfer = -1, codecTransfer = -1;
+        volatile String decoderName = "pending";
+        int hdrTransfer, dataSpace;
+        boolean reducedPicoRgb;
+        long statsStartNs, statsSwapNs, statsMaxSwapNs, statsLastSeq;
+        int statsFrames, statsUnique, statsLayer;
+
+        void updateTransfer() {
+            // Prefer the transfer of the exact buffer just latched. A decoder
+            // which honored KEY_COLOR_TRANSFER_REQUEST has already mapped it.
+            int transfer = codecTransfer > 0 ? codecTransfer : sourceTransfer;
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                dataSpace = decoder.getDataSpace();
+                int actual = android.hardware.DataSpace.getTransfer(dataSpace);
+                if (actual != android.hardware.DataSpace.TRANSFER_UNSPECIFIED) {
+                    transfer = actual == android.hardware.DataSpace.TRANSFER_ST2084 ?
+                            android.media.MediaFormat.COLOR_TRANSFER_ST2084 :
+                            actual == android.hardware.DataSpace.TRANSFER_HLG ?
+                            android.media.MediaFormat.COLOR_TRANSFER_HLG :
+                            android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO;
+                }
+            }
+            hdrTransfer = transfer == android.media.MediaFormat.COLOR_TRANSFER_ST2084 ? 1 :
+                    transfer == android.media.MediaFormat.COLOR_TRANSFER_HLG ? 2 : 0;
+        }
+
+        void recordSwap(int layer, int packing, int w, int h, boolean spherical, long nowNs, long swapNs, long drawnSeq) {
+            if (statsStartNs == 0 || statsLayer != layer) {
+                statsStartNs = nowNs;
+                statsLayer = layer;
+                statsUnique = statsFrames = 0;
+                statsSwapNs = statsMaxSwapNs = 0;
+            }
+            statsFrames++;
+            if (drawnSeq != statsLastSeq) { statsUnique++; statsLastSeq = drawnSeq; }
+            statsSwapNs += swapNs;
+            statsMaxSwapNs = Math.max(statsMaxSwapNs, swapNs);
+            long elapsed = nowNs - statsStartNs;
+            if (elapsed < 3_000_000_000L) return;
+            Log.i("PicoVideo", String.format(java.util.Locale.ROOT,
+                    "id=%d route=%s decoder=%s source=%dx%d layout=%d output=%dx%d packing=%d " +
+                    "sourceTransfer=%d codecTransfer=%d dataSpace=%08x shader=%s swapHz=%.1f sourceHz=%.1f swapMs=%.2f maxMs=%.2f decoderDrops=%d",
+                    layer, layer < 0 ? "scene" : layer == 0 ? "vulkan" : spherical ? "pano" : "flat", decoderName, width, height, layout,
+                    w, h, packing, sourceTransfer, codecTransfer, dataSpace, hdrTransfer == 1 ? "PQ" : hdrTransfer == 2 ? "HLG" : "SDR",
+                    statsFrames * 1e9 / elapsed, statsUnique * 1e9 / elapsed, statsSwapNs * 1e-6 / statsFrames,
+                    statsMaxSwapNs * 1e-6, decoderDrops));
+            statsStartNs = 0;
+        }
         private final ArrayDeque<long[]> times = new ArrayDeque<>();
-        int texture, hdrTransfer;
+        int texture;
         private SurfaceTexture decoder;
         private Surface surface;
         final float[] matrix = new float[16];
         volatile long frameMs = -1;
         volatile long frameSeq = 0;
+        volatile long picoFlatSeq = -1;
+        long picoLightSeq = -1; // GL thread only
         volatile long frameReleaseNs = 0L;
         volatile boolean live = true;
         private boolean ready;
@@ -58,10 +110,10 @@ final class VideoOutput {
             this.layout = layout;
         }
         String tag(String value) { return track + '\u001f' + content + '\u001f' + session + '\u001f' + value; }
-        // Codec metadata may arrive ahead of the image. Keep transfer and PTS together.
-        synchronized void metadata(long releaseNs, long ptsUs, int transfer) {
+        // Codec metadata may arrive ahead of the image. Keep both transfer tags with the PTS.
+        synchronized void metadata(long releaseNs, long ptsUs, int source, int output) {
             if (times.size() == 32) times.removeFirst();
-            times.addLast(new long[] {releaseNs, ptsUs / 1000, transfer});
+            times.addLast(new long[] {releaseNs, ptsUs / 1000, source, output});
         }
         synchronized void retargetRequestedMs(long positionMs) {
             requestedMs = Math.max(0L, positionMs);
@@ -151,20 +203,9 @@ final class VideoOutput {
             long now = System.nanoTime();
             long relNs = nearest[0];
             frameReleaseNs = (relNs > 0L && Math.abs(now - relNs) <= 1_000_000_000L) ? relNs : now;
-            hdrTransfer = shaderTransfer((int) nearest[2]);
+            sourceTransfer = (int) nearest[2];
+            codecTransfer = (int) nearest[3];
             return nearest[1];
-        }
-        private int shaderTransfer(int transfer) {
-            // A decoder that honoured the SDR request must bypass the shader conversion.
-            if (transfer == android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO) return 0;
-            if (android.os.Build.VERSION.SDK_INT >= 33) {
-                int actual = android.hardware.DataSpace.getTransfer(decoder.getDataSpace());
-                if (actual != android.hardware.DataSpace.TRANSFER_UNSPECIFIED)
-                    return actual == android.hardware.DataSpace.TRANSFER_ST2084 ? 1 :
-                           actual == android.hardware.DataSpace.TRANSFER_HLG ? 2 : 0;
-            }
-            return transfer == android.media.MediaFormat.COLOR_TRANSFER_ST2084 ? 1 :
-                   transfer == android.media.MediaFormat.COLOR_TRANSFER_HLG ? 2 : 0;
         }
         float aspect() {
             return width * pixelRatio / Math.max(1, height) * (layout == 1 ? .5f : layout == 2 ? 2f : 1f);
@@ -186,14 +227,64 @@ final class VideoOutput {
     private int flatWidth, flatHeight, panoWidth, panoHeight;
     private HardwareFrames lighting;
     private NativeDepthPipeline depthPipeline;
-    private final int[] uniform = new int[35];
+    // Index 0 = quad, 1 = equirect. Unity reserves the ID before posting to
+    // Android main. Only GL acquires/releases the native window. Never wait for
+    // either thread or call EGL while holding the reservation lock.
+    private final Object picoLock = new Object();
+    private final int[] picoRequested = new int[2], picoRetiring = new int[2];
+    private final int[] picoLayer = new int[2], picoPacking = new int[2];
+    private final Surface[] picoSurfaces = new Surface[2];
+    private boolean picoMode, picoMeshOutput, picoSceneVideo;
+    private int sceneRetries;
+    // A paused film has no next decoder frame to recover a busy import slot.
+    // Retry the held frame until it has actually reached the Vulkan queue.
+    private final Runnable retryScene = new Runnable() {
+        @Override public void run() {
+            if (panoMode || active == null || !active.live || active.frameMs < 0) return;
+            drawActive();
+            if (--sceneRetries > 0) gl.postDelayed(this, 70);
+        }
+    };
+    private int picoMaxTexture;
+    private int picoPanoramaVersion;
+    // The last flat lighting export can still own the only AHB publication slot
+    // when paused. Re-submit the held decoder image until the first panorama arrives.
+    private final Runnable retryPanorama = new Runnable() {
+        @Override public void run() {
+            if (picoPanoramaVersion == 0) return;
+            drawActive();
+            gl.postDelayed(this, 100);
+        }
+    };
+    private int hdrLocation, alphaALocation, alphaBLocation, monoHalfLocation;
+    private String hdrSource;
+
+    void enablePicoMode() {
+        gl.post(() -> picoMode = true);
+    }
     private static final String[] NAMES = {"uTexture","uAspectRatio","uCornerRNorm","uFeatherWidth","uCrop","uLayout",
         "uTexel","uTransform","uTransition","uOutput","uImmersive","uSliderValue","uPreviewMode","uPreviewHorizontalFov","uFlatten","uFxOriginOffset","uPanoDisparity","uPanoZoom","uRelightBlend",
         "uWarpMapTex","uCutGuardTex","uOnDevice3D","uDepthMix","uWarpScale","uWarpBias","uWarpTexSize",
-        "uHeldFrame","uHeldY","uHeldUV","uSyncPulse","uSyncWave","uOutwardPad","uAlphaA","uAlphaB","uMonoHalf"};
-    private int program, position, blurLocation, hdrLocation;
-    private String hdrSource;
-    private Input active, candidate;
+        "uHeldFrame","uHeldY","uHeldUV","uSyncPulse","uSyncWave","uOutwardPad","uSharedMono","uPicoPanoWrap","uRoomTransmission",
+        "uLightFootprint"};
+    private final int[] uniform = new int[NAMES.length];
+    private int program, position, blurLocation;
+    private Input active, candidate, pendingPicoSwitch;
+    // eglSwapBuffers only queues an image. A dropped fence or a busy Vulkan
+    // import must not lose the one switch acknowledgement for the spare slot.
+    // Keep retrying a held image briefly as both decoders can be paused.
+    private void retryPicoSwitch(Input input, int attempts) {
+        gl.postDelayed(() -> {
+            if (input != pendingPicoSwitch || input != active || !input.live) return;
+            drawActive();
+            if (attempts > 1) retryPicoSwitch(input, attempts - 1);
+        }, 100);
+    }
+    private boolean acknowledgePicoSwitch(Input input) {
+        if (pendingPicoSwitch != input) return false;
+        pendingPicoSwitch = null;
+        return true;
+    }
     private Input depthOwner;
     private boolean panoMode, flatEnabled, unityRgbEnabled, unityRgbHighRes;
     private boolean flatMonoHalfAllowed, flatLastDrawnMonoHalf;
@@ -202,6 +293,7 @@ final class VideoOutput {
     private int outputGeneration = 1;
     private int projection;
     private float corner=.08f, feather=.084f, crop=.015f, panoDisparity=0f, panoZoom=1.0f, immersive, slider=.61146724f, relightBlend=0f, outwardPad=0f, blur, screenAspect;
+    private float roomTransmission=1f;
     private long transitionStart, transitionNs, requestedTransitionNs;
     private boolean unfolding;
     private float nativeEyeFlatten;
@@ -253,6 +345,7 @@ final class VideoOutput {
     private boolean heldPresentScheduled;
     private boolean syncPulseScheduled;
     private boolean idle3DReleaseScheduled;
+    private boolean picoDepthPrecompileScheduled;
     private long syncPresentedCount, syncDroppedCount, syncOverflowCount;
     private final AtomicBoolean depthWakeupPending = new AtomicBoolean(false);
     private final Runnable geometryRedraw = () -> {
@@ -308,8 +401,20 @@ final class VideoOutput {
         idle3DReleaseScheduled = true;
         gl.postDelayed(releaseIdle3DResources, IDLE_3D_RESOURCE_TTL_MS);
     }
+    private void schedulePicoDepthPrecompile() {
+        if (picoDepthPrecompileScheduled) return;
+        picoDepthPrecompileScheduled = true;
+        // Let the first catalog frames settle. Skip a fast start or a retired layer.
+        gl.postDelayed(() -> {
+            if (active != null || candidate != null || panoMode || picoPanoramaVersion != 0 ||
+                picoLayer[0] <= 0 || requestedPicoSurface(false) != picoLayer[0] || depthPipeline == null) return;
+            if (depthPipeline.precompilePicoLandscape()) scheduleIdle3DRelease();
+        }, 2000L);
+    }
     // Captured only while a frame is actually queued to the compositor.
-    interface PresentedFrameListener { void onFrame(Input input, int width, int height, boolean switched); }
+    interface PresentedFrameListener {
+        void onFrame(Input input, int width, int height, boolean switched, boolean sourcePacked);
+    }
     PresentedFrameListener frameListener;
 
     VideoOutput(Context context, PlayerAPI bridge, Events events) {
@@ -357,12 +462,19 @@ final class VideoOutput {
         check(egl != EGL_NO_CONTEXT, "create context");
         idle = eglCreatePbufferSurface(display,config,new int[]{EGL_WIDTH,1,EGL_HEIGHT,1,EGL_NONE},0);
         current(idle);
+        if (picoMode) {
+            int[] viewport = new int[2];
+            glGetIntegerv(GL_MAX_VIEWPORT_DIMS, viewport, 0);
+            glGetIntegerv(GL_MAX_TEXTURE_SIZE, result, 0);
+            picoMaxTexture = Math.min(result[0], Math.min(viewport[0], viewport[1]));
+        }
         StringBuilder source = new StringBuilder();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(context.getAssets().open("abplayer/FlatVideo.frag"), "UTF-8"))) {
             for (String line; (line=reader.readLine())!=null;) source.append(line).append('\n');
         }
-        hdrSource = source.substring(source.indexOf("// BEGIN_HDR_TO_SDR"), source.indexOf("// END_HDR_TO_SDR"));
         int vertex = shader(GL_VERTEX_SHADER,"attribute vec2 aPosition; varying vec2 vTexCoord; void main(){gl_Position=vec4(aPosition,0.,1.); vTexCoord=vec2(aPosition.x,-aPosition.y)*0.5+0.5;}");
+        // Share one transfer function between the flat shader, held Y/UV copies and depth input.
+        hdrSource = source.substring(source.indexOf("// BEGIN_HDR_TO_SDR"), source.indexOf("// END_HDR_TO_SDR"));
         int fragment = shader(GL_FRAGMENT_SHADER,source.toString());
         int linked = glCreateProgram();
         glAttachShader(linked,vertex); glAttachShader(linked,fragment); glLinkProgram(linked);
@@ -374,8 +486,12 @@ final class VideoOutput {
         position=glGetAttribLocation(program,"aPosition");
         blurLocation=glGetUniformLocation(program,"uBlurStrength");
         hdrLocation=glGetUniformLocation(program,"uHdrTransfer");
-        depthPipeline = new NativeDepthPipeline(context, isEs3, quad, hdrSource, (state, backend, profile, detail) ->
+        alphaALocation=glGetUniformLocation(program,"uAlphaA");
+        alphaBLocation=glGetUniformLocation(program,"uAlphaB");
+        monoHalfLocation=glGetUniformLocation(program,"uMonoHalf");
+        depthPipeline = new NativeDepthPipeline(context, isEs3, quad, (state, backend, profile, detail) ->
             events.depthStateChanged(depthOwner, state, backend, profile, detail), depthWakeupBridge);
+        depthPipeline.hdrSource = hdrSource;
         refreshDisplayTiming();
         try {
             choreographer = Choreographer.getInstance();
@@ -425,9 +541,14 @@ final class VideoOutput {
     private EGLSurface window(Surface surface) {
         EGLSurface result=eglCreateWindowSurface(display,config,surface,new int[]{EGL_NONE},0);
         check(result != EGL_NO_SURFACE,"window");
-        current(result);
-        eglSwapInterval(display,0);
-        return result;
+        try {
+            current(result);
+            eglSwapInterval(display,0);
+            return result;
+        } catch (RuntimeException failure) {
+            eglDestroySurface(display, result);
+            throw failure;
+        }
     }
     private void dropWindow(EGLSurface surface) {
         if (surface != EGL_NO_SURFACE) { current(idle); eglDestroySurface(display,surface); }
@@ -437,15 +558,59 @@ final class VideoOutput {
         check(eglQuerySurface(display,surface,attr,result,0),"window size");
         return result[0];
     }
-    void bind(Surface surface, boolean spherical) {
+    void reservePicoSurface(int id, boolean spherical) {
+        synchronized (picoLock) { picoRequested[spherical ? 1 : 0] = id; }
+    }
+    int requestedPicoSurface(boolean spherical) {
+        synchronized (picoLock) { return picoRequested[spherical ? 1 : 0]; }
+    }
+    boolean retirePicoSurface(int id, boolean spherical) {
+        if (id <= 0) return true;
+        int index = spherical ? 1 : 0;
+        synchronized (picoLock) {
+            if (picoRequested[index] == id) picoRequested[index] = 0;
+            // A queued bind can no longer acquire this ID. A previously completed
+            // retirement must never detach a replacement window.
+            if (picoLayer[index] != id) return true;
+            if (picoRetiring[index] == id) return false;
+            picoRetiring[index] = id;
+        }
         gl.post(() -> {
             try {
+                if (picoLayer[index] == id) releaseWindow(index);
+            } catch (RuntimeException e) {
+                Log.w("PicoVideo", "Failed to detach id=" + id, e);
+            } finally {
+                synchronized (picoLock) {
+                    if (picoRetiring[index] == id) picoRetiring[index] = 0;
+                }
+            }
+        });
+        return false;
+    }
+    void bind(Surface surface, boolean spherical) {
+        bind(surface, spherical, 0, 0, 0);
+    }
+    void bind(Surface surface, boolean spherical, int layerId, int expectedWidth, int expectedHeight) {
+        gl.post(() -> {
+            int index = spherical ? 1 : 0;
+            if (layerId > 0 && requestedPicoSurface(spherical) != layerId) return;
+            try {
+                releaseWindow(index);
+                if (layerId > 0) {
+                    synchronized (picoLock) {
+                        if (picoRequested[index] != layerId) return;
+                        picoLayer[index] = layerId;
+                    }
+                    picoMode = true;
+                    picoSurfaces[index] = surface; // borrowed from PXR, never call Surface.release()
+                    if (surface == null || !surface.isValid()) throw new IllegalStateException("Invalid PICO Surface");
+                }
                 initialize();
+                if (layerId > 0) depthPipeline.setPicoMode();
                 if (spherical) {
-                    dropWindow(pano); pano=EGL_NO_SURFACE;
                     if (surface != null) { pano=window(surface); panoWidth=dimension(pano,EGL_WIDTH); panoHeight=dimension(pano,EGL_HEIGHT); }
                 } else {
-                    dropWindow(flat); flat=EGL_NO_SURFACE; flatWidth=0; flatHeight=0;
                     flatLastDrawnMonoHalf = false;
                     if (surface != null) {
                         flat=window(surface);
@@ -460,28 +625,91 @@ final class VideoOutput {
                         events.flatStereoPackingReady(ack);
                     }
                 }
+                if (layerId > 0) {
+                    int w = spherical ? panoWidth : flatWidth, h = spherical ? panoHeight : flatHeight;
+                    if (w != expectedWidth || h != expectedHeight) {
+                        throw new IllegalStateException("PICO EGL " + w + "x" + h +
+                            " requested " + expectedWidth + "x" + expectedHeight);
+                    }
+                    if (requestedPicoSurface(spherical) != layerId) {
+                        releaseWindow(index);
+                        return;
+                    }
+                    Log.i("VideoOutput", "PICO EGL id=" + layerId + " " + w + "x" + h + " pano=" + spherical);
+                    events.picoSurfaceState(layerId, 0);
+                    if (!spherical) schedulePicoDepthPrecompile();
+                }
                 drawActive();
-            } catch (Exception e) { error(active,e); }
+            } catch (Exception e) {
+                if (layerId > 0 && picoLayer[index] == layerId) rejectPicoWindow(index, e);
+                else if (layerId > 0) events.picoSurfaceState(layerId, -1);
+                else error(active, e);
+            }
         });
     }
-    void unbindFlatSync() {
+    private void releaseWindow(int index) {
+        EGLSurface old = index == 0 ? flat : pano;
+        int id = picoLayer[index];
+        if (program != 0 && old != EGL_NO_SURFACE) {
+            if (id > 0) {
+                // On retirement only, drain our GLES work before dropping the
+                // producer. The PXR layer still owns the consumer until Unity polls true.
+                glFinish();
+                current(idle);
+                if (!eglDestroySurface(display, old) && eglGetError() != EGL_BAD_SURFACE)
+                    throw new IllegalStateException("Cannot detach PICO EGL surface " + id);
+            } else dropWindow(old);
+        }
+        if (index == 0) { flat = EGL_NO_SURFACE; flatWidth = flatHeight = 0; }
+        else { pano = EGL_NO_SURFACE; panoWidth = panoHeight = 0; }
+        picoPacking[index] = 0;
+        if (id > 0) {
+            picoSurfaces[index] = null;
+            synchronized (picoLock) { picoLayer[index] = 0; }
+            Log.i("PicoVideo", "EGL detached id=" + id);
+        }
+    }
+    private void rejectPicoWindow(int index, Exception e) {
+        int id = picoLayer[index];
+        Log.w("VideoOutput", "PICO window failed id=" + id, e);
+        try { releaseWindow(index); }
+        finally { events.picoSurfaceState(id, -1); }
+    }
+    void enablePicoMeshOutput() {
+        gl.post(() -> {
+            picoMode = picoMeshOutput = true;
+            outputGeneration++;
+            drawActive();
+        });
+    }
+    void setPicoSceneVideo(boolean enabled) {
+        gl.post(() -> {
+            if (!picoMode || picoSceneVideo == enabled) return;
+            picoSceneVideo = enabled;
+            // Force a fresh swap acknowledgement on return, even if the
+            // source packing on the old quad was identical.
+            if (!enabled) picoPacking[0] = 0;
+            gl.removeCallbacks(retryScene);
+            sceneRetries = 18;
+            Log.i("PicoVideo", "scene panel=" + enabled);
+            retryScene.run();
+        });
+    }
+    void unbindSync(boolean spherical) {
         final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
         gl.post(() -> {
             try {
-                if (program != 0) {
-                    dropWindow(flat);
-                    flat = EGL_NO_SURFACE;
-                    flatWidth = 0;
-                    flatHeight = 0;
-                }
-                flatLastDrawnMonoHalf = false;
-                if (pendingStereoPackingEpoch >= 0) {
-                    int ack = pendingStereoPackingEpoch;
-                    pendingStereoPackingEpoch = -1;
-                    events.flatStereoPackingReady(ack);
+                releaseWindow(spherical ? 1 : 0);
+                if (!spherical) {
+                    flatLastDrawnMonoHalf = false;
+                    if (pendingStereoPackingEpoch >= 0) {
+                        int ack = pendingStereoPackingEpoch;
+                        pendingStereoPackingEpoch = -1;
+                        events.flatStereoPackingReady(ack);
+                    }
                 }
             } catch (RuntimeException e) {
-                Log.w("VideoOutput", "unbindFlatSync error", e);
+                Log.w("VideoOutput", "unbindSync error", e);
             } finally {
                 done.countDown();
             }
@@ -512,8 +740,28 @@ final class VideoOutput {
             }
         });
     }
-    void modes(boolean spherical, boolean enabled) {
+    void routePicoPanorama(int version) {
         gl.post(() -> {
+            gl.removeCallbacks(retryPanorama);
+            picoPanoramaVersion = version;
+            panoMode = true;
+            outputGeneration++;
+            if (syncActive) exitSyncImmediate(true);
+            retryPanorama.run();
+        });
+    }
+    void modes(boolean spherical, boolean enabled) {
+        modes(spherical, enabled, 0);
+    }
+    void modes(boolean spherical, boolean enabled, int requiredPanoLayer) {
+        gl.post(() -> {
+            if (requiredPanoLayer > 0 && (picoLayer[1] != requiredPanoLayer ||
+                    requestedPicoSurface(true) != requiredPanoLayer)) return;
+            if (picoPanoramaVersion != 0 && (!spherical || requiredPanoLayer > 0)) {
+                gl.removeCallbacks(retryPanorama);
+                picoPanoramaVersion = 0;
+                outputGeneration++;
+            }
             panoMode=spherical; flatEnabled=enabled;
             if (spherical && syncActive) exitSyncImmediate(true);
             drawActive();
@@ -689,11 +937,38 @@ final class VideoOutput {
             } catch (RuntimeException e) { error(active, e); }
         });
     }
+    static double picoFrameScale(int w, int h, int limit, boolean reduced) {
+        double scale = limit > 0 ? Math.min(1.0, (double)limit / Math.max(w, h)) : 1.0;
+        return reduced ? Math.min(scale, Math.sqrt((3840.0 * 2160.0) / ((double)w * h))) : scale;
+    }
+    private boolean reducePicoRgb(Input input, int width, int height, String reason) {
+        if (input == null || input.reducedPicoRgb || (long)width * height <= 3840L * 2160L) return false;
+        Log.w("PicoVideo", "AHB " + width + "x" + height + " rejected: " + reason + ", retrying at 4K pixels");
+        input.reducedPicoRgb = true;
+        return true;
+    }
     private boolean recreateLightingSurfaceIfNeeded(Input input) {
+        return recreateLightingSurfaceIfNeeded(input, false);
+    }
+    private boolean recreateLightingSurfaceIfNeeded(Input input, boolean sceneDepth) {
         int targetW = HardwareFrames.WIDTH;
         int targetH = HardwareFrames.HEIGHT;
         int targetMax = HardwareFrames.MAX_IMAGES;
-        if (unityRgbHighRes) {
+        boolean picoVideo = (picoPanoramaVersion != 0 || ((picoMeshOutput || picoSceneVideo) && !panoMode)) &&
+                input != null && input.width > 0 && input.height > 0;
+        if (picoVideo) {
+            // Keep native packing and the source resolution on hardware. The translated
+            // swan flat mirror has a smaller AHB budget, unlike its panorama path.
+            boolean reduced = input.reducedPicoRgb || (picoPanoramaVersion == 0 && bridge.IsPicoEmulator());
+            int width = sceneDepth ? input.width*2 : input.width;
+            double scale = picoFrameScale(width, input.height, picoMaxTexture, reduced);
+            // Keep the same maximum area as the physical stereo surface.
+            if (sceneDepth) scale = Math.min(scale, Math.min(7680.0 / width,
+                Math.sqrt((7680.0 * 2160.0) / ((double)width * input.height))));
+            targetW = Math.max(64, (int)(width * scale) & (sceneDepth ? ~3 : ~1));
+            targetH = Math.max(64, (int)(input.height * scale) & ~1);
+            targetMax = HardwareFrames.HIGHRES_MAX_IMAGES;
+        } else if (unityRgbHighRes) {
             targetMax = HardwareFrames.HIGHRES_MAX_IMAGES;
             float aspect = (input != null && input.width > 0 && input.height > 0) ? input.aspect() : (16f / 9f);
             if (!Float.isFinite(aspect) || aspect <= 0.1f || aspect > 10f) aspect = 16f / 9f;
@@ -717,15 +992,35 @@ final class VideoOutput {
             }
             targetW = Math.max(64, targetW & ~1);
             targetH = Math.max(64, targetH & ~1);
+        } else if (picoMode && input != null && input.width > 0 && input.height > 0 && !panoMode) {
+            // Only the secondary lighting AHB. Keep the old pixel budget
+            // but allocate it along the long axis of the packed source.
+            float ratio = (float)Math.max(input.width,input.height) / Math.min(input.width,input.height);
+            int major = ratio > 2.7f ? 1280 : ratio > 1.4f ? 960 : 672;
+            int minor = ratio > 2.7f ? 360 : ratio > 1.4f ? 480 : 672;
+            targetW = input.width >= input.height ? major : minor;
+            targetH = input.width >= input.height ? minor : major;
         }
-        if (lighting != null && lighting.width == targetW && lighting.height == targetH && lighting.maxImages == targetMax) {
+        if (light != EGL_NO_SURFACE && lighting != null && lighting.width == targetW && lighting.height == targetH && lighting.maxImages == targetMax) {
             return false;
         }
         dropWindow(light);
         light = EGL_NO_SURFACE;
         if (lighting != null) lighting.close();
-        lighting = new HardwareFrames(bridge, gl, targetW, targetH, targetMax);
-        light = window(lighting.surface());
+        lighting = null;
+        try {
+            if (picoVideo && (long)targetW * targetH > 3840L * 2160L && android.os.Build.VERSION.SDK_INT >= 29 &&
+                    !android.hardware.HardwareBuffer.isSupported(targetW, targetH, android.hardware.HardwareBuffer.RGBA_8888, 1,
+                        android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE | android.hardware.HardwareBuffer.USAGE_GPU_COLOR_OUTPUT))
+                throw new IllegalStateException("unsupported RGBA buffer");
+            lighting = new HardwareFrames(bridge, gl, targetW, targetH, targetMax);
+            light = window(lighting.surface());
+            if (picoVideo && (dimension(light, EGL_WIDTH) != targetW || dimension(light, EGL_HEIGHT) != targetH))
+                throw new IllegalStateException("wrong EGL dimensions");
+        } catch (RuntimeException | OutOfMemoryError failure) {
+            if (!picoVideo || !reducePicoRgb(input, targetW, targetH, failure.toString())) throw failure;
+            return recreateLightingSurfaceIfNeeded(input, sceneDepth);
+        }
         return true;
     }
     void setPanoDisparity(float disparity) {
@@ -762,6 +1057,7 @@ final class VideoOutput {
                 case 8: nativeEyeFlatten=value; break;
                 case 9: relightBlend=value; break;
                 case 10: outwardPad=Math.max(0f,value); break;
+                case 11: roomTransmission=picoMode ? Math.max(0f,Math.min(1f,value)) : 1f; break;
                 default: throw new IllegalArgumentException("Unknown video geometry parameter");
             }
             scheduleGeometryDraw();
@@ -785,14 +1081,15 @@ final class VideoOutput {
         if (active == null || !active.live || active.frameMs < 0) return;
         long now = System.nanoTime();
         long elapsed = now - lastPresentNs;
-        if (elapsed >= GEOMETRY_REDRAW_INTERVAL_NS) {
+        long interval = picoMode ? vsyncPeriodNs : GEOMETRY_REDRAW_INTERVAL_NS;
+        if (elapsed >= interval) {
             if (geometryDrawScheduled) { gl.removeCallbacks(geometryRedraw); geometryDrawScheduled = false; }
             drawActive(false);
             return;
         }
         if (!geometryDrawScheduled) {
             geometryDrawScheduled = true;
-            long delayMs = Math.max(1L, (GEOMETRY_REDRAW_INTERVAL_NS - elapsed) / 1_000_000L);
+            long delayMs = Math.max(1L, (interval - elapsed) / 1_000_000L);
             gl.postDelayed(geometryRedraw, delayMs);
         }
     }
@@ -822,6 +1119,7 @@ final class VideoOutput {
             input.decoder.getTransformMatrix(input.matrix);
             long mediaMs=input.takeTime(input.decoder.getTimestamp());
             if (mediaMs < 0 || input.width <= 0 || input.height <= 0) return;
+            if (picoMode) input.updateTransfer();
             input.onFrameConsumed(mediaMs, System.nanoTime());
             if (input != active && !input.ready && Math.abs(mediaMs-input.requestedMs) <= 250) {
                 input.ready=true;
@@ -920,13 +1218,17 @@ final class VideoOutput {
     }
     private boolean present(Input input, boolean switched) { return present(input, switched, true); }
     private boolean present(Input input, boolean switched, boolean updateLighting) {
-        boolean spherical = panoMode && pano != EGL_NO_SURFACE;
+        final int panoramaVersion = picoPanoramaVersion;
+        boolean spherical = panoramaVersion != 0 || (panoMode && pano != EGL_NO_SURFACE);
         EGLSurface target = spherical ? pano : flat;
-        boolean drawCompositor = target != EGL_NO_SURFACE && (spherical || flatEnabled);
-        boolean drawUnityRgb = !spherical && unityRgbEnabled;
+        boolean drawCompositor = panoramaVersion == 0 && target != EGL_NO_SURFACE && (spherical || flatEnabled);
+        if (drawCompositor && picoMode && picoLayer[spherical ? 1 : 0] != requestedPicoSurface(spherical))
+            drawCompositor = false;
+        boolean drawUnityRgb = panoramaVersion != 0 || (!spherical && (unityRgbEnabled || (picoMeshOutput && !panoMode)));
         if (!drawCompositor && !drawUnityRgb) return false;
         if (geometryDrawScheduled) { gl.removeCallbacks(geometryRedraw); geometryDrawScheduled = false; }
         HeldFrames.Slot flatHeldSlot = null;
+        long picoFlatSwapNs = 0L;
         if (drawCompositor && !spherical && syncActive && input == active && input.layout == 0) {
             current(idle);
             if (displayedSlot < 0) {
@@ -961,13 +1263,53 @@ final class VideoOutput {
                 }
             }
         }
+        // An opaque VR projection can hide an otherwise healthy underlay.
+        // Draw the movie into the scene's own eye pass. Keep the window warm
+        // for passthrough, and preserve the same decoder, held slot and depth.
+        final boolean scene = picoSceneVideo && !spherical && !panoMode &&
+                (drawCompositor || picoMeshOutput);
+        final boolean sceneDepth = scene && input.layout == 0 && flatHeldSlot != null &&
+                flatHeldSlot.yTex != 0 && flatHeldSlot.uvTex != 0 && projection == 0 &&
+                depthPipeline != null && depthPipeline.isRenderingActive();
+        if (scene) {
+            drawCompositor = false;
+            drawUnityRgb = true;
+        }
         if (drawCompositor) {
             int w = spherical ? panoWidth : flatWidth, h = spherical ? panoHeight : flatHeight;
-            boolean drewMonoHalf = draw(input, target, w, h, spherical ? 1 : 0, switched, flatHeldSlot);
-            if (frameListener != null) frameListener.onFrame(input, w, h, switched);
-            check(eglSwapBuffers(display, target), "compositor swap");
+            int index = spherical ? 1 : 0;
+            // Do not split a 2D frame in half, even during a stereo track switch.
+            boolean shared = picoLayer[index] != 0 && input.layout == 0 && (spherical || !syncActive);
+            boolean drewMonoHalf;
+            long swapStartNs;
+            try {
+                drewMonoHalf = draw(input, target, w, h, index, switched, flatHeldSlot, shared);
+                if (frameListener != null) frameListener.onFrame(input, w, h, switched, shared);
+                swapStartNs = System.nanoTime();
+                check(eglSwapBuffers(display, target), "compositor swap");
+                if (picoMode && !spherical) {
+                    gl.removeCallbacks(retryScene);
+                    input.picoFlatSeq = flatHeldSlot == null ? input.frameSeq : flatHeldSlot.seq;
+                    picoFlatSwapNs = System.nanoTime();
+                    // Even a geometry redraw can expose a different frame
+                    // (e.g. leaving held 3D while paused). Reuse the light
+                    // only if we actually exported this frame to Unity.
+                    if (input.picoFlatSeq != input.picoLightSeq) updateLighting = true;
+                }
+            } catch (RuntimeException e) {
+                if (picoLayer[index] == 0) throw e;
+                rejectPicoWindow(index, e);
+                return false;
+            }
+            int packing = shared ? 1 : 2;
+            if (picoLayer[index] != 0 && picoPacking[index] != packing) {
+                picoPacking[index] = packing;
+                events.picoSurfaceState(picoLayer[index], packing);
+            }
             long nowNs = System.nanoTime();
             lastPresentNs = nowNs;
+            if (picoMode) input.recordSwap(picoLayer[index], packing, w, h, spherical, nowNs, nowNs - swapStartNs,
+                flatHeldSlot == null ? input.frameSeq : flatHeldSlot.seq);
             if (!spherical) {
                 flatLastDrawnMonoHalf = drewMonoHalf;
                 if (!drewMonoHalf && pendingStereoPackingEpoch >= 0) {
@@ -988,37 +1330,75 @@ final class VideoOutput {
                 }
             }
             long presentedMs = (flatHeldSlot != null && flatHeldSlot.mediaMs >= 0L) ? flatHeldSlot.mediaMs : input.frameMs;
-            events.presented(input, spherical, presentedMs, switched);
+            events.presented(input, spherical, presentedMs, acknowledgePicoSwitch(input) || switched);
         }
         boolean wantUnityExport = (drawCompositor && updateLighting) || drawUnityRgb;
         if (wantUnityExport && drawCompositor && !drawUnityRgb && !switched && input.frameSeq > 3L) {
             // Throttle ambient-lighting AHB export to 20 Hz during active 60fps flat overlay playback so
             // Unity's Vulkan thread + Adreno GPU aren't saturated by 60 redundant 1280x360 imports/sec.
-            if ((System.nanoTime() - lastLightingExportNs) < FLAT_LIGHTING_EXPORT_INTERVAL_NS) {
+            if (!picoMode && (System.nanoTime() - lastLightingExportNs) < FLAT_LIGHTING_EXPORT_INTERVAL_NS) {
                 wantUnityExport = false;
             }
         }
         boolean unitySwapped = false;
         if (wantUnityExport) {
-            recreateLightingSurfaceIfNeeded(input);
+            recreateLightingSurfaceIfNeeded(input,sceneDepth);
             boolean unityOnly = !drawCompositor;
-            final long framePts = input.frameMs;
+            // In frame-synced 3D the decoder can be several frames ahead of
+            // the display. Sample the same Y/UV slot that just reached EGL,
+            // including its timestamps. Full RGB depth input stays live.
+            HeldFrames.Slot displayed = picoMode && (scene || (!unityOnly && !unityRgbHighRes)) && !spherical
+                && flatHeldSlot != null && flatHeldSlot.yTex != 0 && flatHeldSlot.uvTex != 0 ? flatHeldSlot : null;
+            final long framePts = displayed != null ? displayed.mediaMs : input.frameMs;
+            final long frameSeq = displayed != null ? displayed.seq : input.frameSeq;
             Runnable onPublished = unityOnly
                 ? () -> {
+                    if (panoramaVersion != picoPanoramaVersion || !input.live) return;
+                    if (panoramaVersion == 0 && picoMode && scene == picoSceneVideo)
+                        gl.removeCallbacks(retryScene);
+                    final boolean commit = picoMode ? acknowledgePicoSwitch(input) : switched;
                     lastPresentNs = System.nanoTime();
-                    events.presentedUnityRgb(input, framePts, switched);
+                    if (panoramaVersion != 0) {
+                        gl.removeCallbacks(retryPanorama);
+                        events.presented(input, true, framePts, commit);
+                    } else events.presentedUnityRgb(input, framePts, commit);
                 }
                 : null;
             if (lighting != null && light != EGL_NO_SURFACE &&
-                lighting.begin(input, input.frameSeq, framePts, outputGeneration, unityRgbHighRes, unityOnly, switched, onPublished)) {
+                lighting.begin(input, frameSeq, framePts, outputGeneration,
+                    unityRgbHighRes || (picoMeshOutput && !spherical && input.layout == 0), unityOnly,
+                    picoMode && unityOnly, panoramaVersion, picoFlatSwapNs,
+                    scene ? (sceneDepth ? 1 : input.layout) : -1, onPublished)) {
+                boolean swapped = false;
                 try {
-                    int outMode = spherical ? 3 : (unityRgbHighRes ? 4 : 2);
-                    draw(input, light, lighting.width, lighting.height, outMode, false, null);
+                    int outMode = sceneDepth ? 0 : spherical ? 3 : (unityRgbHighRes && !picoMeshOutput && !scene ? 4 : 2);
+                    draw(input, light, lighting.width, lighting.height, outMode, false, displayed, false);
+                    // Sample the display AHB before swap, never the secondary ambient-light export.
+                    if (frameListener != null && picoMode && unityOnly)
+                        frameListener.onFrame(input, lighting.width, lighting.height, switched, true);
+                    if (scene) lighting.beforeSceneSwap(System.nanoTime());
+                    long swapStartNs = System.nanoTime();
                     check(eglSwapBuffers(display, light), "lighting swap");
+                    swapped = true;
+                    if (picoFlatSwapNs != 0L) input.picoLightSeq = frameSeq;
+                    if (picoMode && unityOnly && switched) {
+                        pendingPicoSwitch = input;
+                        retryPicoSwitch(input, 20);
+                    }
                     lastLightingExportNs = System.nanoTime();
+                    if (scene && syncActive && depthPipeline != null && depthPipeline.isActiveOrExiting()) {
+                        depthPipeline.recordFlatSwap(lastLightingExportNs,lastFlatSwapNs,
+                            displayed == null ? -1L : displayed.displayAtNs);
+                        lastFlatSwapNs = lastLightingExportNs;
+                    }
+                    if ((panoramaVersion != 0 || picoMeshOutput || scene) && unityOnly)
+                        input.recordSwap(scene ? -1 : 0, input.layout == 0 && !sceneDepth ? 1 : 2, lighting.width,
+                            lighting.height, spherical, lastLightingExportNs, lastLightingExportNs - swapStartNs, frameSeq);
                     unitySwapped = true;
                 } catch (RuntimeException e) {
-                    lighting.cancelDraw();
+                    if (!swapped) lighting.cancelDraw();
+                    if (picoMode && unityOnly && reducePicoRgb(input, lighting.width, lighting.height, e.toString()))
+                        return present(input, switched, updateLighting);
                     throw e;
                 }
             }
@@ -1026,31 +1406,35 @@ final class VideoOutput {
         return drawCompositor || unitySwapped;
     }
     private boolean canUseFlatMonoHalf(int output, Input input, boolean useHeld) {
-        return output == 0 && flatMonoHalfAllowed && input != null && input.layout == 0
+        return !picoMode && output == 0 && flatMonoHalfAllowed && input != null && input.layout == 0
             && !useHeld && (depthPipeline == null || !depthPipeline.isActiveOrExiting())
             && pulsePhase == 0 && !unfolding && foldingStart == 0 && transitionNs == 0;
     }
-    private boolean draw(Input input,EGLSurface target,int w,int h,int output,boolean switched,HeldFrames.Slot heldSlot) {
+    private boolean draw(Input input,EGLSurface target,int w,int h,int output,boolean switched,HeldFrames.Slot heldSlot,boolean sharedMono) {
         if (output == 0 && pulsePhase != 0) {
             sampleSyncPulseValues(System.nanoTime());
         }
-        boolean useHeld = output == 0 && syncActive && heldSlot != null && heldSlot.yTex != 0 && heldSlot.uvTex != 0;
-        if (useHeld && input.layout == 0 && projection == 0 && depthPipeline != null && depthPipeline.isRenderingActive()) {
+        boolean useHeld = (output == 0 || (picoMode && output == 2)) && syncActive &&
+            heldSlot != null && heldSlot.yTex != 0 && heldSlot.uvTex != 0;
+        if (output == 0 && useHeld && input.layout == 0 && projection == 0 && depthPipeline != null && depthPipeline.isRenderingActive()) {
             current(target);
+            boolean sceneDepth = picoMode && target == light;
+            if (picoMode) glBindFramebuffer(GL_FRAMEBUFFER, 0);
             float aspect = screenAspect > 0 ? screenAspect : input.aspect();
             depthPipeline.drawForwardMeshStereo(
-                w, h, hasDepthBuffer,
+                w, h, hasDepthBuffer, sceneDepth,
                 heldSlot.yTex, heldSlot.uvTex,
                 1f / Math.max(1, input.width), 1f / Math.max(1, input.height),
-                aspect, corner, feather, crop,
-                immersive, slider, relightBlend, outwardPad, blur, syncPulse, syncWave
+                aspect, sceneDepth ? 0f : corner, sceneDepth ? 0f : feather, crop,
+                immersive, slider, relightBlend, outwardPad, roomTransmission, blur, syncPulse, syncWave
             );
             return false;
         }
         boolean useMonoHalf = canUseFlatMonoHalf(output, input, useHeld) && w >= 4;
         int drawW = useMonoHalf ? (w / 2) : w;
-        current(target); glViewport(0,0,drawW,h); glUseProgram(program);
-        glUniform1f(hdrLocation, useHeld ? 0f : input.hdrTransfer);
+        current(target);
+        if (picoMode) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0,0,drawW,h); glUseProgram(program);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,input.texture);
         glVertexAttribPointer(position,2,GL_FLOAT,false,0,quad); glEnableVertexAttribArray(position);
         glUniform1i(uniform[0],0);
@@ -1062,7 +1446,7 @@ final class VideoOutput {
         float t=transitionNs>0 ? Math.min(1f,(float)(System.nanoTime()-transitionStart)/transitionNs) : 1f;
         float flatten=foldingStart!=0 && input==active ? Math.min(1f,(float)(System.nanoTime()-foldingStart)/Math.max(1L,requestedTransitionNs)) : unfolding ? 1f-t : 0f;
         glUniform1f(uniform[8],1f); if (t>=1f) { transitionNs=0; unfolding=false; }
-        glUniform1f(uniform[14],Math.max(nativeEyeFlatten,output==0 ? flatten : 0f)); glUniform2f(uniform[15],0f,0f);
+        glUniform1f(uniform[14],picoPanoramaVersion != 0 ? 0f : Math.max(nativeEyeFlatten,output==0 ? flatten : 0f)); glUniform2f(uniform[15],0f,0f);
         glUniform1f(uniform[9],output); glUniform1f(uniform[10],immersive); glUniform1f(uniform[11],slider);
         glUniform1f(uniform[12],projection); glUniform1f(uniform[13],120); glUniform1f(uniform[16],panoDisparity); glUniform1f(uniform[17],panoZoom); glUniform1f(uniform[18],relightBlend); glUniform1f(blurLocation,blur);
         if (uniform[19] >= 0 && depthPipeline != null) {
@@ -1095,7 +1479,16 @@ final class VideoOutput {
         if (uniform[29] >= 0) glUniform1f(uniform[29], output == 0 ? syncPulse : 0f);
         if (uniform[30] >= 0) glUniform1f(uniform[30], output == 0 ? syncWave : 0f);
         if (uniform[31] >= 0) glUniform1f(uniform[31], output == 0 ? outwardPad : 0f);
-        if (uniform[32] >= 0 || uniform[33] >= 0) {
+        if (uniform[32] >= 0) glUniform1f(uniform[32], sharedMono ? 1f : 0f);
+        if (uniform[33] >= 0) glUniform1f(uniform[33], picoMode && output == 1 && projection == 2 ? 1f : 0f);
+        if (uniform[34] >= 0) glUniform1f(uniform[34], roomTransmission);
+        if (uniform[35] >= 0) {
+            boolean shrinkLight = picoMode && output == 2 && !picoMeshOutput && !picoSceneVideo && !unityRgbHighRes
+                && (input.width >= 1.5f*w || input.height >= 1.5f*h);
+            glUniform2f(uniform[35], shrinkLight ? 1f/w : 0f, shrinkLight ? 1f/h : 0f);
+        }
+        glUniform1f(hdrLocation, input.hdrTransfer);
+        if (alphaALocation >= 0 || alphaBLocation >= 0) {
             float imm = Math.max(0f, Math.min(1f, immersive));
             float sl = Math.max(0f, Math.min(1f, slider));
             float rel = Math.max(0f, Math.min(1f, relightBlend));
@@ -1108,10 +1501,10 @@ final class VideoOutput {
             float alphaSep = -2f * alphaQ / (alphaK * (1f - alphaQ));
             float alphaF0 = 0.26f + (0.34f - 0.26f) * imm;
             float alphaKRel = (18f + ((6f + 6f * (1f - sl)) - 18f) * imm) * invH;
-            if (uniform[32] >= 0) glUniform4f(uniform[32], alphaK, alphaQ, alphaFeather, alphaSep);
-            if (uniform[33] >= 0) glUniform4f(uniform[33], alphaInnerRatio, alphaF0, alphaKRel, rel);
+            if (alphaALocation >= 0) glUniform4f(alphaALocation, alphaK, alphaQ, alphaFeather, alphaSep);
+            if (alphaBLocation >= 0) glUniform4f(alphaBLocation, alphaInnerRatio, alphaF0, alphaKRel, rel);
         }
-        if (uniform[34] >= 0) glUniform1f(uniform[34], useMonoHalf ? 1f : 0f);
+        if (monoHalfLocation >= 0) glUniform1f(monoHalfLocation, useMonoHalf ? 1f : 0f);
         glActiveTexture(GL_TEXTURE0);
         glDrawArrays(GL_TRIANGLE_STRIP,0,4);
         if (useMonoHalf && drawW < w) {
@@ -1132,8 +1525,10 @@ final class VideoOutput {
     void close(Input input) {
         gl.post(() -> {
             if (candidate==input) candidate=null;
+            if (pendingPicoSwitch == input) pendingPicoSwitch = null;
             if (active==input) {
                 active=null;
+                gl.removeCallbacks(retryScene);
                 if (geometryDrawScheduled) { gl.removeCallbacks(geometryRedraw); geometryDrawScheduled = false; }
                 cancelIdle3DRelease();
                 if (syncActive || pulsePhase != 0 || (held != null && held.count > 0)) exitSyncImmediate(true);
@@ -1148,6 +1543,9 @@ final class VideoOutput {
     }
     void dispose() {
         gl.post(() -> {
+            pendingPicoSwitch = null;
+            gl.removeCallbacks(retryPanorama);
+            picoPanoramaVersion = 0;
             if (geometryDrawScheduled) { gl.removeCallbacks(geometryRedraw); geometryDrawScheduled = false; }
             if (depthPumpScheduled) { gl.removeCallbacks(depthPump); depthPumpScheduled = false; depthPumpDueNs = 0L; }
             gl.removeCallbacks(depthWakeupTask);
@@ -1160,7 +1558,7 @@ final class VideoOutput {
                 exitSyncImmediate(true);
                 if (held != null) { held.releasePrograms(); held = null; }
                 if (depthPipeline!=null) { depthPipeline.dispose(); depthPipeline=null; }
-                dropWindow(flat); dropWindow(pano); dropWindow(light);
+                releaseWindow(0); releaseWindow(1); dropWindow(light);
                 if (lighting!=null) lighting.close();
                 if (program!=0) glDeleteProgram(program);
                 eglMakeCurrent(display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
@@ -1307,7 +1705,7 @@ final class VideoOutput {
                         double obsHz = avgMs > 0.01 ? (1000.0 / avgMs) : 0.0;
                         Log.i("VideoOutput", String.format(java.util.Locale.US,
                             "Sync VSync timing: displayRefreshHz=%.2f vsyncPeriodMs=%.2f observedChoreoMs=%.2f (%.2f Hz) syncDelayMs=%d phaseOffsetMs=%d",
-                            displayRefreshHz, vsyncPeriodNs / 1_000_000.0, avgMs, obsHz, syncDelayMs, VSYNC_GPU_PHASE_OFFSET_MS));
+                            displayRefreshHz, vsyncPeriodNs / 1_000_000.0, avgMs, obsHz, syncDelayMs, picoMode ? 0L : VSYNC_GPU_PHASE_OFFSET_MS));
                         vsyncRateLogged = true;
                     }
                 }
@@ -1320,12 +1718,24 @@ final class VideoOutput {
         }
         // Shift 5120x2160 stereo mesh submission +3ms past VSync start so Adreno GPU completion
         // avoids Unity's VSync+0ms eye-buffer burst and clears OVR::TimeWarp's 50/50 deadline edge.
+        long delayMs = VSYNC_GPU_PHASE_OFFSET_MS;
+        if (picoMode) {
+            delayMs = picoSceneVideo && !panoMode && picoPanoramaVersion == 0 && lighting != null
+                ? lighting.sceneDelayMs(active, outputGeneration, refNs + vsyncPeriodNs / 2L - System.nanoTime())
+                : 0L;
+            if (delayMs == 0L) {
+                onPresentHeld(refNs);
+                return;
+            }
+        }
+        // Keep the original cutoff for A/V sync. The existing phased callback
+        // is cancelled on pause, seek, generation reset and disposal.
         pendingVsyncRefNs = refNs;
         if (heldPhaseDelayed) {
             gl.removeCallbacks(presentHeldPhased);
         }
         heldPhaseDelayed = true;
-        gl.postDelayed(presentHeldPhased, VSYNC_GPU_PHASE_OFFSET_MS);
+        gl.postDelayed(presentHeldPhased, delayMs);
     }
 
     private void onPresentHeld(long refNs) {
@@ -1430,7 +1840,7 @@ final class VideoOutput {
             if (held == null) held = new HeldFrames();
             held.ensure(active.width, active.height);
             syncActive = true;
-            SpatialAudio.setSyncDelayMs(syncDelayMs + (choreographer != null ? (int) VSYNC_GPU_PHASE_OFFSET_MS : 0));
+            SpatialAudio.setSyncDelayMs(syncDelayMs + (!picoMode && choreographer != null ? (int) VSYNC_GPU_PHASE_OFFSET_MS : 0));
             displayedSlot = held.snapshotFromOes(active);
             lastArrivedMs = active.frameMs;
             syncPresentedCount = 0L;
@@ -1585,10 +1995,9 @@ final class VideoOutput {
             "uniform samplerExternalOES uOesTex;\n" +
             "uniform mat4 uTransform;\n" +
             "varying vec2 vUv;\n" +
-            "// COLOR_TRANSFER\n" +
             "void main() {\n" +
             "    vec2 oesUv = (uTransform * vec4(vUv.x, 1.0 - vUv.y, 0.0, 1.0)).xy;\n" +
-            "    vec3 rgb = toSdr(texture2D(uOesTex, oesUv).rgb);\n" +
+            "    vec3 rgb = texture2D(uOesTex, oesUv).rgb;\n" +
             "    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n" +
             "    gl_FragColor = vec4(y, 0.0, 0.0, 1.0);\n" +
             "}\n";
@@ -1598,12 +2007,11 @@ final class VideoOutput {
             "uniform samplerExternalOES uOesTex;\n" +
             "uniform mat4 uTransform;\n" +
             "varying vec2 vUv;\n" +
-            "// COLOR_TRANSFER\n" +
             "void main() {\n" +
             "    // Half-res UV texel centers sit exactly between 2x2 source pixels; hardware GL_LINEAR\n" +
             "    // averages all 4 source texels in 1 tap (4x fewer OES fetches, mathematically identical).\n" +
             "    vec2 oesUv = (uTransform * vec4(vUv.x, 1.0 - vUv.y, 0.0, 1.0)).xy;\n" +
-            "    vec3 rgb = toSdr(texture2D(uOesTex, oesUv).rgb);\n" +
+            "    vec3 rgb = texture2D(uOesTex, oesUv).rgb;\n" +
             "    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n" +
             "    float cb = (rgb.b - y) * (1.0 / 1.8556) + 0.5;\n" +
             "    float cr = (rgb.r - y) * (1.0 / 1.5748) + 0.5;\n" +
@@ -1622,19 +2030,24 @@ final class VideoOutput {
         Slot[] slots = new Slot[0];
         int count;
         int width, height, uvWidth, uvHeight;
-        private int copyYProg, copyYPos, copyYOes, copyYTransform, copyYHdr;
-        private int copyUvProg, copyUvPos, copyUvOes, copyUvTransform, copyUvHdr;
+        private int copyYHdr, copyUvHdr;
+        private String colorCopy(String shader) {
+            return shader.replace("void main()", hdrSource + "void main()")
+                    .replace("texture2D(uOesTex, oesUv).rgb", "toSdr(texture2D(uOesTex, oesUv).rgb)");
+        }
+        private int copyYProg, copyYPos, copyYOes, copyYTransform;
+        private int copyUvProg, copyUvPos, copyUvOes, copyUvTransform;
         private final int[] lookupPair = new int[2];
 
         private void ensurePrograms() {
             if (copyYProg != 0 && copyUvProg != 0) return;
-            copyYProg = link(HELD_QUAD_VS, COPY_Y_FS.replace("// COLOR_TRANSFER", hdrSource));
+            copyYProg = link(HELD_QUAD_VS, colorCopy(COPY_Y_FS));
             copyYHdr = glGetUniformLocation(copyYProg, "uHdrTransfer");
             copyYPos = glGetAttribLocation(copyYProg, "aPosition");
             copyYOes = glGetUniformLocation(copyYProg, "uOesTex");
             copyYTransform = glGetUniformLocation(copyYProg, "uTransform");
 
-            copyUvProg = link(HELD_QUAD_VS, COPY_UV_FS.replace("// COLOR_TRANSFER", hdrSource));
+            copyUvProg = link(HELD_QUAD_VS, colorCopy(COPY_UV_FS));
             copyUvHdr = glGetUniformLocation(copyUvProg, "uHdrTransfer");
             copyUvPos = glGetAttribLocation(copyUvProg, "aPosition");
             copyUvOes = glGetUniformLocation(copyUvProg, "uOesTex");
@@ -1674,7 +2087,9 @@ final class VideoOutput {
             int uvW = (w + 1) / 2;
             int uvH = (h + 1) / 2;
             long frameBytes = (long) w * h + 2L * uvW * uvH;
-            int n = (int) Math.min(MAX_SLOTS, MAX_BYTES / Math.max(1L, frameBytes));
+            // A full 7680x4320 Y+UV frame occupies ~47.5 MiB. Allow all 14 slots on Space Pro.
+            long budget = picoMode ? 704L * 1024L * 1024L : MAX_BYTES;
+            int n = (int) Math.min(MAX_SLOTS, budget / Math.max(1L, frameBytes));
             if (n < MIN_SLOTS) {
                 throw new IllegalStateException("video too large for frame sync: " + w + "x" + h);
             }
@@ -1752,24 +2167,24 @@ final class VideoOutput {
             glBindFramebuffer(GL_FRAMEBUFFER, s.yFbo);
             glViewport(0, 0, width, height);
             glUseProgram(copyYProg);
-            glUniform1f(copyYHdr, input.hdrTransfer);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, input.texture);
             glVertexAttribPointer(copyYPos, 2, GL_FLOAT, false, 0, quad);
             glEnableVertexAttribArray(copyYPos);
             glUniform1i(copyYOes, 0);
+            glUniform1f(copyYHdr, input.hdrTransfer);
             glUniformMatrix4fv(copyYTransform, 1, false, input.matrix, 0);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
             glBindFramebuffer(GL_FRAMEBUFFER, s.uvFbo);
             glViewport(0, 0, uvWidth, uvHeight);
             glUseProgram(copyUvProg);
-            glUniform1f(copyUvHdr, input.hdrTransfer);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, input.texture);
             glVertexAttribPointer(copyUvPos, 2, GL_FLOAT, false, 0, quad);
             glEnableVertexAttribArray(copyUvPos);
             glUniform1i(copyUvOes, 0);
+            glUniform1f(copyUvHdr, input.hdrTransfer);
             glUniformMatrix4fv(copyUvTransform, 1, false, input.matrix, 0);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 

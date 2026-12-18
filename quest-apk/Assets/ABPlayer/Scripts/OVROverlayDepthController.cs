@@ -20,7 +20,9 @@ namespace ABPlayer
         private int previousDepth;
         private OVROverlay.OverlayType previousType;
         private PlayerOverlayCanvas playerCanvas;
+#if !ABPLAYER_PICO
         private OVROverlayCanvas sdkCanvas;
+#endif
         private SharedOVROverlayCanvas single;
         private PlayerOverlayCanvas appliedCanvas;
         private SharedOVROverlayCanvas appliedShared;
@@ -29,7 +31,9 @@ namespace ABPlayer
         {
             enabledFrame = Time.frameCount;
             playerCanvas = GetComponent<PlayerOverlayCanvas>();
+#if !ABPLAYER_PICO
             sdkCanvas = GetComponent<OVROverlayCanvas>();
+#endif
             single = GetComponent<SharedOVROverlayCanvas>();
             // Apply composition depth immediately for managed PlayerOverlayCanvas / SharedOVROverlayCanvas
             // so Pano UI never flashes at depth 0 or recreates its native swapchain on frame 2.
@@ -77,7 +81,11 @@ namespace ABPlayer
             {
                 if (ApplyManagedComposition()) return;
                 if (Time.frameCount - enabledFrame < Mathf.Max(0, delayFrames)) return;
+#if ABPLAYER_PICO
+                target = GetComponentInChildren<OVROverlay>(true);
+#else
                 target = sdkCanvas != null ? sdkCanvas.Overlay : GetComponentInChildren<OVROverlay>(true);
+#endif
             }
             else if (Time.frameCount - enabledFrame < Mathf.Max(0, delayFrames)) return;
             if (applied != target || appliedCanvas != null || appliedShared != null)

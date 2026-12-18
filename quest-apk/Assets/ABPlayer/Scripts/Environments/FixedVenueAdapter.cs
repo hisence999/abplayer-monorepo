@@ -42,7 +42,6 @@ namespace ABPlayer
         internal bool SwitchingSeats { get; set; }
         internal float SteadyExposure { get; private set; }
         public static bool IsSeated => Current && Current.seated;
-        internal static bool IsConcertSeat => IsSeated && Current.concert;
         internal static float ActiveScreenScale => IsSeated ? Current.screenScale : 1f;
         internal static bool ProtectUI => Current && !Current.paused && Current.isActiveAndEnabled;
         public static Transform Screen => IsSeated ? Current.panel.transform : null;
@@ -66,6 +65,7 @@ namespace ABPlayer
         bool seated, seatedPhoto, paused, feed, photo, wasHidden, studio, concert, camp, skyline;
         float cinemaProgress, skyTime;
         bool skylineStarted;
+        internal static bool IsConcertSeat => IsSeated && Current.concert;
         static readonly int House = Shader.PropertyToID("_House");
         internal bool Screening { get; private set; }
         internal float HouseLight { get; private set; } = 1;

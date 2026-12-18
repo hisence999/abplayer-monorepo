@@ -1,3 +1,4 @@
+#if ABPLAYER_PICO || UNITY_EDITOR
 using UnityEngine;
 
 namespace ABPlayer
@@ -33,3 +34,4 @@ namespace ABPlayer
         }
     }
 }
+#endif

@@ -198,6 +198,9 @@ namespace ABPlayer
             if (backButton != null)
                 backButton.onClick.AddListener(() =>
                 {
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                    Debug.Log("[PicoVideo] panorama back clicked");
+#endif
                     var top = ResolveTopBar();
                     if (top && top.CloseAdjustment()) return;
                     var vm = ABPlayer.PlayerApp.GetViewModel();
@@ -596,8 +599,16 @@ namespace ABPlayer
                 return;
             }
             var common = ABPlayer.Interaction.CommonData.Instance;
+#if ABPLAYER_PICO
+            // Ignore a grip still held across focus loss or controller relock.
+            var detector = common ? common.inputDetector : null;
+            bool ready = detector && !detector.IsSuspended && OVRManager.hasInputFocus;
+            bool leftHeld = ready && detector.leftSelector && detector.leftSelector.Active && IsLeftGripHeld(common);
+            bool rightHeld = ready && detector.rightSelector && detector.rightSelector.Active && IsRightGripHeld(common);
+#else
             bool leftHeld = IsLeftGripHeld(common);
             bool rightHeld = IsRightGripHeld(common);
+#endif
             if (activeGripHand == 1 && !leftHeld) activeGripHand = 0;
             else if (activeGripHand == 2 && !rightHeld) activeGripHand = 0;
 
@@ -1052,6 +1063,15 @@ namespace ABPlayer
                 float target = visible ? 1f : 0f;
                 if (group) group.alpha = Mathf.Lerp(from, target, t);
                 if (grabBarCanvasGroup) grabBarCanvasGroup.alpha = Mathf.Lerp(grabFrom, target, t);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                if (t >= 1f && visible && playButton && backButton && videoProgressSlider)
+                {
+                    var camera = Camera.main;
+                    bool Included(Selectable item) => camera && (camera.cullingMask & (1 << item.gameObject.layer)) != 0 &&
+                        item.isActiveAndEnabled && item.IsInteractable();
+                    Debug.Log($"[PicoVideo] panorama controls play={Included(playButton)} back={Included(backButton)} seek={Included(videoProgressSlider)}");
+                }
+#endif
                 if (t >= 1f && !visible && panoGrabBarRoot) panoGrabBarRoot.SetActive(false);
             });
         }
@@ -1112,6 +1132,9 @@ namespace ABPlayer
 
         public void OnPlayButtonClick()
         {
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            Debug.Log("[PicoVideo] panorama play/pause clicked");
+#endif
             var vpm = _playerManager ? _playerManager : ABPlayer.PlayerApp.GetVideoPlayerManager();
             if (vpm != null) vpm.TogglePlayPause();
         }

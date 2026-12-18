@@ -3,6 +3,7 @@ using System;
 using System.Collections;
 using System.Linq;
 using UnityEngine;
+using Projection = ABPlayer.MyVulkanSurfacePlugin.VideoProjection;
 
 namespace ABPlayer
 {
@@ -14,6 +15,10 @@ namespace ABPlayer
         {
             foreach (string id in new[] { "heat", "flat", "switch", "pc", "native", "sphere", "grid", "2x", "loss", "settings" })
                 RegisterExternalPreset("wave3-" + id, (host, home, player) => host.Wave3(home, player));
+#if ABPLAYER_PICO && UNITY_ANDROID && DEVELOPMENT_BUILD
+            foreach (string id in new[] { "grid", "loss", "settings", "switch", "stereo", "pc" })
+                RegisterExternalPreset("wave3-pico-" + id, (host, home, player) => host.Wave3(home, player));
+#endif
         }
 
         IEnumerator Wave3(CatalogHomeView home, MyVulkanSurfacePlugin player)
@@ -105,12 +110,192 @@ namespace ABPlayer
                 controls.ShowChrome(visible, 0);
                 yield return Until("cue", () => Frame() && player.PositionMs >= 3000, 12);
             }
+#if ABPLAYER_PICO && UNITY_ANDROID && DEVELOPMENT_BUILD
+            // Emulator windows measure frame delivery and continuity, never hardware FPS or thermal limits.
+            IEnumerator PicoWindow(string id, bool depth = false)
+            {
+                yield return Until("ready-" + id, () => Frame() && player.IsPlaying.Value &&
+                    player.NativeBuffersThisSelection > 0 && (!depth || Depth()), 20);
+                int generation = manager.DecoderGeneration, frame = Time.frameCount;
+                string session = player.currentTrackedPlaySessionId, track = player.CurrentTrackId;
+                int buffers = player.NativeBuffersThisSelection;
+                long position = player.PositionMs;
+                double start = Now();
+                stage = "frames-" + id;
+                do
+                {
+                    yield return null;
+                    Require(player.PlaybackError == null && player.HasFrame && (!depth || player.OnDevice3DActive) &&
+                        manager.DecoderGeneration == generation && player.CurrentTrackId == track &&
+                        player.currentTrackedPlaySessionId == session, id + " lost decoder/frame continuity");
+                    Require(Now() - start < 15, id + " decoder did not advance");
+                } while (Time.frameCount - frame < 4 || player.NativeBuffersThisSelection - buffers < 3 ||
+                         player.PositionMs - position < 500);
+                var tex = player.VideoTexture;
+                Require(tex && player.IsPlaying.Value && Frame(), id + " missing output");
+                Record("frames-" + id, new { frames = Time.frameCount - frame, dt = Now() - start,
+                    buffers = player.NativeBuffersThisSelection - buffers, advanced = player.PositionMs - position,
+                    generation, player.OnDevice3DActive, player.StereoLayout, tex.width, tex.height,
+                    projection = player.Projection.ToString(), mode = manager.CurrentDisplayMode.ToString() });
+            }
+            IEnumerator PicoFunctional()
+            {
+                Require(home.Network.Connections.IsPreview && home.Network.spatialOrigin == FixtureOrigin &&
+                    FixtureOrigin == "http://127.0.0.1:18791", "private playback fixture required");
+                yield return Until("pico-wave3-catalog", () => repo.Jobs.Count() == 120, 20);
+                if (preset is "wave3-pico-grid" or "wave3-pico-loss")
+                {
+                    home.Navigate("local");
+                    yield return Until("pico-wave3-library", () => home.IsAvmGrid && home.Grid.totalCount == 72 &&
+                        home.VisibleCards.Any(c => c.Media?.MovieId > 0 && c.Cover.texture && c.Cover.texture.width == 480), 20);
+                    if (preset == "wave3-pico-grid")
+                    {
+                        var cards = home.VisibleCards.Select(c => c.Media?.MovieId).ToArray();
+                        float offset = home.Offset;
+                        for (int i = 0; i < 35; ++i)
+                        {
+                            home.Grid.ScrollByDelta(Vector2.up * 52f);
+                            yield return null;
+                        }
+                        yield return Until("grid-recycled", () => home.VisibleCards.Any(c => c.Media?.MovieId > 0 &&
+                            !cards.Contains(c.Media.MovieId)), 10);
+                        Record("pico-grid", new { before = offset, after = home.Offset, total = home.Grid.totalCount });
+                        home.Navigate("tasks");
+                        string[] Rows() => home.MainRoot.GetComponentsInChildren<Transform>(false)
+                            .Where(t => t.parent && t.parent.name == "Tasks content" && t.name.StartsWith("Task ", StringComparison.Ordinal))
+                            .Select(t => t.name).ToArray();
+                        yield return Until("visible-tasks", () => home.InTasks && Rows().Length > 0);
+                        var before = Rows();
+                        for (int i = 0; i < 35; ++i)
+                        {
+                            home.ScrollTasksBy(52f);
+                            yield return null;
+                        }
+                        var after = Rows();
+                        Require(after.Except(before).Any() && after.Length < 120, "task rows not recycled");
+                        Record("pico-tasks", new { total = repo.Jobs.Count(), visible = after.Length, changed = after.Except(before).Count() });
+                        yield break;
+                    }
+                    home.Open(home.VisibleCards.First(c => c.Media?.MovieId > 0).Media);
+                    yield return Until("drawer", () => home.Drawer.IsOpen);
+                    yield return Frames(20);
+                    yield return ChangeFault(home.Network.spatialOrigin, "spatial-offline");
+                    for (int i = 0; i < 4; i++)
+                    {
+                        bool recover = i == 3;
+                        if (recover) yield return ChangeFault(home.Network.spatialOrigin, "spatial-online");
+                        using var health = UnityEngine.Networking.UnityWebRequest.Get(home.Network.avmOrigin + "/api/health");
+                        var request = health.SendWebRequest();
+                        yield return Until("pico-library-health", () => request.isDone, 10);
+                        Require(health.responseCode == (recover ? 200 : 503), "unexpected health response");
+                        repo.ReportAvmRequestResult(recover, health.responseCode);
+                        var state = repo.Capabilities.AvmStatus;
+                        Require(home.Drawer.IsOpen && home.Source == "local", "library/drawer replaced during outage");
+                        Require(recover ? state == ServiceAvailability.Online :
+                            i == 0 ? state != ServiceAvailability.Offline : i != 2 || state == ServiceAvailability.Offline,
+                            "unexpected availability at probe " + i);
+                        Record(recover ? "pico-recovered" : "pico-outage-" + i,
+                            new { state = state.ToString(), home.Source, drawer = home.Drawer.IsOpen });
+                    }
+                    home.Drawer.Close();
+                    yield return Until("service-recovered", () => repo.Capabilities.CanUseRtx3D, 20);
+                    yield return Open(Clip("loss"));
+                    yield return PicoWindow("before-seek");
+                    string track = player.CurrentTrackId;
+                    manager.Pause();
+                    yield return Until("paused", () => !player.IsPlaying.Value);
+                    player.SeekToPosition(.55f);
+                    yield return Until("paused-seek", () => !player.IsPlaying.Value && player.PositionMs >= 10000 &&
+                        player.PositionMs <= 12000 && !player.resumeTransitionActive, 15);
+                    manager.Play();
+                    yield return PicoWindow("after-seek");
+                    Require(track == player.CurrentTrackId, "seek unexpectedly replaced the decoder");
+                    yield break;
+                }
+                if (preset is "wave3-pico-stereo" or "wave3-pico-pc")
+                {
+                    PlayerPrefs.SetInt(key, 1);
+                    int requests = manager.DepthRequests;
+                    if (preset == "wave3-pico-pc")
+                    {
+                        foreach (var id in new[] { "pc2", "pc4" })
+                        {
+                            var item = repo.FindJob(id);
+                            Require(item?.Full == true, "missing complete PICO stereo fixture");
+                            yield return Open(item.Media, item);
+                            yield return PicoWindow(id);
+                            Require(manager.CurrentDisplayMode == PlaybackDisplayMode.PcRtx3D && player.StereoLayout == 1 &&
+                                player.FlatVideoVisible && player.VideoTexture.width == (id == "pc2" ? 1920 : 3840), "PC stereo output");
+                        }
+                    }
+                    else
+                    {
+                        foreach (var id in new[] { "sbs", "tb", "vr180", "vr360" })
+                        {
+                            bool sphere = id.StartsWith("vr", StringComparison.Ordinal);
+                            yield return Open(Clip(id, id == "tb" ? "tb" : "sbs",
+                                !sphere ? "flat" : id == "vr180" ? "VR180" : "360"));
+                            yield return Until("surface-" + id, () => sphere ? player.PanoSurfaceVisible : player.FlatVideoVisible, 15);
+                            yield return PicoWindow(id);
+                            Require(player.IsPanoMode.Value == sphere && player.StereoLayout == (id == "tb" ? 2 : 1) &&
+                                player.NativeEyeFlatten == 0 && (!sphere || player.Projection ==
+                                (id == "vr180" ? Projection.Equirect180 : Projection.Equirect360)), "stereo projection changed");
+                        }
+                    }
+                    Require(!player.OnDevice3DActive && manager.DepthRequests == requests, "unexpected depth on stereo input");
+                    yield break;
+                }
+                yield return Open(Clip("flat"));
+                controls.ShowChrome(false, 0);
+                yield return PicoWindow("flat");
+                Require(!controls.ChromeVisible && !player.OnDevice3DActive && player.FlatVideoVisible, "flat mode changed");
+                controls.ShowChrome(true, 0);
+                yield return PicoWindow("chrome");
+                Require(controls.ChromeVisible, "controls disappeared");
+                manager.Pause();
+                Require(manager.SetOnDevice3DEnabled(true), "depth request rejected");
+                yield return Until("pico-depth-first", Depth, 35);
+                manager.Play();
+                yield return PicoWindow("depth", true);
+                if (preset == "wave3-pico-switch")
+                {
+                    int initial = manager.DepthRequests;
+                    for (int i = 0; i < 5; ++i)
+                    {
+                        home.Play(Clip("switch" + i));
+                        yield return new WaitForSecondsRealtime(.1f);
+                    }
+                    yield return Until("pico-last-selection", () => Depth() && manager.CurrentPlayingFeed?.title == "switch4", 30);
+                    yield return PicoWindow("switch4", true);
+                    Require(manager.CurrentPlayingFeed?.title == "switch4" && manager.DepthRequests > initial,
+                        "stale request replaced last selection");
+                    Record("pico-switch", new { clicks = 5, requests = manager.DepthRequests - initial });
+                    yield break;
+                }
+                int previousGeneration = manager.DecoderGeneration;
+                var panel = Find<SettingsPanelView>();
+                vm.SwitchToSettingsView();
+                yield return Until("settings-open", () => panel && panel.versionCode && panel.versionCode.gameObject.activeInHierarchy);
+                yield return PicoWindow("settings", true);
+                vm.NavigateBack();
+                yield return Until("settings-return", () => vm.CurrentView.Value.IsFeedStream && player.FlatVideoVisible);
+                yield return PicoWindow("return", true);
+                Require(manager.DecoderGeneration == previousGeneration, "settings recreated decoder");
+            }
+#endif
             try
             {
                 PlayerPrefs.SetInt(key, 0);
                 yield return Until("services", () => repo.Capabilities.CanUseRtx3D, 18);
                 yield return Frames(45);
                 Center();
+#if ABPLAYER_PICO && UNITY_ANDROID && DEVELOPMENT_BUILD
+                if (preset.StartsWith("wave3-pico-", StringComparison.Ordinal))
+                {
+                    yield return PicoFunctional();
+                    yield break;
+                }
+#endif
                 if (preset is "wave3-grid" or "wave3-2x" or "wave3-loss")
                 {
                     home.Navigate("local");

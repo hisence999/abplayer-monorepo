@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,11 +17,12 @@ import (
 	"strings"
 	"time"
 
+	"ab-player-desktop/internal/apk"
 	"ab-player-desktop/internal/config"
 	"ab-player-desktop/internal/embedded"
 )
 
-// Device describes a connected Android ADB target.
+// Device describes an Android ADB target. Only recognized headsets are eligible.
 type Device struct {
 	Serial         string
 	State          string // "device", "unauthorized", "offline"
@@ -78,20 +82,25 @@ func (d Device) IsWireless() bool {
 	return d.Wireless || IsWirelessSerial(d.Serial)
 }
 
-var (
-	modelNormalizer = strings.NewReplacer(" ", "", "_", "", "-", "")
-	questModel      = regexp.MustCompile(`^(meta|oculus)?quest([0-9]+s?|pro)?$`)
-	virtualDevice   = regexp.MustCompile(`(?i)emulator|x86|ranchu|goldfish|cuttlefish|sdk_gphone`)
-)
-
-func (d Device) physicalUSB() bool {
-	return !d.IsWireless() && !strings.HasPrefix(strings.ToLower(d.Serial), "emulator-") &&
-		!virtualDevice.MatchString(d.Product+" "+d.Hardware+" "+d.Model)
+func (d Device) IsPico() bool {
+	if strings.HasPrefix(d.Serial, "emulator-") {
+		return config.AllowedEmulatorSerial(d.Serial) && strings.EqualFold(d.Product, "swan") &&
+			strings.EqualFold(strings.ReplaceAll(d.Model, " ", "_"), "swan_x86_64") &&
+			strings.EqualFold(d.Hardware, "pico_spaceos_emulator_x86_64")
+	}
+	if d.emulatedHardware() || d.questHardware() {
+		return false
+	}
+	model := modelNormalizer.Replace(strings.ToLower(d.Model))
+	return model == "picospacepro" && (d.Brand == "" || strings.EqualFold(d.Brand, "pico")) ||
+		strings.EqualFold(d.Brand, "pico") && d.isSwan()
 }
 
-func (d Device) swan() bool {
-	return strings.EqualFold(d.Product, "swan") && strings.EqualFold(d.Hardware, "swan") &&
-		strings.EqualFold(d.Model, "B3110")
+var modelNormalizer = strings.NewReplacer(" ", "", "_", "", "-", "")
+var questModel = regexp.MustCompile(`^(meta|oculus)?quest([0-9]+s?|pro)?$`)
+
+func (d Device) emulatedHardware() bool {
+	return strings.Contains(strings.ToLower(d.Hardware), "emulator") || strings.Contains(strings.ToLower(d.Model), "x86")
 }
 
 func (d Device) questHardware() bool {
@@ -99,25 +108,13 @@ func (d Device) questHardware() bool {
 		strings.EqualFold(d.Hardware, "eureka") || strings.EqualFold(d.Hardware, "panther")
 }
 
-// IsPico recognizes Space Pro only. The Swan codename alone is also used by the emulator.
-func (d Device) IsPico() bool {
-	if !d.physicalUSB() || d.questHardware() {
-		return false
-	}
-	pico := strings.EqualFold(d.Brand, "pico")
-	return (d.swan() && pico) ||
-		((d.Brand == "" || pico) && modelNormalizer.Replace(strings.ToLower(d.Model)) == "picospacepro")
-}
-
-func (d Device) DisplayModel() string {
-	if d.IsPico() {
-		return "PICO Space Pro"
-	}
-	return d.Model
+func (d Device) isSwan() bool {
+	return strings.EqualFold(d.Product, "swan") && strings.EqualFold(d.Hardware, "swan") &&
+		strings.EqualFold(d.Model, "B3110")
 }
 
 func (d Device) OnlineQuest() bool {
-	if d.State != "device" || d.Serial == "" || !d.physicalUSB() {
+	if d.IsWireless() || strings.HasPrefix(d.Serial, "emulator-") || d.State != "device" || d.Serial == "" || d.emulatedHardware() {
 		return false
 	}
 	model := modelNormalizer.Replace(strings.ToLower(d.Model))
@@ -125,28 +122,18 @@ func (d Device) OnlineQuest() bool {
 		strings.EqualFold(d.Product, "swan") || strings.EqualFold(d.Hardware, "swan") {
 		return false
 	}
-	// Some Android phones also report "panther". Never let a codename
-	// override an explicit non-headset model.
-	return questModel.MatchString(model)
+	return questModel.MatchString(model) || d.questHardware()
 }
 
 func (d Device) OnlineHeadset() bool {
-	return d.State == "device" && d.Serial != "" && (d.IsPico() || d.OnlineQuest())
+	return d.OnlineQuest() || (!d.IsWireless() && d.State == "device" && d.Serial != "" && d.IsPico())
 }
 
-func SelectQuest(devices []Device, serial string) *Device {
-	return selectDevice(devices, serial, Device.OnlineQuest)
-}
-
-// SelectHeadset never substitutes a different headset after a disconnect.
+// Never silently substitute another headset when the chosen one goes offline.
 func SelectHeadset(devices []Device, serial string) *Device {
-	return selectDevice(devices, serial, Device.OnlineHeadset)
-}
-
-func selectDevice(devices []Device, serial string, eligible func(Device) bool) *Device {
 	var selected *Device
 	for i := range devices {
-		if (serial != "" && devices[i].Serial != serial) || !eligible(devices[i]) {
+		if !devices[i].OnlineHeadset() || (serial != "" && devices[i].Serial != serial) {
 			continue
 		}
 		if selected != nil {
@@ -167,17 +154,20 @@ func (c *Client) Devices(ctx context.Context, packageID string) ([]Device, error
 	devices := ParseDevices(out)
 	for i := range devices {
 		d := &devices[i]
-		if d.State == "device" && d.swan() && d.physicalUSB() {
-			brand, err := c.run(ctx, 3*time.Second, c.targetArgs(d.Serial, "shell", "getprop", "ro.product.brand")...)
-			if err == nil {
-				d.Brand = strings.TrimSpace(brand)
-			}
+		if d.State == "device" && !d.IsWireless() && !strings.HasPrefix(d.Serial, "emulator-") && d.isSwan() {
+			brand, _ := c.run(ctx, 3*time.Second, c.targetArgs(d.Serial, "shell", "getprop", "ro.product.brand")...)
+			d.Brand = strings.TrimSpace(brand)
 		}
-		if packageID != "" && d.OnlineHeadset() {
-			p, err := c.packageInfo(ctx, d.Serial, packageID)
-			d.AppVer, d.AppCode = p.name, p.code
-			d.PackageChecked = err == nil
-			d.Installed = err == nil && p.code > 0
+	}
+	if packageID != "" {
+		for i := range devices {
+			if !devices[i].OnlineHeadset() {
+				continue
+			}
+			p, err := c.packageInfo(ctx, devices[i].Serial, packageID)
+			devices[i].AppVer, devices[i].AppCode = p.name, p.code
+			devices[i].PackageChecked = err == nil
+			devices[i].Installed = err == nil && p.code > 0
 		}
 	}
 	return devices, nil
@@ -214,9 +204,11 @@ func ParseDevices(out string) []Device {
 			}
 		}
 		if d.Model == "" {
-			// Serial numbers and partial product names are not model identifiers.
+			// A serial or a partial product match is not proof of headset identity.
 			if strings.EqualFold(d.Product, "eureka") || strings.EqualFold(d.Hardware, "eureka") {
 				d.Model = "Meta Quest 3"
+			} else if strings.EqualFold(d.Product, "panther") || strings.EqualFold(d.Hardware, "panther") {
+				d.Model = "Meta Quest 3S"
 			} else {
 				d.Model = "Android"
 			}
@@ -271,35 +263,112 @@ func parsePackage(out, packageID string) (packageVersion, error) {
 	return packageVersion{packageID, ver, code}, nil
 }
 
-// InstallAPK checks the current USB target and the APK platform before installing.
-func (c *Client) InstallAPK(ctx context.Context, serial, apkPath string, onLine func(string)) error {
+type InstallReceipt struct {
+	Message     string
+	VersionOnly bool
+}
+
+func installError(msg string) error {
+	upper := strings.ToUpper(msg)
+	if strings.Contains(upper, "INSTALL_FAILED_UPDATE_INCOMPATIBLE") ||
+		strings.Contains(upper, "SIGNATURES DO NOT MATCH") ||
+		strings.Contains(upper, "INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES") {
+		return errors.New("头显已装应用签名不兼容。请换用同签名 APK，已保留原应用和数据。卸载会丢失应用数据。")
+	}
+	return fmt.Errorf("ADB 安装失败: %s", msg)
+}
+
+// Only compare a single, independently addressable APK. A split install or a
+// system-rewritten package cannot be verified against the monolithic input.
+func (c *Client) picoReceipt(ctx context.Context, serial string, localHash string) InstallReceipt {
+	partial := func(reason string) InstallReceipt {
+		return InstallReceipt{"已安装，仅核验包名和版本。" + reason, true}
+	}
+	out, err := c.run(ctx, 5*time.Second, c.targetArgs(serial, "shell", "pm", "path", shellQuote(config.DefaultAppID))...)
+	if err != nil {
+		return partial("头显未返回 APK 路径")
+	}
+	var path string
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "package:") {
+			continue
+		}
+		if path != "" {
+			return partial("分包安装无法逐字节比对")
+		}
+		path = strings.TrimPrefix(line, "package:")
+		if !strings.HasPrefix(path, "/") || !strings.HasSuffix(path, ".apk") || strings.ContainsAny(path, "\x00\r") {
+			return partial("无法识别头显 APK 路径")
+		}
+	}
+	if path == "" {
+		return partial("头显未返回 APK 路径")
+	}
+	out, err = c.run(ctx, 30*time.Second, c.targetArgs(serial, "shell", "sha256sum", shellQuote(path))...)
+	sum, file, ok := strings.Cut(strings.TrimSpace(out), " ")
+	digest, parseErr := hex.DecodeString(sum)
+	if err != nil || !ok || strings.TrimSpace(file) != path || parseErr != nil || len(digest) != sha256.Size {
+		return partial("无法读取头显 APK 的 SHA-256")
+	}
+	if !strings.EqualFold(localHash, sum) {
+		return partial("SHA-256 不同，系统可能改写了安装包，无法确认内容一致")
+	}
+	return InstallReceipt{Message: "PICO 安装完成，已核验包名、版本及 SHA-256 一致"}
+}
+
+func apkDigest(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", hash.Sum(nil)), nil
+}
+
+// InstallAPK allows explicit same-version replacement but never downgrades or uninstalls.
+func (c *Client) InstallAPK(ctx context.Context, serial, apkPath string, onLine func(string)) (InstallReceipt, error) {
 	if strings.TrimSpace(apkPath) == "" {
-		return errors.New("APK 路径为空")
+		return InstallReceipt{}, errors.New("APK 路径为空")
 	}
 	want, err := inspectAPK(apkPath)
 	if err != nil {
-		return err
+		return InstallReceipt{}, err
 	}
 	if want.pkg != config.DefaultAppID {
-		return fmt.Errorf("仅可安装 %s，已拒绝其他包", config.DefaultAppID)
+		return InstallReceipt{}, fmt.Errorf("仅可安装 %s，已拒绝其他包", config.DefaultAppID)
 	}
 	devices, err := c.Devices(ctx, "")
 	if err != nil {
-		return err
+		return InstallReceipt{}, err
 	}
-	target := SelectHeadset(devices, serial)
-	if serial == "" || target == nil {
-		return errors.New("所选头显未连接或未授权")
+	device := SelectHeadset(devices, serial)
+	if serial == "" || device == nil {
+		return InstallReceipt{}, errors.New("所选头显未连接或未授权")
 	}
-	if err := want.checkPlatform(target.IsPico()); err != nil {
-		return err
+	if err := checkAPKPlatform(apkPath, device.IsPico()); err != nil {
+		return InstallReceipt{}, err
+	}
+	if err := apk.VerifyLocalSignature(apkPath, device.IsPico()); err != nil {
+		return InstallReceipt{}, err
 	}
 	old, err := c.packageInfo(ctx, serial, config.DefaultAppID)
 	if err != nil {
-		return err
+		return InstallReceipt{}, err
 	}
 	if old.code > want.code {
-		return fmt.Errorf("拒绝降级 (%d → %d)", old.code, want.code)
+		return InstallReceipt{}, fmt.Errorf("拒绝降级 (%d → %d)", old.code, want.code)
+	}
+	var localHash string
+	if device.IsPico() {
+		localHash, err = apkDigest(apkPath)
+		if err != nil {
+			return InstallReceipt{}, fmt.Errorf("无法读取本地 APK 的 SHA-256: %w", err)
+		}
 	}
 	if onLine != nil {
 		onLine(fmt.Sprintf("%s · %s (%d) → %s (%d)", want.pkg, old.name, old.code, want.name, want.code))
@@ -313,11 +382,11 @@ func (c *Client) InstallAPK(ctx context.Context, serial, apkPath string, onLine 
 	var combined bytes.Buffer
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return err
+		return InstallReceipt{}, err
 	}
 	cmd.Stderr = cmd.Stdout
 	if err := cmd.Start(); err != nil {
-		return err
+		return InstallReceipt{}, err
 	}
 	sc := bufio.NewScanner(stdout)
 	confirmed := false
@@ -334,31 +403,30 @@ func (c *Client) InstallAPK(ctx context.Context, serial, apkPath string, onLine 
 			onLine(line)
 		}
 	}
-	if err := cmd.Wait(); err != nil || strings.Contains(combined.String(), "Failure [") {
+	if err := cmd.Wait(); err != nil {
 		msg := strings.TrimSpace(combined.String())
-		if msg == "" && err != nil {
+		if msg == "" {
 			msg = err.Error()
 		}
-		if strings.Contains(msg, "INSTALL_FAILED_UPDATE_INCOMPATIBLE") ||
-			strings.Contains(msg, "INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES") {
-			return errors.New("头显上已安装的应用签名不兼容。请换用同签名 APK，原应用和数据已保留")
-		}
-		return fmt.Errorf("ADB 安装失败: %s", msg)
+		return InstallReceipt{}, installError(msg)
 	}
-	if !confirmed {
-		return fmt.Errorf("ADB 安装未确认成功: %s", strings.TrimSpace(combined.String()))
+	if !confirmed || strings.Contains(combined.String(), "Failure [") {
+		return InstallReceipt{}, installError(strings.TrimSpace(combined.String()))
 	}
 	got, err := c.packageInfo(ctx, serial, config.DefaultAppID)
 	if err != nil {
-		return err
+		return InstallReceipt{}, err
 	}
-	if got != want.packageVersion {
-		return fmt.Errorf("安装后版本不匹配，预期 %s (%d)，实测 %s (%d)", want.name, want.code, got.name, got.code)
+	if got != want {
+		return InstallReceipt{}, fmt.Errorf("安装后版本不匹配，预期 %s (%d)，实测 %s (%d)", want.name, want.code, got.name, got.code)
 	}
-	if onLine != nil {
-		onLine(fmt.Sprintf("已核验 %s %s (%d)", got.pkg, got.name, got.code))
+	if device.IsPico() {
+		if onLine != nil {
+			onLine("正在核验头显 APK 的 SHA-256…")
+		}
+		return c.picoReceipt(ctx, serial, localHash), nil
 	}
-	return nil
+	return InstallReceipt{Message: fmt.Sprintf("已核验 %s %s (%d)", got.pkg, got.name, got.code)}, nil
 }
 
 // Reverse sets up `adb reverse tcp:<remotePort> tcp:<localPort>` for loopback config pairing.
@@ -378,34 +446,6 @@ func (c *Client) ReverseRemove(ctx context.Context, serial string, port int) err
 	return err
 }
 
-// Forward sets up `adb forward tcp:0 tcp:<remotePort>` and returns the chosen local loopback port.
-func (c *Client) Forward(ctx context.Context, serial string, remotePort int) (int, error) {
-	if serial == "" {
-		return 0, errors.New("未选择头显")
-	}
-	if remotePort <= 0 || remotePort > 65535 {
-		return 0, errors.New("无效的头显端口")
-	}
-	out, err := c.run(ctx, 6*time.Second, c.targetArgs(serial, "forward", "tcp:0", fmt.Sprintf("tcp:%d", remotePort))...)
-	if err != nil {
-		return 0, err
-	}
-	var localPort int
-	if _, scanErr := fmt.Sscanf(strings.TrimSpace(out), "%d", &localPort); scanErr != nil || localPort <= 0 || localPort > 65535 {
-		return 0, fmt.Errorf("无法解析转发端口: %s", strings.TrimSpace(out))
-	}
-	return localPort, nil
-}
-
-// ForwardRemove tears down a previously configured `adb forward` local port mapping.
-func (c *Client) ForwardRemove(ctx context.Context, serial string, localPort int) error {
-	if serial == "" || localPort <= 0 || localPort > 65535 {
-		return nil
-	}
-	_, err := c.run(ctx, 4*time.Second, c.targetArgs(serial, "forward", "--remove", fmt.Sprintf("tcp:%d", localPort))...)
-	return err
-}
-
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // WakeScreen sends a standard Android wakeup keyevent so a sleeping headset can receive the pairing intent.
@@ -417,7 +457,7 @@ func (c *Client) WakeScreen(ctx context.Context, serial string) error {
 	return err
 }
 
-// StartDeepLink sends an ACTION_VIEW DeepLink to the target headset package.
+// StartDeepLink sends an ACTION_VIEW DeepLink to the target Quest package.
 // IMPORTANT: Never pass plaintext secrets (cookies/tokens) inside uri; only pass ephemeral pairing URLs.
 func (c *Client) StartDeepLink(ctx context.Context, serial, packageID, uri string) error {
 	if serial == "" || packageID != config.DefaultAppID || !strings.HasPrefix(uri, config.PairingScheme+"://config?") {

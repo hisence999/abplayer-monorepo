@@ -953,6 +953,23 @@ namespace ABPlayer
             PreferFlatPreviewForCurrentFeed = false;
             pendingExplicitForce2D = false;
             var desc = request.ToDescriptor();
+#if ABPLAYER_PICO
+            // External players can pass a title or only a URI. Apply the same layout
+            // markers as the library, without inspecting the host, credentials or query.
+            string formatName = request.Title;
+            if (string.IsNullOrWhiteSpace(formatName) &&
+                Uri.TryCreate(request.VideoUrl, UriKind.Absolute, out var mediaUri))
+            {
+                string path = mediaUri.AbsolutePath;
+                formatName = Uri.UnescapeDataString(path.Substring(path.LastIndexOf('/') + 1));
+            }
+            if (!string.IsNullOrEmpty(formatName))
+            {
+                InferAvmFormat(new Feed { title = formatName }, null, out var viewType, out var layout, out _);
+                desc.ViewType = viewType;
+                desc.StereoMode = layout;
+            }
+#endif
             var feed = new Feed
             {
                 uuid = desc.ContentKey,

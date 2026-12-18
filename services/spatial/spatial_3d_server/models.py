@@ -10,6 +10,7 @@ StereoMode = Literal["sbs", "ou", "2d"]
 QualityPreset = Literal["fast", "quality"]
 ConversionMode = Literal["prewarm", "full", "priority"]
 RenderProfile = Literal["realtime", "offline"]
+OutputProfile = Literal["quest", "pico_space_pro"]
 MetricStage = Literal["queued", "prewarming", "prewarmed_idle", "rendering", "ready_full", "error"]
 IngestMode = Literal["local", "head_first", "full_fast", "weak_net_full", "native_3d_passthrough"]
 JobStage = Literal[
@@ -108,6 +109,7 @@ class SpatialItem(BaseModel):
     convergence: float | None = None
     mode: ConversionMode | None = None
     render_profile: RenderProfile = "realtime"
+    output_profile: OutputProfile = "quest"
     metrics: MetricSnapshot | None = None
 
 
@@ -144,6 +146,7 @@ class CreateJobRequest(BaseModel):
     focus: bool = False
     mode: ConversionMode | None = None
     render_profile: RenderProfile | None = None
+    output_profile: OutputProfile = "quest"
     library_id: str = ""
 
 

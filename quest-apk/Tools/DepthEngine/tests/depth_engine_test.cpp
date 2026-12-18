@@ -96,15 +96,26 @@ int main(int argc, char** argv) {
     REQUIRE(p_submit(eng, scene_rgba.data(), 320, 192, /*seq=*/101, /*pts=*/3333, /*gen=*/1, /*flip_y=*/0) == 1,
             "submit scene frame failed");
 
-    std::vector<uint16_t> r16(320 * 192);
+    constexpr int pixels = 320 * 192;
+    constexpr int guard = 32;
+    constexpr uint16_t marker = 0xaba5;
+    std::vector<uint16_t> guarded(pixels + guard * 2, marker);
+    auto bounds_intact = [&]() {
+        for (int i = 0; i < guard; ++i) {
+            if (guarded[i] != marker || guarded[guard + pixels + i] != marker) return false;
+        }
+        return true;
+    };
+    std::vector<uint16_t> r16(pixels);
     AbpDepthResultMeta meta{};
     int got = 0;
     for (int i = 0; i < 400; ++i) {
-        got = p_acquire(eng, r16.data(), static_cast<int32_t>(r16.size()), &meta);
+        got = p_acquire(eng, guarded.data() + guard, pixels, &meta);
         if (got == 1) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
     REQUIRE(got == 1, "Did not acquire completed depth frame 101");
+    REQUIRE(bounds_intact(), "R16 output crossed the frame boundary");
     REQUIRE(meta.frame_seq == 101 && meta.media_pts_ms == 3333 && meta.generation == 1, "Frame metadata mismatch");
     REQUIRE(meta.confidence > 0.35f, "Expected high confidence on synthetic scene");
     printf("[Frame 101] ms=%.1f range=[%.3f,%.3f] conf=%.2f cut=%d\n",
@@ -172,14 +183,19 @@ int main(int argc, char** argv) {
     p_reset(eng, 4);
     REQUIRE(p_submit(eng, scene_rgba.data(), 320, 192, /*seq=*/104, /*pts=*/3600, /*gen=*/4, /*flip_y=*/0) == 1,
             "submit fp16 scene frame failed");
-    std::vector<uint16_t> fp16(320 * 192);
+    guarded.assign(pixels + guard * 2, marker);
+    uint16_t* fp16 = guarded.data() + guard;
     got = 0;
     for (int i = 0; i < 400; ++i) {
-        got = p_acquire_fp16(eng, fp16.data(), static_cast<int32_t>(fp16.size()), &meta);
-        if (got == 1) break;
+        if (p_acquire_fp16(eng, fp16, pixels - 1, &meta) == -1) {
+            for (uint16_t v : guarded) REQUIRE(v == marker, "Short FP16 output was modified");
+            got = p_acquire_fp16(eng, fp16, pixels, &meta);
+            break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
     REQUIRE(got == 1 && meta.frame_seq == 104 && meta.generation == 4, "Did not acquire fp16 frame 104");
+    REQUIRE(bounds_intact(), "FP16 output crossed the frame boundary");
     auto fp16_to_float = [](uint16_t h) -> float {
         uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
         uint32_t exp = (h >> 10) & 0x1Fu;

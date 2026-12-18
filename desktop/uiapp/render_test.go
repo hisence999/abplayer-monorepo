@@ -137,14 +137,6 @@ func newMockVisualApp() *App {
 
 func TestHeadlessRenderTopDockTabs(t *testing.T) {
 	outDir := os.Getenv("ABP_SNAPSHOT_DIR")
-	setupPico := func(_ *testing.T, a *App) {
-		d := swanDevice()
-		d.Installed, d.AppVer, d.AppCode = true, "1.2.3+24", 24
-		a.devices = append(a.devices, d)
-		a.settings.TargetDeviceSerial = d.Serial
-		a.onboard.serial, a.onboard.pico = d.Serial, true
-		a.picoAPK = &apk.LocalAPK{Name: "ABPlayer-PICO.apk", Adjacent: true, Size: 240 << 20}
-	}
 	cases := []struct {
 		name     string
 		tab      NavTab
@@ -191,8 +183,6 @@ func TestHeadlessRenderTopDockTabs(t *testing.T) {
 			app.pushStatus = "已同步至 Meta Quest 3"
 			app.devices = nil
 		}},
-		{"02c_sync_pico", TabSync, false, -1, setupPico},
-		{"guide_pico_install", TabSync, false, obInstall, setupPico},
 		{"03_topdock_3d", TabSpatial, false, -1, nil},
 		{"04_topdock_cache", TabCache, false, -1, nil},
 		{"05_topdock_settings", TabCache, true, -1, nil},

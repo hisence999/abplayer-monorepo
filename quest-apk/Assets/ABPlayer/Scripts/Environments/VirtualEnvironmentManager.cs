@@ -31,6 +31,45 @@ namespace ABPlayer
 
         VirtualEnvironmentDescriptor loadingDescriptor;
         ResourceRequest prefabLoad;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+        readonly HashSet<string> entered = new();
+        double requestedAt, readyAt, capturingAt, capturedAt;
+        float peakFrame, loadPeak, firstDrawPeak;
+        int firstDrawFrame;
+        bool measuring;
+        int lastLevel = -1, lastBlend = -1, lastFade = -1, lastPower = -1;
+        bool lastVideo, lastPhoto, lastLinked, lastWindows;
+        VirtualEnvironmentDescriptor lastLightingScene;
+        float nextLightTrace;
+
+        void TraceLighting(in EnvironmentFilmFrame frame, float slider)
+        {
+            int level = Mathf.RoundToInt(frame.EnvironmentBrightness*100);
+            int blend = Mathf.RoundToInt(frame.ImmersiveRelightBlend*100);
+            int fade = Mathf.RoundToInt(frame.PlaybackBlend*100);
+            int power = Mathf.RoundToInt(filmLight.AppliedPower*100);
+            bool windows = RoomWindowsVisible;
+            if (Time.unscaledTime < nextLightTrace || (lastLevel == level && lastBlend == blend &&
+                lastVideo == frame.HasVideo && lastPhoto == (frame.PhotoSource != null) &&
+                lastLinked == frame.FilmLinkEnabled && lastFade == fade &&
+                lastPower == power && lastLightingScene == activeDescriptor && lastWindows == windows)) return;
+            lastLevel = level;
+            lastBlend = blend;
+            lastFade = fade;
+            lastPower = power;
+            lastVideo = frame.HasVideo;
+            lastPhoto = frame.PhotoSource != null;
+            lastLinked = frame.FilmLinkEnabled;
+            lastWindows = windows;
+            lastLightingScene = activeDescriptor;
+            nextLightTrace = Time.unscaledTime + .25f;
+            Debug.LogFormat(LogType.Log, LogOption.NoStacktrace, this,
+                "[ABPlayerEnv] lighting id={0} level={1} blend={2} linked={3} video={4} dim={5:F3} slider={6} fade={7} power={8:F3}{9} photo={10}",
+                activeDescriptor.id, level, blend, frame.FilmLinkEnabled, frame.HasVideo, frame.HouseDimming,
+                Mathf.RoundToInt(slider*100), fade, filmLight.AppliedPower,
+                !activeDescriptor.usesRoomWindows ? "" : windows ? " ocean=windows" : " ocean=fallback", lastPhoto);
+        }
+#endif
         bool persistOnArrival;
         const string CodeRainKey = "ABPlayer.VirtualEnvironment.CodeRain";
         public bool CodeRainEnabled { get; private set; }
@@ -38,7 +77,9 @@ namespace ABPlayer
         GameObject activeEnvironmentInstance;
         VirtualEnvironmentAdapter activeAdapter;
         EnvironmentFilmSampler filmSampler;
+#if ABPLAYER_PICO
         readonly EnvironmentFilmLight filmLight = new();
+#endif
         EnvironmentScreenHole screenHole;
         VirtualEnvironmentTransition transition;
         VirtualEnvironmentGlassCapture glassCapture;
@@ -106,6 +147,9 @@ namespace ABPlayer
                 featherEnabled, outwardFeatherPreference,
                 out cornerNorm, out featherNorm, out outwardActive);
         internal VirtualEnvironmentGlassCapture GlassCapture => glassCapture;
+#if ABPLAYER_PICO && UNITY_ANDROID && DEVELOPMENT_BUILD
+        internal RenderTexture ReplayFilmMirror => filmSampler?.Texture;
+#endif
 
         /// <summary>
         /// True when the user's selected environment is a virtual environment (not passthrough).
@@ -222,7 +266,7 @@ namespace ABPlayer
             {
                 string savedId = PlayerPrefs.GetString(ActiveEnvPrefsKey, VirtualEnvironmentDescriptor.PassthroughId);
                 var saved = catalog.FindById(savedId);
-                if (saved && !saved.isPassthrough)
+                if (saved && saved != activeDescriptor)
                     SelectEnvironment(saved.id, immediate: true, persist: false);
             }
         }
@@ -239,8 +283,10 @@ namespace ABPlayer
         {
             if (!next || next.isPassthrough || next == activeDescriptor || IsTransitioning) return;
             RequestPrefab(next);
+#if ABPLAYER_PICO
             if (transition && activeDescriptor && !activeDescriptor.isPassthrough && !activeDescriptor.usesRoomWindows)
                 transition.WarmStorage();
+#endif
         }
 
         void RequestPrefab(VirtualEnvironmentDescriptor next)
@@ -262,10 +308,25 @@ namespace ABPlayer
             }
 
             if (targetDescriptor == next && (!immediate || !IsTransitioning)) return false;
+            // All MR choices use the same live video layer. A dome sweep
+            // between them would needlessly tear down the video aperture.
+            if (!IsTransitioning && activeDescriptor.isPassthrough && next.isPassthrough)
+                immediate = true;
             if (IsFixedVenueDescriptor(next) && activeDescriptor && !IsFixedVenueDescriptor(activeDescriptor))
                 lastFreeScreenEnvironmentId = activeDescriptor.id;
             targetDescriptor = next;
             persistOnArrival = persist && !IsPreviewSession();
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            measuring = true;
+            requestedAt = Time.realtimeSinceStartupAsDouble;
+            readyAt = capturingAt = capturedAt = 0;
+            peakFrame = loadPeak = firstDrawPeak = 0;
+            firstDrawFrame = -1;
+            Debug.LogFormat(LogType.Log, LogOption.NoStacktrace, this,
+                "[ABPlayerEnv] request from={0} to={1} warmed={2} queued={3} pipelines={4}", activeDescriptor.id, next.id,
+                loadingDescriptor == next && prefabLoad != null && prefabLoad.isDone, transition && transition.IsTransitioning,
+                transition ? transition.WarmedStates : 0);
+#endif
 
             if (immediate || IsInPanoMode() || !transition || !Application.isPlaying)
             {
@@ -292,6 +353,16 @@ namespace ABPlayer
 
         void FinishSelection()
         {
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            if (measuring)
+            {
+                measuring = false;
+                Debug.LogFormat(LogType.Log, LogOption.NoStacktrace, this,
+                    "[ABPlayerEnv] arrived id={0} totalMs={1:F1} peakFrameMs={2:F1} loadPeakMs={3:F1} firstDrawPeakMs={4:F1}",
+                    activeDescriptor.id, (Time.realtimeSinceStartupAsDouble-requestedAt)*1000,
+                    peakFrame*1000, loadPeak*1000, firstDrawPeak*1000);
+            }
+#endif
             SetScreenReplacement(false);
             if (persistOnArrival && targetDescriptor == activeDescriptor)
             {
@@ -305,6 +376,26 @@ namespace ABPlayer
         // click during a sweep replaces the queued destination, never its completion.
         bool TickTransition()
         {
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            if (measuring)
+            {
+                float frame = Time.unscaledDeltaTime;
+                if (frame >= .045f && glassCapture)
+                {
+                    // deltaTime describes the previous frame. Include the age
+                    // for drivers reporting a render-thread stall one tick late.
+                    Debug.LogFormat(LogType.Log, LogOption.NoStacktrace, this,
+                        "[ABPlayerEnv] slow id={0} ms={1:F1} drawAge={2} sweep={3:F2} capture={4} face={5} age={6} submitMs={7:F2}",
+                        activeDescriptor.id, frame*1000, firstDrawFrame < 0 ? -1 : Time.frameCount-firstDrawFrame,
+                        transition.NormalizedProgress, glassCapture.LastCaptureGlass ? "glass" : "source",
+                        glassCapture.LastFace, Time.frameCount-glassCapture.LastCaptureFrame, glassCapture.LastSubmitMs);
+                }
+                peakFrame = Mathf.Max(peakFrame, frame);
+                if (readyAt == 0) loadPeak = Mathf.Max(loadPeak, frame);
+                if (firstDrawFrame >= 0 && Time.frameCount - firstDrawFrame <= 3)
+                    firstDrawPeak = Mathf.Max(firstDrawPeak, frame);
+            }
+#endif
             if (transition.IsTransitioning)
             {
                 var destination = transition.Destination;
@@ -319,11 +410,33 @@ namespace ABPlayer
             var next = targetDescriptor;
             if (next == activeDescriptor) return false;
             bool loading = prefabLoad != null && !prefabLoad.isDone;
-            // Capture one face per frame while loading, leaving the old world
-            // live. A stale or incomplete capture can never start a reveal.
             bool needsSnapshot = !next.isPassthrough && !activeDescriptor.isPassthrough && !activeDescriptor.usesRoomWindows;
-            if (needsSnapshot && !transition.PrepareSource(glassCapture, ResolveEyePosition(), loading)) return true;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            if (!loading && readyAt == 0) readyAt = Time.realtimeSinceStartupAsDouble;
+#endif
+#if ABPLAYER_PICO
+            // The outgoing world remains live while loading. Use the same
+            // frames to collect its six faces instead of starting after I/O.
+            if (needsSnapshot)
+            {
+#if ABPLAYER_FIELD_DEBUG
+                double now = Time.realtimeSinceStartupAsDouble;
+#endif
+                bool complete = transition.PrepareSource(glassCapture, ResolveEyePosition(), loading);
+#if ABPLAYER_FIELD_DEBUG
+                if (!complete)
+                {
+                    if (capturingAt == 0 || capturedAt != 0) capturingAt = now;
+                    capturedAt = 0;
+                }
+                else if (capturedAt == 0 && capturingAt > 0) capturedAt = now;
+#endif
+                if (!complete) return true;
+            }
             if (loading) return true;
+#else
+            if (loading) return false;
+#endif
             var prefab = prefabLoad?.asset as GameObject;
             if (!next.isPassthrough && !prefab)
             {
@@ -335,13 +448,26 @@ namespace ABPlayer
                 return false;
             }
 
+#if !ABPLAYER_PICO
+            if (needsSnapshot && !transition.PrepareSource(glassCapture, ResolveEyePosition())) return true;
+#endif
+
             RequestPrefab(null);
             float transitionFloorY = ResolveFloorY(prefab);
             bool started = transition.Begin(activeDescriptor, next,
                 ResolveTransitionOriginDirection(), transitionFloorY, CodeRainEnabled);
             if (started && (activeAdapter is FixedVenueAdapter ||
                 (prefab && prefab.TryGetComponent<FixedVenueAdapter>(out _))))
+            {
+#if ABPLAYER_PICO
+                // Scene video is drawn after the transition dome. Both venues
+                // use the same live texture and exchange renderers in this tick.
+                // Only the separate photo presenter needs the replacement mask.
+                SetScreenReplacement(CatalogHomeView.Instance?.IsPhotoOpen == true);
+#else
                 SetScreenReplacement(true);
+#endif
+            }
             // During a return the live world remains under the mask until it is
             // completely transparent. Enter and cross reveal the real target at once.
             if (!next.isPassthrough || !started) ApplyEnvironmentCore(next, prefab);
@@ -398,7 +524,9 @@ namespace ABPlayer
             if (!enabled)
             {
                 filmSampler?.ReleaseMirror();
+#if ABPLAYER_PICO
                 filmLight.Stop();
+#endif
             }
             if (activeAdapter)
                 activeAdapter.OnFilmLinkChanged(enabled);
@@ -431,6 +559,10 @@ namespace ABPlayer
 
         void ApplyEnvironmentCore(VirtualEnvironmentDescriptor next, GameObject prefab)
         {
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            double begin = Time.realtimeSinceStartupAsDouble;
+            lastLevel = -1;
+#endif
             if (!next.isPassthrough && !prefab)
             {
                 Debug.LogError($"[ABPlayerEnv] Missing prefab for '{next.id}'. Keeping '{activeDescriptor.id}'.");
@@ -447,12 +579,15 @@ namespace ABPlayer
                 seat = new Pose(previous.transform.position, previous.transform.rotation);
             }
             UnloadActiveInstance();
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            double unloaded = Time.realtimeSinceStartupAsDouble;
+#endif
             activeDescriptor = next;
             hiddenForPano = IsInPanoMode();
 
             if (next.isPassthrough)
             {
-                lastFreeScreenEnvironmentId = VirtualEnvironmentDescriptor.PassthroughId;
+                lastFreeScreenEnvironmentId = next.id;
                 filmSampler?.ReleaseMirror();
                 glassCapture?.ReleaseRenderTextures();
                 SpatialAudioBridge.ClearEnvironmentReverb();
@@ -466,6 +601,9 @@ namespace ABPlayer
             AttachEnvironmentLayerToMainCamera();
 
             activeEnvironmentInstance = Instantiate(prefab, transform);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            double cloned = Time.realtimeSinceStartupAsDouble;
+#endif
             activeEnvironmentInstance.name = "Env_" + next.id;
             if (seat is Pose anchor)
                 activeEnvironmentInstance.transform.SetPositionAndRotation(anchor.position, anchor.rotation);
@@ -483,6 +621,7 @@ namespace ABPlayer
             var ctx = new EnvironmentEnterContext(next, activeEnvironmentInstance.transform, this);
             activeAdapter.OnEnvironmentEnter(in ctx);
             activeAdapter.OnFilmLinkChanged(filmLinkEnabled);
+#if ABPLAYER_PICO
             // The sea can start as a dome before its window scan arrives. Keep
             // those first draws under the cover too. Never defer the movie panel
             // in a fixed venue. Crystal Grotto owns its own arrival wave.
@@ -491,6 +630,17 @@ namespace ABPlayer
                  activeAdapter is CloudSeaAdapter || activeAdapter is ObsidianLakeAdapter ||
                  activeAdapter is PelagicAdapter))
                 transition.StageMaterials(activeEnvironmentInstance);
+#endif
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            firstDrawFrame = Time.frameCount;
+            double capture = capturedAt > 0 ? capturedAt - capturingAt : 0;
+            double overlap = capturedAt > 0 ? System.Math.Max(0, System.Math.Min(readyAt, capturedAt) - capturingAt) : 0;
+            Debug.LogFormat(LogType.Log, LogOption.NoStacktrace, this,
+                "[ABPlayerEnv] switch id={0} first={1} waitMs={2:F1} captureMs={3:F1} unloadMs={4:F1} cloneMs={5:F1} setupMs={6:F1} overlapMs={7:F1}",
+                next.id, entered.Add(next.id), readyAt > 0 ? (readyAt-requestedAt)*1000 : -1,
+                capture*1000, (unloaded-begin)*1000, (cloned-unloaded)*1000,
+                (Time.realtimeSinceStartupAsDouble-cloned)*1000, overlap*1000);
+#endif
             Debug.Log($"[ABPlayerEnv] Active: {next.id} (passthrough=False)");
 
             if (hiddenForPano)
@@ -513,7 +663,9 @@ namespace ABPlayer
 
         void UnloadActiveInstance()
         {
+#if ABPLAYER_PICO
             filmLight.Stop();
+#endif
             if (activeAdapter)
             {
                 try { activeAdapter.OnEnvironmentExit(); }
@@ -550,10 +702,12 @@ namespace ABPlayer
 
                 if (inPano)
                 {
+#if ABPLAYER_PICO
+                    if (transition) transition.DiscardSource();
                     filmLight.Stop();
+#endif
                     filmSampler?.ReleaseMirror();
                     glassCapture?.ReleaseRenderTextures();
-                    if (transition) transition.DiscardSource();
                 }
                 else if (IsVirtualEnvironmentEffectivelyVisible && !RoomWindowsVisible && glassCapture && activeDescriptor)
                 {
@@ -562,6 +716,7 @@ namespace ABPlayer
             }
         }
 
+#if ABPLAYER_PICO
         PlaybackLighting playbackLighting;
 
         internal static void ConfigureLighting(ref EnvironmentFilmFrame frame, VirtualEnvironmentDescriptor scene,
@@ -593,6 +748,7 @@ namespace ABPlayer
                 return Mathf.SmoothStep(0f, 1f, progress);
             }
         }
+#endif
 
         void LateUpdate()
         {
@@ -604,13 +760,17 @@ namespace ABPlayer
             var photoSource = photoOpen ? home.PhotoLightSource : null;
             bool hasVideo = !photoOpen && player && player.HasFrame && player.VideoTexture &&
                 !Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying();
-            // Track the first frame even in passthrough, so entering a venue
-            // midway through a film does not flash the catalog lights.
+#if ABPLAYER_PICO
+            // Keep the envelope current even if the viewer switches to a
+            // virtual room from passthrough halfway through a movie.
             bool inViewer = photoOpen || PlayerApp.GetViewModel()?.CurrentView.Value?.IsFeedStream == true;
             float playback = playbackLighting.Step(inViewer, hasVideo || photoSource, Time.unscaledDeltaTime);
+#endif
             if (!IsVirtualEnvironmentEffectivelyVisible || !activeDescriptor)
             {
+#if ABPLAYER_PICO
                 filmLight.Stop();
+#endif
                 return;
             }
 
@@ -683,8 +843,13 @@ namespace ABPlayer
                 ImmersiveRelightBlend = relightBlend
             };
 
+#if ABPLAYER_PICO
             ConfigureLighting(ref frame, activeDescriptor, playback, inViewer);
             filmLight.Tick(player, in frame, activeDescriptor.id == "emberlake");
+#if ABPLAYER_FIELD_DEBUG
+            TraceLighting(in frame, envBrightness);
+#endif
+#endif
             if (activeAdapter)
                 activeAdapter.OnEnvironmentFrame(in frame);
 
@@ -699,10 +864,19 @@ namespace ABPlayer
             if (glassCapture && !captureBusy && !showingWindows)
             {
                 var fixedRoom = activeAdapter as FixedVenueAdapter;
-                // Do not capture a partially staged room for the frosted UI.
-                if (IsTransitioning && (fixedRoom || (transition && transition.NormalizedProgress < .2f))) return;
+                if (fixedRoom && IsTransitioning) return;
                 bool hasConsumer = (Time.frameCount - lastGlassConsumerFrame) <= 2;
+#if ABPLAYER_PICO
+                // TryGetEnvironmentGlassFeed records demand even before a
+                // first capture exists. Avoid six extra draws when no glass
+                // panel is present, especially on first entry into a scene.
+                if (!hasConsumer || (transition && transition.IsTransitioning && transition.NormalizedProgress < .2f)) return;
+                // Allow one new set if a panel stays open, but no continuous
+                // six-face refresh competing with the full-screen sweep.
+                bool allowSteady = !IsTransitioning;
+#else
                 bool allowSteady = hasConsumer && !PassthroughFrostedPanel.IsHeadMovingNow();
+#endif
                 bool dynamicLight = hasVideo && filmLinkEnabled && activeDescriptor.supportsFilmLink;
                 glassCapture.Tick(ResolveEyePosition(), activeDescriptor.glassExposure, allowSteady, dynamicLight,
                     fixedRoom ? fixedRoom.SteadyExposure : -1f);
@@ -763,16 +937,22 @@ namespace ABPlayer
 
         static bool IsPreviewSession()
         {
+#if ABPLAYER_PICO && UNITY_ANDROID && DEVELOPMENT_BUILD
+            if (!string.IsNullOrEmpty(XrReplay.FixtureOrigin)) return true;
+#endif
             var net = PlayerApp.GetNetworkManager();
             return net != null && net.Connections != null && net.Connections.IsPreview;
         }
 
+#if ABPLAYER_PICO
         void OnDisable() => filmLight.Dispose();
+#endif
 
         void OnDestroy()
         {
             SetScreenReplacement(false);
             UnloadActiveInstance();
+            if (catalog && (catalog.hideFlags & HideFlags.DontSave) == HideFlags.DontSave) Destroy(catalog);
             filmSampler?.Dispose();
             filmSampler = null;
             if (mainCamera && mainCameraAddedLayerMask != 0)

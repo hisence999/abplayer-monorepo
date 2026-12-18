@@ -12,7 +12,7 @@ namespace ABPlayer
         public ABPlayer.LoopScrollRectBase DiscoveryScrollView;
 
         public float joystickScrollSpeed = 1350f;
-        private const float Deadzone = 0.12f;
+        internal const float Deadzone = 0.12f;
         private bool wasGrabActive;
         private bool waitForStickRelease;
 

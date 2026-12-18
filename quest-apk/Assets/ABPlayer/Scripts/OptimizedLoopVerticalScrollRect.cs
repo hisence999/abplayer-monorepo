@@ -70,9 +70,25 @@ namespace ABPlayer
             float gap = visibleRowsOnly && layout is GridLayoutGroup grid ? grid.spacing.y : 0f;
             int firstRow = Mathf.Clamp(Mathf.FloorToInt((y + gap - extraTopVirtualizationExtent) / rowStride) - overscan, 0, Mathf.Max(0, rows - 1));
             int endRow = Mathf.Clamp(Mathf.CeilToInt((y + viewRect.rect.height + extraBottomVirtualizationExtent) / rowStride) + overscan, firstRow, rows);
+#if ABPLAYER_PICO
+            if (!visibleRowsOnly && CatalogHomeView.Instance?.Grid == this)
+            {
+                // Allocate the catalog's peak window up front. A fractional scroll
+                // exposes one more row. Recycle the departing row before binding
+                // its replacement instead of growing the pool under the pointer.
+                float extent = viewRect.rect.height + extraTopVirtualizationExtent + extraBottomVirtualizationExtent;
+                int span = Mathf.Min(rows, Mathf.CeilToInt(extent / rowStride) + 1 + 2 * overscan);
+                firstRow = Mathf.Min(firstRow, rows - span);
+                endRow = firstRow + span;
+            }
+#endif
             int first = firstRow * columns;
             int end = Mathf.Min(totalCount, endRow * columns);
             if (!force && !refreshExisting && first == itemTypeStart && end == itemTypeEnd) return;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            var trace = FieldDebug.PicoFieldTrace.Current;
+            double start = trace != null ? Time.realtimeSinceStartupAsDouble : 0;
+#endif
 
             while (itemTypeStart < first && m_Content.childCount > 0)
             {
@@ -106,6 +122,9 @@ namespace ABPlayer
             layout.padding.top = topPadding + Mathf.RoundToInt(firstRow * rowStride);
             layout.padding.bottom = bottomPadding + Mathf.RoundToInt((rows - endRow) * rowStride);
             LayoutRebuilder.ForceRebuildLayoutImmediate(m_Content);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            trace?.Window(start);
+#endif
         }
 
         public override void ClearCells()

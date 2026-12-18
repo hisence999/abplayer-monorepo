@@ -221,7 +221,7 @@ func (a *App) renderAvmPage(c *ui.Context, pal Palette) {
 							title = "头显同步未完成"
 							detail, detailCol = pushStatus, pal.StatusWarn
 						case questOn:
-							title = "已开启 AVM 片匣 · 已连接 " + dev.DisplayModel()
+							title = "已开启 AVM 片匣 · 已连接 " + dev.Model
 							detail = "点击下方按钮将访问地址、共享令牌与开启状态同步到头显。"
 						default:
 							title = "已开启 AVM 片匣 · 待同步到头显"

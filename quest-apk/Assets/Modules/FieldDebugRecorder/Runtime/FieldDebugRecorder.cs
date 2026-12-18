@@ -53,6 +53,9 @@ namespace ABPlayer.FieldDebug
         float recordStartedRealtime;
         bool logsOnly;
         float nextNativePollAt;
+#if ABPLAYER_PICO
+        float nextHitchDetailAt;
+#endif
         DateTime startedUtc;
 
         StreamWriter unityLogWriter;
@@ -124,12 +127,7 @@ namespace ABPlayer.FieldDebug
             if (state != FieldDebugState.Idle) return;
 
             startedUtc = DateTime.UtcNow;
-            string root = Application.persistentDataPath;
-#if UNITY_EDITOR
-            string scratch = Environment.GetEnvironmentVariable("ABPLAYER_VERIFY_SCRATCH");
-            if (!string.IsNullOrEmpty(scratch)) root = scratch;
-#endif
-            string rootDir = Path.Combine(root, "FieldDebug");
+            string rootDir = Path.Combine(Application.persistentDataPath, "FieldDebug");
             string baseId = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture);
             sessionId = baseId;
             sessionDir = Path.Combine(rootDir, sessionId);
@@ -186,11 +184,17 @@ namespace ABPlayer.FieldDebug
 
             WriteEvent("session_start", BuildSnapshot("start"));
             bool telemetryStarted = FieldDebugAndroidBridge.StartTelemetry(sessionDir);
+#if !ABPLAYER_PICO
             WriteEvent("vrapi_telemetry", new
             {
                 started = telemetryStarted,
                 status = FieldDebugAndroidBridge.GetTelemetryStatus()
             });
+#else
+            WriteEvent("pico_video_telemetry", new { started = telemetryStarted, status = FieldDebugAndroidBridge.GetTelemetryStatus() });
+            nextHitchDetailAt = 0;
+            PicoFieldTrace.Begin(this, sessionDir, recordStartedRealtime);
+#endif
             if (logsOnly)
             {
                 WriteEvent("screen_rec", new { status = videoStatus });
@@ -265,7 +269,16 @@ namespace ABPlayer.FieldDebug
             Application.logMessageReceivedThreaded -= OnUnityLog;
             FieldDebugAndroidBridge.StopTelemetry();
 
+#if ABPLAYER_PICO
+            PicoFieldTrace.Current?.End();
+#endif
             string nativeErr = logsOnly ? "" : FieldDebugAndroidBridge.GetLastError();
+#if ABPLAYER_PICO
+            string telemetryStatus = "pico_openxr/" + FieldDebugAndroidBridge.GetTelemetryStatus();
+            const int vrapiCount = 0;
+            int nativeLogCount = FieldDebugAndroidBridge.GetNativeLogCount();
+            JObject telemetrySummary = null;
+#else
             string telemetryStatus = FieldDebugAndroidBridge.GetTelemetryStatus();
             int vrapiCount = FieldDebugAndroidBridge.GetVrApiCount();
             int nativeLogCount = FieldDebugAndroidBridge.GetNativeLogCount();
@@ -276,6 +289,7 @@ namespace ABPlayer.FieldDebug
                 try { telemetrySummary = JObject.Parse(telemetrySummaryRaw); }
                 catch { }
             }
+#endif
             if (!logsOnly && videoStartedEpochSec <= 0.0)
             {
                 long epochMs = FieldDebugAndroidBridge.GetStartedEpochMs();
@@ -331,6 +345,9 @@ namespace ABPlayer.FieldDebug
                     ["durationSeconds"] = durationSec,
                     ["stopReason"] = reason,
                     ["appIdentifier"] = Application.identifier,
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+                    ["androidPid"] = FieldDebugAndroidBridge.AndroidPid(),
+#endif
                     ["appVersion"] = Application.version,
                     ["unityVersion"] = Application.unityVersion,
                     ["deviceModel"] = SystemInfo.deviceModel,
@@ -358,6 +375,7 @@ namespace ABPlayer.FieldDebug
                 sb.AppendLine($"Duration: {durationSec:0.0}s | StopReason: {reason}");
                 sb.AppendLine($"Device: {SystemInfo.deviceModel} | OS: {SystemInfo.operatingSystem}");
                 sb.AppendLine($"Screen MP4: {videoStatus} ({videoResolution}, {mp4Bytes / 1024f:0.0} KB)");
+#if !ABPLAYER_PICO
                 if (telemetrySummary != null && vrapiCount > 0)
                 {
                     sb.AppendLine($"VrApi: {vrapiCount}s | avg {telemetrySummary["avgFps"]} / min {telemetrySummary["minFps"]} FPS | Stale {telemetrySummary["staleTotal"]} (maxBurst {telemetrySummary["staleMaxBurst"]}) | Tear {telemetrySummary["tearTotal"]} | avg App {telemetrySummary["avgAppMs"]}ms | GPU {telemetrySummary["avgGpuPct"]}% | minFree {telemetrySummary["minFreeMb"]}MB");
@@ -366,6 +384,7 @@ namespace ABPlayer.FieldDebug
                 {
                     sb.AppendLine($"VrApi: {telemetryStatus} (samples={vrapiCount}, nativeLines={nativeLogCount})");
                 }
+#endif
                 sb.AppendLine($"Logs: {exceptionCount} exceptions, {errorCount} errors, {warningCount} warnings");
                 sb.AppendLine($"Perf: {hitchCount} hitches (>22ms), worst frame = {worstFrameMs:0.0} ms");
                 sb.AppendLine($"HTTP: {httpCount} total, {httpFailCount} failed");
@@ -382,7 +401,8 @@ namespace ABPlayer.FieldDebug
                 sb.AppendLine("Files: events.jsonl, unity.log, meta.json, summary.txt" +
                     (File.Exists(Path.Combine(sessionDir, "vrapi.log")) ? ", vrapi.log" : "") +
                     (File.Exists(Path.Combine(sessionDir, "native.log")) ? ", native.log" : "") +
-                    (mp4Bytes > 1024 ? ", screen.mp4" : ""));
+                    (mp4Bytes > 1024 ? ", screen.mp4" : "") +
+                    (File.Exists(Path.Combine(sessionDir, "pico_frames.csv")) ? ", pico_frames.csv" : ""));
                 sb.AppendLine("Path: " + sessionDir);
                 File.WriteAllText(Path.Combine(sessionDir, "summary.txt"), sb.ToString(), Utf8NoBom);
             }
@@ -468,6 +488,11 @@ namespace ABPlayer.FieldDebug
 
         void WriteHitch(float now, float dtMs)
         {
+#if ABPLAYER_PICO
+            // PICO stores every frame in CSV. Avoid a JSON allocation storm at half refresh.
+            if (now < nextHitchDetailAt && dtMs < 70f) return;
+            nextHitchDetailAt = now + 0.5f;
+#endif
             var home = CatalogHomeView.Instance;
             var player = MyVulkanSurfacePlugin.Instance;
             WriteEvent("hitch", new
@@ -496,6 +521,9 @@ namespace ABPlayer.FieldDebug
             if (now >= nextPerfAt)
             {
                 nextPerfAt = now + 1f;
+#if ABPLAYER_PICO
+                PicoFieldTrace.Current?.SampleComposition();
+#endif
                 if (secondFrameMs.Count > 0)
                 {
                     secondFrameMs.Sort();
@@ -609,9 +637,14 @@ namespace ABPlayer.FieldDebug
             bool envPassthrough = !VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible || VirtualEnvironmentManager.KeepPassthroughVisible;
             bool seated = FixedVenueAdapter.IsSeated;
             bool holePunch = VirtualEnvironmentManager.RequiresUnderlayHolePunch;
+#if ABPLAYER_PICO
+            // PICO's OpenXR feature reports foveation separately from OVRManager.
+            string fovMode = "PICO OpenXR";
+#else
             string fovMode = Application.platform == RuntimePlatform.Android && OVRManager.display != null
                 ? $"{OVRManager.foveatedRenderingLevel}:{(OVRManager.useDynamicFoveatedRendering ? "D" : "S")}"
                 : "none";
+#endif
             string envSig = $"{envId}|{targetEnvId}|{envPassthrough}|{seated}|{holePunch}|{fovMode}";
             if (envSig != lastEnvSig)
             {
@@ -886,6 +919,9 @@ namespace ABPlayer.FieldDebug
             DrainUnityLogs();
             try { unityLogWriter?.Flush(); } catch { }
             try { eventsWriter?.Flush(); } catch { }
+#if ABPLAYER_PICO
+            PicoFieldTrace.Current?.Flush();
+#endif
         }
 
         void CloseWriters()
@@ -931,7 +967,7 @@ namespace ABPlayer.FieldDebug
             {
                 if (state != FieldDebugState.Idle)
                 {
-                    if (!logsOnly && state != FieldDebugState.Finalizing) FieldDebugAndroidBridge.Stop();
+                    if (state != FieldDebugState.Finalizing) FieldDebugAndroidBridge.Stop();
                     CompleteFinalize("destroyed", false);
                 }
                 Instance = null;

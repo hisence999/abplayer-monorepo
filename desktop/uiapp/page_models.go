@@ -23,6 +23,7 @@ func (a *App) renderModelsPage(c *ui.Context, pal Palette) {
 	showLogs := a.showSpatialLogs
 	encoding := a.queue.animating
 	mode := a.jobMode
+	pico := a.outputProfileLocked() == "pico_space_pro"
 	submitQuality := a.submitQuality
 	if submitQuality != "fast" && submitQuality != "quality" {
 		submitQuality = "quality"
@@ -43,7 +44,7 @@ func (a *App) renderModelsPage(c *ui.Context, pal Palette) {
 
 	ui.Scroll(c.Key("models-scroll")).Fill().Scrollbars(false).Children(func() {
 		ui.Column(c.Key("page-models")).FillWidth().Gap(14).Padding(0, 0, 56, 0).Children(func() {
-			renderPageHeader(c, pal, "models-head", "3D 转换", "用电脑显卡实时边转边看，或离线生成最高每眼 1440P 60 帧高画质 3D", func() {
+			renderPageHeader(c, pal, "models-head", "3D 转换", "用电脑显卡实时边转边看，或生成适合当前头显的离线 3D 缓存", func() {
 				ui.Row(c).AlignItems(ui.Center).Gap(8).Padding(5, 8, 5, 12).Radius(10).Background(pal.Card).Border(1, pal.CardBorder).Children(func() {
 					statusDot(c, pal, power.stage == "就绪", power.locked)
 					ui.Text(c, fmt.Sprintf(":%d · %s", port, power.stage)).FontSize(12).FontWeight(500).TextColor(pal.TextSecondary).SingleLine()
@@ -99,7 +100,10 @@ func (a *App) renderModelsPage(c *ui.Context, pal Palette) {
 					})
 				}
 				rtNote := "实时边转边看：最高每眼 1080P（3840×1080）· 28 Mbps，60fps 自动降级保流畅"
-				ui.Text(c, rtNote).FontSize(11.5).TextColor(pal.TextMuted).SingleLine().Tooltip("头显直接开启 PC 3D 边转边播时生效：按 1080P 与 28 Mbps 控制延迟，高帧率自动降级保实时")
+				if pico {
+					rtNote = "PICO Space Pro 实时转换会先测速，再从每眼 4K 起逐档选择。实际分辨率见下方任务。"
+				}
+				ui.Text(c, rtNote).FontSize(11.5).TextColor(pal.TextMuted).SingleLine().Tooltip(rtNote)
 				ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 				ui.Row(c.Key("models-submit-row")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 					ui.Text(c, "主动提交本地视频").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary).SingleLine()
@@ -124,7 +128,14 @@ func (a *App) renderModelsPage(c *ui.Context, pal Palette) {
 				}
 				if !online {
 					submitHint = "启动服务后可全片离线转 3D：高端卡精细 3D 最高每眼 1440P（5120×1440）· 码率自适应且保留 60fps"
-				} else if !managed {
+				}
+				if pico {
+					submitHint = "PICO 离线缓存 · 高端显卡最高每眼 3840×2160，HEVC 全宽左右格式，码率自适应"
+					if mode != spatial.Full && mode != spatial.Priority {
+						submitHint = "PICO 实时缓存 · 测速后选择能跟上片源的最高档位，显卡性能不足时建议改为完整转换"
+					}
+				}
+				if online && !managed {
 					submitHint = "当前为外部 3D 服务，仅桌面托管模式支持提交视频"
 				} else if health.ConversionError != "" {
 					submitHint = health.ConversionError

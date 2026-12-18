@@ -132,6 +132,9 @@ namespace ABPlayer
         readonly Dictionary<string, List<ExternalChannelTab>> cachedChannels = new(StringComparer.Ordinal);
         readonly List<ExternalModeInfo> cachedModes = new();
         int cachedStoreVersion = -1;
+#if ABPLAYER_PICO && !UNITY_EDITOR
+        int localPlayRequest;
+#endif
 
         public ExternalSourceClient(ExternalSourceStore store)
         {
@@ -186,7 +189,13 @@ namespace ABPlayer
                 done?.Invoke(null, "未配置或未发现外部媒体源");
                 yield break;
             }
+#if ABPLAYER_PICO && !UNITY_EDITOR
+            // Check the bridge as well as the cached URL. A live binder takes
+            // the fast path without waking or sending a message to the plugin.
+            if (ep.Kind == ExternalEndpointKind.LocalBoundService)
+#else
             if (ep.Kind == ExternalEndpointKind.LocalBoundService && !ep.IsBound)
+#endif
             {
                 bool ok = false;
                 string err = "";
@@ -248,6 +257,15 @@ namespace ABPlayer
 
         IEnumerator SendJson(string method, string pathAndQuery, string jsonBody, int timeoutSec, Action<JObject, long, string> done)
         {
+#if ABPLAYER_PICO && !UNITY_EDITOR
+            var selected = store.ActiveEndpoint;
+            int version = store.StateVersion;
+            bool local = selected?.Kind == ExternalEndpointKind.LocalBoundService;
+            bool playing = local && pathAndQuery == "/api/v1/play";
+            int playRequest = playing ? ++localPlayRequest : 0;
+            bool Superseded() => local && (store.ActiveEndpoint != selected || store.StateVersion != version ||
+                (playing && playRequest != localPlayRequest));
+#endif
             ExternalSourceEndpoint ep = null;
             string readyErr = "";
             yield return EnsureReady((e, err) => { ep = e; readyErr = err; });
@@ -259,6 +277,14 @@ namespace ABPlayer
 
             for (int attempt = 0; attempt < 2; attempt++)
             {
+#if ABPLAYER_PICO && !UNITY_EDITOR
+                if (Superseded())
+                {
+                    done?.Invoke(null, 0, "外部源请求已更新");
+                    yield break;
+                }
+                int bindingRevision = ep.BindingRevision;
+#endif
                 string url = ep.Origin + pathAndQuery;
                 using var req = new UnityWebRequest(url, method);
                 if (jsonBody != null)
@@ -273,59 +299,81 @@ namespace ABPlayer
                     req.SetRequestHeader(hName, hVal);
                 yield return req.SendWebRequest();
 
-                if ((req.responseCode == 401 || req.responseCode == 403) && attempt == 0)
-                {
-                    if (ep.Kind == ExternalEndpointKind.LocalBoundService)
-                    {
-                        ep.IsBound = false;
-                        bool rebound = false;
-                        yield return store.EnsureLocalBound(ep, (s, _) => rebound = s, forceRefresh: true);
-                        if (rebound && !string.IsNullOrEmpty(ep.Origin)) continue;
-                    }
-                    else if (ep.AuthMode == ExternalSourceRules.AuthPassword && !string.IsNullOrEmpty(ep.Secret))
-                    {
-                        store.ClearSessionCookie();
-                        bool loginOk = false;
-                        string loginErr = "";
-                        yield return LoginGateway(ep, (s, m) => { loginOk = s; loginErr = m; });
-                        if (loginOk) continue;
-                        done?.Invoke(null, req.responseCode, loginErr);
-                        yield break;
-                    }
-                }
-
+                bool connectionError = req.result == UnityWebRequest.Result.ConnectionError || req.responseCode == 0;
+                bool authError = req.responseCode == 401 || req.responseCode == 403;
                 string text = req.downloadHandler?.text ?? "";
-                if (req.result == UnityWebRequest.Result.ConnectionError || req.responseCode == 0)
-                {
-                    if (ep.Kind == ExternalEndpointKind.LocalBoundService && attempt == 0)
-                    {
-                        ep.IsBound = false;
-                        bool rebound = false;
-                        yield return store.EnsureLocalBound(ep, (s, _) => rebound = s, forceRefresh: true);
-                        if (rebound && !string.IsNullOrEmpty(ep.Origin)) continue;
-                    }
-                    done?.Invoke(null, 0, ep.Kind == ExternalEndpointKind.LocalBoundService
-                        ? "无法连接本机插件服务，请重试"
-                        : "无法连接外部媒体源，请确认服务已启动且处于同一网络");
-                    yield break;
-                }
-
-                if (req.responseCode == 401 || req.responseCode == 403)
-                {
-                    done?.Invoke(null, req.responseCode, "外部源鉴权失败，请检查口令或令牌");
-                    yield break;
-                }
-
                 JObject parsed = null;
                 if (!string.IsNullOrWhiteSpace(text))
                 {
                     try { parsed = JObject.Parse(text); }
                     catch (JsonException) { }
                 }
+                bool retryLocal = connectionError || authError;
+                bool forceRefresh = true;
+#if ABPLAYER_PICO && !UNITY_EDITOR
+                if (Superseded())
+                {
+                    done?.Invoke(null, 0, "外部源请求已更新");
+                    yield break;
+                }
+                if (local)
+                {
+                    var failure = parsed?["error"] as JObject;
+                    retryLocal = ExternalSourceRules.CanRetryLocalRequest(method, pathAndQuery,
+                        connectionError ? 0 : req.responseCode, (string)failure?["code"], (string)failure?["action"]);
+                    forceRefresh = bindingRevision == ep.BindingRevision;
+                    if (authError && !retryLocal)
+                    {
+                        done?.Invoke(parsed, req.responseCode, ExtractServerError(parsed, "请检查外部源登录状态"));
+                        yield break;
+                    }
+                    if (connectionError && !retryLocal && forceRefresh)
+                        store.RecheckLocalBindingOnNextRequest();
+                }
+#endif
+                if (attempt == 0 && ep.Kind == ExternalEndpointKind.LocalBoundService && retryLocal)
+                {
+                    bool rebound = false;
+                    string bindError = "";
+                    yield return store.EnsureLocalBound(ep, (s, e) => { rebound = s; bindError = e; }, forceRefresh);
+                    if (rebound && !string.IsNullOrEmpty(ep.Origin)) continue;
+                    done?.Invoke(null, req.responseCode, string.IsNullOrEmpty(bindError) ? "无法连接本机插件服务，请重试" : bindError);
+                    yield break;
+                }
+                if (authError && attempt == 0 && ep.Kind == ExternalEndpointKind.RemoteHttp &&
+                    ep.AuthMode == ExternalSourceRules.AuthPassword && !string.IsNullOrEmpty(ep.Secret))
+                {
+                    store.ClearSessionCookie();
+                    bool loginOk = false;
+                    string loginErr = "";
+                    yield return LoginGateway(ep, (s, m) => { loginOk = s; loginErr = m; });
+                    if (loginOk) continue;
+                    done?.Invoke(null, req.responseCode, loginErr);
+                    yield break;
+                }
+
+                if (connectionError)
+                {
+                    done?.Invoke(null, 0, ep.Kind == ExternalEndpointKind.LocalBoundService
+                        ? "无法连接本机插件服务，请重试"
+                        : "无法连接外部媒体源，请确认服务已启动且处于同一网络");
+                    yield break;
+                }
+
+                if (authError)
+                {
+                    done?.Invoke(null, req.responseCode, "外部源鉴权失败，请检查口令或令牌");
+                    yield break;
+                }
 
                 if (req.responseCode < 200 || req.responseCode >= 300)
                 {
                     string serverMsg = ExtractServerError(parsed, $"请求失败（HTTP {req.responseCode}）");
+#if ABPLAYER_PICO && !UNITY_EDITOR
+                    // Go transport errors may include a full signed origin URL.
+                    if (local && serverMsg.IndexOf("://", StringComparison.Ordinal) >= 0)
+                        serverMsg = $"插件访问上游服务失败，请稍后刷新（HTTP {req.responseCode}）";
+#endif
                     done?.Invoke(parsed, req.responseCode, serverMsg);
                     yield break;
                 }
@@ -338,7 +386,7 @@ namespace ABPlayer
         static string ExtractServerError(JObject obj, string fallback)
         {
             if (obj == null) return fallback;
-            string msg = (string)obj["error"]?["message"]
+            string msg = (string)(obj["error"] as JObject)?["message"]
                 ?? (string)obj["message"]
                 ?? (obj["error"]?.Type == JTokenType.String ? (string)obj["error"] : null);
             msg = (msg ?? "").Trim();

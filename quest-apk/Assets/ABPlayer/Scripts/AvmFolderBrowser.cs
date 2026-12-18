@@ -45,9 +45,13 @@ namespace ABPlayer
             "?limit=" + PageSize + "&offset=" + here.Start +
             (IsRoot ? "" : "&folder_id=" + CatalogTransport.Q(here.Id));
 
-        public static string PhotoPath(CatalogMedia item, bool stereo) =>
-            (stereo ? "/api/spatial/photos/" : "/api/quest/photos/") + item.PhotoId + "?library=" +
-            CatalogTransport.Q(item.LibraryId);
+        public static string PhotoPath(CatalogMedia item, bool stereo, bool thumbnail = false)
+        {
+            string path = (stereo ? "/api/spatial/photos/" : "/api/quest/photos/") + item.PhotoId +
+                "?library=" + CatalogTransport.Q(item.LibraryId);
+            if (thumbnail) return path + "&thumb=true";
+            return path;
+        }
 
         // Browse an adjacent page without changing the visible page on failure or cancellation.
         public AvmFolderBrowser Adjacent(int direction)

@@ -52,8 +52,7 @@ namespace ABPlayer
                 colorTween.Stop(this);
                 return;
             }
-            float dur = PassthroughFrostedPanel.IsHeadMovingNow() ? 0f : fadeDuration;
-            colorTween.Play(this, dur, t => targetText.color = Color.Lerp(from, to, t));
+            colorTween.Play(this, fadeDuration, t => targetText.color = Color.Lerp(from, to, t));
         }
 
         public void SetSelected(bool selected)

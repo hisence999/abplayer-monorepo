@@ -11,7 +11,11 @@ namespace ABPlayer
     /// Provides instant 90Hz hover & press highlights for catalog cards and author pills
     /// with zero 3072x2304 UIParent redraws, even during rapid head translation.
     /// </summary>
+#if ABPLAYER_PICO
+    [DefaultExecutionOrder(108)] // Set the ring pose before SharedOVROverlayCanvas captures at 110.
+#else
     [DefaultExecutionOrder(115)]
+#endif
     public sealed class CardHoverHaloOverlay : MonoBehaviour
     {
         struct HoverEntry
@@ -56,6 +60,53 @@ namespace ABPlayer
         HoverEntry current;
         bool showing;
         float opacity;
+#if ABPLAYER_PICO
+        SharedOVROverlayCanvas panel, ringLayer;
+        Vector4 previousSize, previousInner, previousRing, previousClip;
+        Color previousRim, previousHalo;
+
+        void SyncPicoRing(Vector4 size, Vector4 inner, Vector4 ring, Vector4 clip, Color rim, Color halo)
+        {
+            // A PXR overlay occludes the projection buffer. Keep the small ring
+            // above the catalog (-2), below popups (-5) and pointers (-10).
+            if (!SharedOVROverlayCanvas.XrActive) return;
+            if (!panel)
+            {
+                var parent = Interaction.CommonData.Instance?.UIParent;
+                if (parent) panel = parent.GetComponent<SharedOVROverlayCanvas>();
+            }
+            var layer = panel ? panel.Overlay : null;
+            if (!layer || panel.DrawsInWorld || layer.hidden || !layer.isOverlayVisible ||
+                layer.currentOverlayType != OVROverlay.OverlayType.Overlay)
+            {
+                if (ringLayer) ringLayer.enabled = false;
+                return;
+            }
+            if (!ringLayer)
+            {
+                ringLayer = gameObject.AddComponent<SharedOVROverlayCanvas>();
+                ringLayer.sourceRenderers = new Renderer[] { meshRenderer };
+                ringLayer.placement = OVROverlay.OverlayType.Overlay;
+                ringLayer.compositionDepth = -3;
+                ringLayer.captureLayer = OverlayCaptureLayers.CardHover;
+                ringLayer.textureResolution = new Vector2Int(768, 512);
+                ringLayer.boundsPadding = 0.001f;
+            }
+            ringLayer.SetViewer(viewerCamera);
+            ringLayer.enabled = true;
+            // Property blocks do not raise uGUI dirty events. Motion alone
+            // moves the quad without repainting the library or ring.
+            if (size == previousSize && inner == previousInner && ring == previousRing &&
+                clip == previousClip && rim == previousRim && halo == previousHalo) return;
+            previousSize = size;
+            previousInner = inner;
+            previousRing = ring;
+            previousClip = clip;
+            previousRim = rim;
+            previousHalo = halo;
+            ringLayer.RequestImmediateRedraw();
+        }
+#endif
 
         public static CardHoverHaloOverlay Create(Func<bool> canShow)
         {
@@ -282,7 +333,11 @@ namespace ABPlayer
             // Coplanar with UIParent (Queue 3000) relying on Queue Transparent+5 (3005)
             // for ordering so close viewing distances have zero parallax misalignment.
             Transform qt = quadNode.transform;
+#if ABPLAYER_PICO
+            transform.SetPositionAndRotation(center, current.target.rotation);
+#else
             qt.SetPositionAndRotation(center, current.target.rotation);
+#endif
             qt.localScale = new Vector3(scaleW, scaleH, 1f);
 
             Vector4 clipUv = new Vector4(-1f, -1f, 2f, 2f);
@@ -314,9 +369,20 @@ namespace ABPlayer
             ResolveThemeColors(current, out Color rimColor, out Color haloColor, out float effectiveHaloAlpha);
             props.SetColor(ColorId, rimColor);
             props.SetColor(HaloColorId, haloColor);
-            props.SetVector(SizeId, new Vector4(outerW, outerH, current.outerRadiusPx, 1.5f));
-            props.SetVector(InnerId, new Vector4(rect.width, rect.height, current.innerRadiusPx, current.cutoutInner ? 1f : 0f));
-            props.SetVector(RingId, new Vector4(current.rimWidthPx, current.rimAlpha, effectiveHaloAlpha, opacity));
+            var size = new Vector4(outerW, outerH, current.outerRadiusPx, 1.5f);
+            var inner = new Vector4(rect.width, rect.height, current.innerRadiusPx, current.cutoutInner ? 1f : 0f);
+            var ring = new Vector4(current.rimWidthPx, current.rimAlpha, effectiveHaloAlpha, opacity);
+            props.SetVector(SizeId, size);
+            props.SetVector(InnerId, inner);
+            props.SetVector(RingId, ring);
+#if ABPLAYER_PICO
+            // Ignore viewport edges beyond the shader's 1.5 px antialiasing region.
+            clipUv.x = Mathf.Max(clipUv.x, -2f / outerW);
+            clipUv.y = Mathf.Max(clipUv.y, -2f / outerH);
+            clipUv.z = Mathf.Min(clipUv.z, 1f + 2f / outerW);
+            clipUv.w = Mathf.Min(clipUv.w, 1f + 2f / outerH);
+            SyncPicoRing(size, inner, ring, clipUv, rimColor, haloColor);
+#endif
             props.SetVector(ClipUvId, clipUv);
             meshRenderer.SetPropertyBlock(props);
             meshRenderer.enabled = true;

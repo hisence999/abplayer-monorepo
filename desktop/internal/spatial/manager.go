@@ -90,7 +90,7 @@ type Manager struct {
 // NewManager creates a spatial-3d-server manager.
 func NewManager(cfg config.Settings, rt *bootstrap.RuntimeManager, onChange func()) *Manager {
 	if cfg.SpatialPort <= 0 {
-		cfg.SpatialPort = config.DefaultSpatialPort
+		cfg.SpatialPort = config.SpatialPort()
 	}
 	m := &Manager{
 		dir:        strings.TrimSpace(cfg.SpatialDir),
@@ -135,7 +135,7 @@ func (m *Manager) Configure(cfg config.Settings) {
 func (m *Manager) Observe(online bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.child.Observe(online)
+	m.child.Observe(online && !config.IsPicoTest())
 }
 
 func (m *Manager) Ownership() service.Ownership {
@@ -205,6 +205,12 @@ func resolveStorage(cfg config.Settings) storagePaths {
 	if !filepath.IsAbs(cache) {
 		cache = filepath.Join(data, "cache")
 	}
+	if config.IsPicoTest() {
+		// Keep explicit in-app choices, but ignore shell overrides that may
+		// redirect the test version to a live cache or model directory.
+		return storagePaths{root: root, data: data, cache: cache, models: models,
+			nunif: filepath.Join(data, "vendor", "nunif")}
+	}
 	return storagePaths{
 		root:           root,
 		data:           data,
@@ -250,7 +256,7 @@ func installedModel(path string) bool {
 
 func subtitleModel(paths storagePaths) string {
 	requested := ""
-	if !paths.staging {
+	if !paths.staging && !config.IsPicoTest() {
 		requested = strings.TrimSpace(os.Getenv("SPATIAL_SUBTITLE_MODEL"))
 	}
 	if filepath.IsAbs(requested) && installedModel(requested) {
@@ -282,6 +288,9 @@ func (m *Manager) Start(cfg config.Settings, libraryID string) error {
 	rt := m.runtime
 	m.mu.Unlock()
 
+	if err := service.CheckTestPort(cfg, port); err != nil {
+		return err
+	}
 	if dir == "" {
 		return errors.New("未配置 PC 3D 转换目录")
 	}
@@ -332,7 +341,9 @@ func (m *Manager) Start(cfg config.Settings, libraryID string) error {
 		stdout.Close()
 		return errors.New("服务配置已变更或桌面已关闭")
 	}
-	err = m.child.Start(cmd)
+	if err = service.CheckTestPort(cfg, port); err == nil {
+		err = m.child.Start(cmd)
+	}
 	m.mu.Unlock()
 	if err != nil {
 		stdout.Close()

@@ -4,6 +4,27 @@ using Xunit;
 public class ExternalSourceRulesRegressions
 {
     [Theory]
+    [InlineData("GET", "/api/v1/modes/a/feed", 502, "upstream", "retry", true)]
+    [InlineData("GET", "/api/v1/modes/b/feed", 504, "timeout", "retry", true)]
+    [InlineData("GET", "/api/v1/modes", 0, null, null, true)]
+    [InlineData("GET", "/api/v1/modes", 401, "unauthorized", "none", true)]
+    [InlineData("GET", "/api/v1/modes", 401, "need_login", "login", false)]
+    [InlineData("GET", "/api/v1/modes", 403, "need_verify", "login", false)]
+    [InlineData("GET", "/api/v1/modes", 502, "need_proxy", "proxy", false)]
+    [InlineData("GET", "/api/v1/modes", 502, "upstream", "none", false)]
+    [InlineData("POST", "/api/v1/play", 502, "upstream", "retry", true)]
+    [InlineData("POST", "/api/v1/play", 504, "timeout", "retry", true)]
+    [InlineData("POST", "/api/v1/play", 0, null, null, false)]
+    [InlineData("POST", "/api/v1/play", 404, "not_found", "none", false)]
+    [InlineData("POST", "/api/v1/auth/a/logout", 502, "upstream", "retry", false)]
+    [InlineData("POST", "/api/v1/auth/a/qr", 0, null, null, false)]
+    public void LocalRetryRequiresASafeRequestOrExplicitRejection(string method, string path,
+        long status, string code, string action, bool retry)
+    {
+        Assert.Equal(retry, ExternalSourceRules.CanRetryLocalRequest(method, path, status, code, action));
+    }
+
+    [Theory]
     [InlineData("http://192.0.2.10:8080", true, "http://192.0.2.10:8080")]
     [InlineData("https://example.com/", true, "https://example.com")]
     [InlineData("198.51.100.2:9000", true, "http://198.51.100.2:9000")]

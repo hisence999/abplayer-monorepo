@@ -7,7 +7,10 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// USB device selection drives both APK installation and pairing.
+// renderSyncPage unifies all Quest 3 device actions:
+// 1) PC <-> Quest connection beam + one-click zero-plaintext push (Bilibili + AVM + 3D)
+// 2) Payload cards (Bilibili DPAPI QR login, AVM origin/token, Spatial 3D origin)
+// 3) Quest APK GitHub Release updater & local APK installer (clean secondary section)
 func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 	a.mu.Lock()
 	a.invalidateChangedPairingLocked()
@@ -32,7 +35,7 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 		if !d.OnlineHeadset() {
 			continue
 		}
-		label := d.DisplayModel() + " · " + d.Serial
+		label := d.Model + " · " + d.Serial
 		devices = append(devices, label)
 		if dev != nil && dev.Serial == d.Serial {
 			selected = label
@@ -71,8 +74,8 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 	questOn := dev != nil
 	pairedDone := done || wirelessReady
 	questShort := pairedModel
-	if questOn && strings.TrimSpace(dev.DisplayModel()) != "" {
-		questShort = dev.DisplayModel()
+	if questOn && strings.TrimSpace(dev.Model) != "" {
+		questShort = dev.Model
 	}
 
 	ui.Scroll(c.Key("sync-page-scroll")).Fill().Scrollbars(false).Children(func() {
@@ -97,9 +100,6 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 							devTitle = questShort
 							devSub = fmt.Sprintf("已识别 · 已授权 USB 调试 · %s", dev.Serial)
 							subCol = pal.TextSecondary
-						case len(devices) > 0:
-							devTitle = "请选择头显"
-							devSub = "在下方选择安装与同步使用的 USB 设备"
 						case ws.live:
 							devTitle = pairedModel + " · 局域网无线连接"
 							if ws.active {
@@ -191,7 +191,7 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 				a.renderHeadsetAuthHelpCard(c, pal, "sync-hs-auth-help", adbAuthBusy, adbAuthStatus)
 			}
 
-			// Card 2: Headset APK install / update
+			// Card 2: Quest APK install / update
 			a.renderApkSection(c, pal)
 
 			// Card 3: One-click sync action
@@ -227,7 +227,6 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 							{"avm", "重试电脑连接", ack.Results.Avm.Failed()},
 							{"spatial", "重试 PC 3D 转换", ack.Results.Spatial.Failed()},
 							{"bilibili", "重试 B 站", ack.Results.Bilibili.Failed()},
-							{"external", "重试第三方源", ack.Results.ExternalFailed()},
 						} {
 							if item.failed && pillButton(c, "retry-"+item.id, pal, iconRefresh, item.label, false, apkBusy || busy) {
 								a.retryPairing(item.id)

@@ -1,4 +1,4 @@
-#if UNITY_EDITOR
+#if ABPLAYER_PICO && UNITY_EDITOR
 using System;
 using System.IO;
 using UnityEditor;
@@ -13,71 +13,6 @@ namespace ABPlayer
     // The player path has no CPU readbacks. These synchronous reads only run in the editor.
     internal sealed partial class EnvironmentFilmLight
     {
-        static void CheckConcertWings(Camera camera, FixedVenueAdapter venue, Func<Color[]> render)
-        {
-            // Draw the actual stage black while retaining its depth. Compare the
-            // text and translucent bubbles against the same view with no stage.
-            var screen=venue.panel.transform;
-            var seat=camera.transform.position;
-            var rotation=camera.transform.rotation;
-            float fov=camera.fieldOfView;
-            var saved=new MaterialPropertyBlock();
-            venue.room.GetPropertyBlock(saved);
-            var block=new MaterialPropertyBlock();
-            block.SetVector("_VenueLighting",Vector4.zero);
-            block.SetFloat("_BroadcastLive",1);
-            venue.room.SetPropertyBlock(block);
-            using var wings=new DanmakuMeshRenderer(venue.transform);
-            try
-            {
-                camera.fieldOfView=55;
-                camera.transform.rotation=Quaternion.Euler(-16,0,0);
-                var items=new ActiveDanmaku[10];
-                for (int i=0;i<items.Length;i++)
-                    items[i]=new ActiveDanmaku { Side=i%2, LaneIndex=i/2, VisualSlot=i/2,
-                        Text="演唱会弹幕测试", Color=Color.white, Alpha=1 };
-                var (flat,original)=DanmakuController.FlatWingPlane(screen,null);
-                CheckThat(original==1 && (flat-screen.position+screen.forward*.012f).sqrMagnitude<1e-9f,
-                    "Non-concert wing placement changed");
-                foreach (float lean in new[] { 0f,-.24f,.24f })
-                {
-                    camera.transform.position=seat+Vector3.right*lean;
-                    var (origin,scale)=DanmakuController.FlatWingPlane(screen,camera.transform);
-                    wings.Transform.SetPositionAndRotation(origin,screen.rotation);
-                    wings.RebuildMesh(items,5,4*scale,.54f*scale,(screen.lossyScale.x*.5f+.50f)*scale,
-                        -1.8f*scale,1,false);
-                    CheckThat(wings.ActiveBubbleCount==10 && wings.ActiveQuadCount>40,"Missing concert test messages");
-                    foreach (float eye in new[] { -.032f,.032f })
-                    {
-                        camera.transform.position=seat+Vector3.right*(lean+eye);
-                        venue.room.enabled=false;
-                        var reference=render();
-                        venue.room.enabled=true;
-                        var visible=render();
-                        int left=0,right=0,blocked=0;
-                        for (int i=0;i<reference.Length;i++)
-                        {
-                            float value=reference[i].grayscale;
-                            if (value>.08f)
-                            {
-                                if (i%640<320) left++; else right++;
-                            }
-                            if (value>.001f && visible[i].grayscale<value*.9f) blocked++;
-                        }
-                        Debug.Log($"[FilmLight] Starsea lean={lean} eye={eye} text={left}/{right} occluded={blocked}");
-                        CheckThat(left>30 && right>30 && blocked==0,"Concert geometry covered the wing messages");
-                    }
-                }
-            }
-            finally
-            {
-                venue.room.enabled=true;
-                venue.room.SetPropertyBlock(saved);
-                camera.transform.SetPositionAndRotation(seat,rotation);
-                camera.fieldOfView=fov;
-            }
-        }
-
         public static void Check()
         {
             if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null)
@@ -98,6 +33,7 @@ namespace ABPlayer
             {
                 CheckThat(Power(0,1)==Power(1,1) && Power(0,1)>0, "Screen output survives zero room brightness");
                 CheckPlaybackLighting();
+                CheckPipelines();
                 CheckThat(test.Prepare(), "Filter creation");
                 camera.scene = scene;
                 camera.clearFlags = CameraClearFlags.SolidColor;
@@ -118,29 +54,6 @@ namespace ABPlayer
                     sheet=new Texture2D(1920,1080,TextureFormat.RGB24,false,true);
                     display=new Material(Shader.Find("Unlit/Texture")) { mainTexture=input };
                 }
-                static void CheckLakeTarget(ObsidianLake.LakeSky lake, RenderTexture caller)
-                {
-                    var previous=RenderTexture.active;
-                    try
-                    {
-                        RenderTexture.active=caller;
-                        lake.Render(22f);
-                        var sky=Shader.GetGlobalTexture("_LakeSkyTex") as RenderTexture;
-                        CheckThat(sky && sky.IsCreated() && RenderTexture.active==caller,"Aurora changed the caller's target");
-                        lake.enabled=false;
-                        CheckThat(!sky && RenderTexture.active==caller,"Leaving the lake detached another target");
-                        lake.enabled=true;
-                        var second=Shader.GetGlobalTexture("_LakeSkyTex") as RenderTexture;
-                        CheckThat(second && second.IsCreated(),"Lake target not recreated");
-                        RenderTexture.active=second;
-                        lake.enabled=false;
-                        CheckThat(!second && RenderTexture.active==null,"Lake released a bound target");
-                        lake.enabled=true;
-                        Debug.Log("[FilmLight] Lake render target restored, released and recreated");
-                    }
-                    finally { RenderTexture.active=previous; }
-                }
-
                 void Fill(int packing, bool swapped, bool black = false, bool camp = false, bool white = false, bool photo = false)
                 {
                     var data = new Color32[128*64];
@@ -212,6 +125,22 @@ namespace ABPlayer
                         foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
                             foreach (var mat in renderer.sharedMaterials)
                                 if (mat) CheckThat(mat.shader && !ShaderUtil.ShaderHasError(mat.shader),desc.id+" "+mat.name);
+                        if (desc.id=="mist-meadow" || desc.id=="mist-meadow-wheat")
+                        {
+                            bool wheat=desc.id=="mist-meadow-wheat";
+                            long indices=0;
+                            int meshes=0;
+                            foreach (var filter in root.GetComponentsInChildren<MeshFilter>(true))
+                            {
+                                var mesh=filter.sharedMesh;
+                                if (!mesh || !(wheat ? mesh.name.StartsWith("WheatSector_") : AssetDatabase.GetAssetPath(mesh).EndsWith("/MeadowBlades.asset"))) continue;
+                                indices+=mesh.GetIndexCount(0);
+                                meshes++;
+                            }
+                            CheckThat(meshes==(wheat ? 8 : 1) && indices>0 && indices/3<=(wheat ? 25600 : 17000),
+                                desc.id+" PICO near field meshes="+meshes+" triangles="+indices/3);
+                            Debug.Log($"[FilmLight] {desc.id} vegetation: {indices/3} triangles in {meshes} meshes");
+                        }
                         var adapter=root.GetComponent<VirtualEnvironmentAdapter>();
                         Vector3 center= new(0,1.65f,2.5f), right=Vector3.right*1.5f, up=Vector3.up*.85f;
                         bool fixedRoom = root.TryGetComponent<FixedVenueAdapter>(out var venue);
@@ -233,8 +162,6 @@ namespace ABPlayer
                             adapter.OnEnvironmentEnter(new EnvironmentEnterContext(desc,root.transform,manager));
                             adapter.OnFilmLinkChanged(true);
                         }
-                        if (desc.id=="obsidian-lake")
-                            CheckLakeTarget(root.GetComponentInChildren<ObsidianLake.LakeSky>(true),target);
                         camera.transform.position=Vector3.up*(fixedRoom ? FixedVenueAdapter.EyeHeight : 1.6f);
                         Color[] Render(bool gamma)
                         {
@@ -324,6 +251,8 @@ namespace ABPlayer
                             return Render(false);
                         }
                         var normal=Capture(false,true,0,catalogView:true,slider:BrightnessController.DEFAULT_BRIGHTNESS);
+                        if (desc.id=="obsidian-lake")
+                            CheckLakeTarget(root.GetComponentInChildren<ObsidianLake.LakeSky>(true),target);
                         var rolling=screening ? Capture(false,true,0) : null;
                         // These two rooms animate their own lights instead of using
                         // the standard venue brightness curve.
@@ -411,12 +340,19 @@ namespace ABPlayer
                         CheckThat(floor < ambient*.22 && lit>1.65*floor,"Black/white immersion in "+desc.id);
                         if (adapter is PelagicAdapter)
                             CheckWater(normal,off,white,left,rightFrame);
+                        if (desc.id=="starsea")
+                        {
+                            test.Stop();
+                            CheckConcertWings(camera,venue,()=>Render(false));
+                        }
                         if (screening)
                         {
                             double movie=0;
                             foreach (var pixel in rolling) movie+=pixel.grayscale;
                             CheckThat(movie<ambient*.22 && floor<movie*.65 && floor>movie*.55,
                                 "Screening room must restore its house lights on exit and retain film exposure");
+                            CheckVideoSweep(camera,venue.panel,catalog.FindById("table-08"),desc,
+                                catalog.GetDefaultPassthrough(),()=>Render(false));
                         }
                         if (sheet)
                         {
@@ -433,11 +369,6 @@ namespace ABPlayer
                             Object.DestroyImmediate(rowImage);
                         }
                         CheckThat(energy>1 && peak>.0001f && direction>1,"Spatial film response in "+desc.id);
-                        if (desc.id=="starsea")
-                        {
-                            test.Stop();
-                            CheckConcertWings(camera,venue,()=>Render(false));
-                        }
                         if (!fixedRoom)
                         {
                             // The film is paused. Moving its source alone must change the light.
@@ -474,9 +405,6 @@ namespace ABPlayer
                                 sheet.SetPixels(640*side,360*row,640,360,Render(true));
                             }
                         }
-                        if (desc.id=="exhibit-07")
-                            CheckVenueTransition(camera,venue.panel,catalog.FindById("table-08"),desc,
-                                catalog.GetDefaultPassthrough());
                         if (fixedRoom) count++;
                         else { free++; adapter.OnEnvironmentExit(); }
                     }
@@ -589,6 +517,71 @@ namespace ABPlayer
             }
         }
 
+        static void CheckConcertWings(Camera camera, FixedVenueAdapter venue, Func<Color[]> render)
+        {
+            // Draw the actual stage black while retaining its depth. Compare the
+            // text and translucent bubbles against the same view with no stage.
+            var screen=venue.panel.transform;
+            var seat=camera.transform.position;
+            var rotation=camera.transform.rotation;
+            float fov=camera.fieldOfView;
+            var saved=new MaterialPropertyBlock();
+            venue.room.GetPropertyBlock(saved);
+            var block=new MaterialPropertyBlock();
+            block.SetVector("_VenueLighting",Vector4.zero);
+            block.SetFloat("_BroadcastLive",1);
+            venue.room.SetPropertyBlock(block);
+            using var wings=new DanmakuMeshRenderer(venue.transform);
+            try
+            {
+                camera.fieldOfView=55;
+                camera.transform.rotation=Quaternion.Euler(-16,0,0);
+                var items=new ActiveDanmaku[10];
+                for (int i=0;i<items.Length;i++)
+                    items[i]=new ActiveDanmaku { Side=i%2, LaneIndex=i/2, VisualSlot=i/2,
+                        Text="演唱会弹幕测试", Color=Color.white, Alpha=1 };
+                var (flat,original)=DanmakuController.FlatWingPlane(screen,null);
+                CheckThat(original==1 && (flat-screen.position+screen.forward*.012f).sqrMagnitude<1e-9f,
+                    "Non-concert wing placement changed");
+                foreach (float lean in new[] { 0f,-.24f,.24f })
+                {
+                    camera.transform.position=seat+Vector3.right*lean;
+                    var (origin,scale)=DanmakuController.FlatWingPlane(screen,camera.transform);
+                    wings.Transform.SetPositionAndRotation(origin,screen.rotation);
+                    wings.RebuildMesh(items,5,4*scale,.54f*scale,(screen.lossyScale.x*.5f+.50f)*scale,
+                        -1.8f*scale,1,false);
+                    CheckThat(wings.ActiveBubbleCount==10 && wings.ActiveQuadCount>40,"Missing concert test messages");
+                    foreach (float eye in new[] { -.032f,.032f })
+                    {
+                        camera.transform.position=seat+Vector3.right*(lean+eye);
+                        venue.room.enabled=false;
+                        var reference=render();
+                        venue.room.enabled=true;
+                        var visible=render();
+                        int left=0,right=0,blocked=0;
+                        for (int i=0;i<reference.Length;i++)
+                        {
+                            float value=reference[i].grayscale;
+                            if (value>.08f)
+                            {
+                                if (i%640<320) left++; else right++;
+                            }
+                            if (value>.001f && visible[i].grayscale<value*.9f) blocked++;
+                        }
+                        Debug.Log($"[FilmLight] Starsea lean={lean} eye={eye} text={left}/{right} occluded={blocked}");
+                        CheckThat(left>30 && right>30 && blocked==0,"Concert geometry covered the wing messages");
+                    }
+                }
+            }
+            finally
+            {
+                venue.room.enabled=true;
+                venue.room.SetPropertyBlock(saved);
+                camera.transform.SetPositionAndRotation(seat,rotation);
+                camera.fieldOfView=fov;
+            }
+        }
+
         static void CheckPlaybackLighting()
         {
             var state=new VirtualEnvironmentManager.PlaybackLighting();
@@ -616,6 +609,173 @@ namespace ABPlayer
                 frame.ApplyPlaybackLighting(1);
                 CheckThat(idle.EnvironmentBrightness>frame.EnvironmentBrightness && idle.HouseDimming==0f &&
                     ScreenPower(in idle)==0f && ScreenPower(in frame)>1f,"Playback range and light at "+slider);
+            }
+        }
+
+        static void CheckPipelines()
+        {
+            var states=Resources.Load<UnityEngine.Experimental.Rendering.GraphicsStateCollection>(
+                VirtualEnvironmentTransition.PipelinePath);
+            CheckThat(states && states.runtimePlatform==RuntimePlatform.Android &&
+                states.graphicsDeviceType==GraphicsDeviceType.Vulkan && states.totalGraphicsStateCount>0,
+                "Missing PICO Vulkan graphics states");
+            var variants=new System.Collections.Generic.List<UnityEngine.Experimental.Rendering.GraphicsStateCollection.ShaderVariant>();
+            var draws=new System.Collections.Generic.List<UnityEngine.Experimental.Rendering.GraphicsStateCollection.GraphicsState>();
+            states.GetVariants(variants);
+            int stereo=0,mono=0;
+            foreach (var variant in variants)
+            {
+                CheckThat(variant.shader,"Missing environment shader in prewarm collection");
+                draws.Clear();
+                states.GetGraphicsStatesForVariant(variant,draws);
+                foreach (var draw in draws)
+                    if (draw.multiviewCount==2) stereo++;
+                    else mono++;
+            }
+            CheckThat(stereo>0 && mono>0 && stereo+mono==states.totalGraphicsStateCount,"Incomplete eye or capture states");
+            Debug.Log($"[FilmLight] PICO warmup variants={variants.Count} stereo={stereo} mono={mono}");
+        }
+
+        static void CheckLakeTarget(ObsidianLake.LakeSky lake, RenderTexture caller)
+        {
+            var previous=RenderTexture.active;
+            try
+            {
+                RenderTexture.active=caller;
+                lake.Render(22f);
+                var sky=Shader.GetGlobalTexture("_LakeSkyTex") as RenderTexture;
+                CheckThat(sky && sky.IsCreated() && RenderTexture.active==caller,"Aurora changed the caller's target");
+                lake.enabled=false;
+                CheckThat(!sky && RenderTexture.active==caller,"Leaving the lake detached another target");
+                lake.enabled=true;
+                var second=Shader.GetGlobalTexture("_LakeSkyTex") as RenderTexture;
+                CheckThat(second && second.IsCreated(),"Lake target not recreated");
+                RenderTexture.active=second;
+                lake.enabled=false;
+                CheckThat(!second && RenderTexture.active==null,"Lake released a bound target");
+                lake.enabled=true;
+                Debug.Log("[FilmLight] Lake render target restored, released and recreated");
+            }
+            finally { RenderTexture.active=previous; }
+        }
+
+        // Exercise the real dome and movie shaders. Alternating the test colour
+        // also catches an outgoing snapshot covering a still visible renderer.
+        static void CheckVideoSweep(Camera camera, Renderer panel, VirtualEnvironmentDescriptor from,
+            VirtualEnvironmentDescriptor to, VirtualEnvironmentDescriptor passthrough, Func<Color[]> render)
+        {
+            var budget=new VirtualEnvironmentTransition.WarmupBudget();
+            for (int i=0;i<30;i++) CheckThat(!budget.Step(true,1f/90),"Premature graphics warmup");
+            CheckThat(!budget.Step(false,1f/90),"Warmup continued into playback");
+            for (int i=0;i<30;i++) CheckThat(!budget.Step(true,1f/90),"Idle interval was not reset");
+            CheckThat(!budget.Step(true,.045f),"Warmup on a long frame");
+            for (int i=0;i<46;i++) budget.Step(true,1f/90);
+            CheckThat(budget.Step(true,1f/90) && !budget.Step(false,1f/90),"Warmup idle gating");
+            var go=new GameObject("Film transition probe");
+            go.transform.SetParent(panel.transform.root,false);
+            var film=new Material(Shader.Find("Unlit/SpatialVideo")) { mainTexture=Texture2D.whiteTexture };
+            var oldMaterial=panel.sharedMaterial;
+            bool oldEnabled=panel.enabled;
+            try
+            {
+                var dome=go.AddComponent<VirtualEnvironmentTransition>();
+                dome.Initialize();
+                var glass=go.AddComponent<VirtualEnvironmentGlassCapture>();
+                glass.Initialize(VirtualEnvironmentManager.EnvironmentRenderLayer);
+                Vector3 origin=camera.transform.position;
+                CheckThat(!VirtualEnvironmentTransition.StaleCapture(.15f,.04f*Vector3.right) &&
+                    VirtualEnvironmentTransition.StaleCapture(.30f,Vector3.zero), "Stale outgoing capture age");
+                // A replaced request must never reveal a partly collected cube.
+                for (int face=0;face<3;face++) CheckThat(!dome.PrepareSource(glass,origin,true),"Premature load capture");
+                dome.DiscardSource();
+                for (int face=0;face<6;face++) CheckThat(!dome.PrepareSource(glass,origin,true),"Incomplete source cube");
+                CheckThat(dome.PrepareSource(glass,origin,true),"Repeated capture while waiting for prefab");
+                var moved=origin+.15f*Vector3.right;
+                for (int face=0;face<6;face++) CheckThat(!dome.PrepareSource(glass,moved),"Stale source after movement");
+                CheckThat(dome.PrepareSource(glass,moved),"Fresh capture did not complete");
+                dome.DiscardSource();
+                for (int face=0;face<6;face++) CheckThat(!dome.PrepareSource(glass,origin,true),"Early reveal");
+                CheckThat(dome.PrepareSource(glass,origin),"Ready prefab must reuse its completed capture");
+                Debug.Log("[FilmLight] Overlapping load, cancellation, stale position and completed snapshot verified");
+                CheckThat(dome.Begin(from,to,Vector3.forward,0,true),"Outgoing environment capture");
+                go.transform.position=camera.transform.position;
+                var veil=go.GetComponent<MeshRenderer>();
+                CheckThat(veil.enabled && veil.gameObject.scene==panel.gameObject.scene &&
+                    veil.sharedMaterial.renderQueue<film.renderQueue,"Dome must render behind the movie");
+                film.SetFloat("_ScreenZTest",(float)CompareFunction.Always);
+                panel.sharedMaterial=film;
+                panel.enabled=true;
+                var point=camera.WorldToScreenPoint(panel.transform.position);
+                int center=(int)point.x + 640*(int)point.y;
+                for (int step=0;step<=10;step++)
+                {
+                    veil.sharedMaterial.SetFloat("_Progress",step*.1f);
+                    Color signal=step%2==0 ? Color.red : Color.blue;
+                    film.SetVector("_VideoToneGain",signal);
+                    var seen=render()[center];
+                    CheckThat(Mathf.Abs(seen.r-signal.r)+Mathf.Abs(seen.b-signal.b)<.01f,
+                        $"Transition covered the movie at step {step}: {seen}");
+                }
+                Debug.Log("[FilmLight] Live movie pixels verified at all 11 transition samples");
+                // The last covered frame must show the destination at its native
+                // resolution, identical to disabling the dome entirely.
+                panel.enabled=false;
+                var last=render();
+                dome.Stop();
+                var uncovered=render();
+                float residual=0;
+                for (int i=0;i<last.Length;i++)
+                {
+                    var delta=last[i]-uncovered[i];
+                    residual=Mathf.Max(residual,Mathf.Abs(delta.r));
+                    residual=Mathf.Max(residual,Mathf.Abs(delta.g));
+                    residual=Mathf.Max(residual,Mathf.Abs(delta.b));
+                }
+                CheckThat(residual<1f/255,"Transition left a low-resolution image on the destination");
+                Debug.Log($"[FilmLight] Destination vs uncovered, max RGB delta={residual}");
+                var group=new GameObject("First draw probe");
+                group.transform.SetParent(go.transform,false);
+                MeshRenderer Part(Material material)
+                {
+                    var child=new GameObject("Part");
+                    child.transform.SetParent(group.transform,false);
+                    var r=child.AddComponent<MeshRenderer>();
+                    r.sharedMaterial=material;
+                    return r;
+                }
+                var a=Part(film);
+                var b=Part(veil.sharedMaterial);
+                var c=Part(film);
+                var hidden=Part(film);
+                hidden.forceRenderingOff=true;
+                void Enter()
+                {
+                    CheckThat(dome.Begin(passthrough,from,Vector3.forward,0,false),"Begin cold draw");
+                    dome.StageMaterials(group);
+                }
+                Enter();
+                CheckThat(a.forceRenderingOff==c.forceRenderingOff && b.forceRenderingOff!=a.forceRenderingOff,
+                    "Stage one shared material at a time");
+                dome.Stop();
+                CheckThat(!a.forceRenderingOff && !b.forceRenderingOff && hidden.forceRenderingOff,"Restore on cancellation");
+                Enter();
+                CheckThat(b.forceRenderingOff!=a.forceRenderingOff,"Cancellation must not mark materials ready");
+                CheckThat(!dome.Advance(false) && dome.NormalizedProgress==0 && !a.forceRenderingOff &&
+                    !b.forceRenderingOff && !c.forceRenderingOff,"Keep the source opaque through the final cold draw");
+                dome.Advance(false);
+                dome.Stop();
+                Enter();
+                CheckThat(!a.forceRenderingOff && !b.forceRenderingOff && !c.forceRenderingOff && hidden.forceRenderingOff,
+                    "Skip repeat staging without enabling hidden renderers");
+                dome.Stop();
+                Debug.Log("[FilmLight] Staged materials, cancellation and warm reentry verified");
+            }
+            finally
+            {
+                panel.enabled=oldEnabled;
+                panel.sharedMaterial=oldMaterial;
+                Object.DestroyImmediate(film);
+                Object.DestroyImmediate(go);
             }
         }
 
@@ -702,83 +862,6 @@ namespace ABPlayer
         static void CheckThat(bool ok,string message)
         {
             if (!ok) throw new InvalidOperationException("[FilmLight] "+message);
-        }
-
-        static void CheckVenueTransition(Camera camera, Renderer panel, VirtualEnvironmentDescriptor from,
-            VirtualEnvironmentDescriptor to, VirtualEnvironmentDescriptor passthrough)
-        {
-            var go=new GameObject("Film transition probe");
-            go.transform.SetParent(panel.transform.root,false);
-            var film=new Material(Shader.Find("Unlit/SpatialVideo")) { mainTexture=Texture2D.whiteTexture };
-            try
-            {
-                var dome=go.AddComponent<VirtualEnvironmentTransition>();
-                dome.Initialize();
-                var glass=go.AddComponent<VirtualEnvironmentGlassCapture>();
-                glass.Initialize(VirtualEnvironmentManager.EnvironmentRenderLayer);
-                Vector3 origin=camera.transform.position;
-                CheckThat(!VirtualEnvironmentTransition.StaleCapture(.15f,.04f*Vector3.right) &&
-                    VirtualEnvironmentTransition.StaleCapture(.30f,Vector3.zero), "Stale outgoing capture age");
-                // A replaced request must never reveal a partly collected cube.
-                for (int face=0;face<3;face++) CheckThat(!dome.PrepareSource(glass,origin,true),"Premature load capture");
-                dome.DiscardSource();
-                for (int face=0;face<6;face++) CheckThat(!dome.PrepareSource(glass,origin,true),"Incomplete source cube");
-                CheckThat(dome.PrepareSource(glass,origin,true),"Repeated capture while waiting for prefab");
-                var moved=origin+.15f*Vector3.right;
-                for (int face=0;face<6;face++) CheckThat(!dome.PrepareSource(glass,moved),"Stale source after movement");
-                CheckThat(dome.PrepareSource(glass,moved),"Fresh capture did not complete");
-                dome.DiscardSource();
-                dome.WarmStorage();
-                for (int face=0;face<6;face++) CheckThat(!dome.PrepareSource(glass,origin,true),"Early reveal");
-                CheckThat(dome.PrepareSource(glass,origin),"Ready prefab must reuse its completed capture");
-                Debug.Log("[FilmLight] Overlapping load, cancellation, stale position and completed snapshot verified");
-                CheckThat(dome.Begin(from,to,Vector3.forward,0,true),"Outgoing environment capture");
-                go.transform.position=camera.transform.position;
-                var veil=go.GetComponent<MeshRenderer>();
-                CheckThat(veil.enabled,"No outgoing environment dome");
-                dome.Stop();
-                var group=new GameObject("First draw probe");
-                group.transform.SetParent(go.transform,false);
-                MeshRenderer Part(Material material)
-                {
-                    var child=new GameObject("Part");
-                    child.transform.SetParent(group.transform,false);
-                    var r=child.AddComponent<MeshRenderer>();
-                    r.sharedMaterial=material;
-                    return r;
-                }
-                var a=Part(film);
-                var b=Part(veil.sharedMaterial);
-                var c=Part(film);
-                var hidden=Part(film);
-                hidden.forceRenderingOff=true;
-                void Enter()
-                {
-                    CheckThat(dome.Begin(passthrough,from,Vector3.forward,0,false),"Begin cold draw");
-                    dome.StageMaterials(group);
-                }
-                Enter();
-                CheckThat(a.forceRenderingOff==c.forceRenderingOff && b.forceRenderingOff!=a.forceRenderingOff,
-                    "Stage one shared material at a time");
-                dome.Stop();
-                CheckThat(!a.forceRenderingOff && !b.forceRenderingOff && hidden.forceRenderingOff,"Restore on cancellation");
-                Enter();
-                CheckThat(b.forceRenderingOff!=a.forceRenderingOff,"Cancellation must not mark materials ready");
-                CheckThat(!dome.Advance(false) && dome.NormalizedProgress==0 && !a.forceRenderingOff &&
-                    !b.forceRenderingOff && !c.forceRenderingOff,"Keep the source opaque through the final cold draw");
-                dome.Advance(false);
-                dome.Stop();
-                Enter();
-                CheckThat(!a.forceRenderingOff && !b.forceRenderingOff && !c.forceRenderingOff && hidden.forceRenderingOff,
-                    "Skip repeat staging without enabling hidden renderers");
-                dome.Stop();
-                Debug.Log("[FilmLight] Staged materials, cancellation and warm reentry verified");
-            }
-            finally
-            {
-                Object.DestroyImmediate(film);
-                Object.DestroyImmediate(go);
-            }
         }
     }
 }

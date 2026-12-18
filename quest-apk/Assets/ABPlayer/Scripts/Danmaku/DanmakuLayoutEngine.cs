@@ -94,6 +94,7 @@ namespace ABPlayer
                 if (displayMode == value) return;
                 displayMode = value;
                 ClearActive();
+                hasLastPts = false;
             }
         }
 
@@ -222,13 +223,17 @@ namespace ABPlayer
             ClearActive();
             nextCursor = 0;
             lastPtsMs = -1L;
+            hasLastPts = false;
             totalDroppedForCollision = 0;
         }
 
         public void ClearActive()
         {
-            // Re-enable at the same position by reseeding the visible window.
+#if ABPLAYER_PICO
+            // Re-enabling at the same time must repopulate the visible window.
+            // Keep the loaded segments and reset only the scheduling cursor.
             hasLastPts = false;
+#endif
             for (int i = 0; i < active.Count; i++)
             {
                 active[i].Text = null;

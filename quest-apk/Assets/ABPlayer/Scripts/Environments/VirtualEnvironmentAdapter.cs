@@ -23,6 +23,7 @@ namespace ABPlayer
         public bool ImmersiveRelightEnabled;
         public float ImmersiveRelightBlend;
 
+#if ABPLAYER_PICO || UNITY_EDITOR
         internal bool UsePlaybackLighting;
         internal float PlaybackBlend;
 
@@ -39,6 +40,7 @@ namespace ABPlayer
             ImmersiveRelightBlend *= PlaybackBlend;
             ImmersiveRelightEnabled &= PlaybackBlend > 0f;
         }
+#endif
 
         // Immersion leaves less steady light even at the top of the slider.
         // At the bottom, preserve the near-black room and independent emitter.
@@ -46,12 +48,16 @@ namespace ABPlayer
         {
             get
             {
+#if ABPLAYER_PICO
                 float dark = 1f - Mathf.Clamp01(EnvironmentBrightness);
                 float square = dark * dark;
                 float blend = Mathf.Clamp01(ImmersiveRelightBlend);
                 if (UsePlaybackLighting)
                     return .08f * PlaybackBlend + blend * (.19f + .73f * square * square);
                 return blend * square * square;
+#else
+                return ImmersiveRelightBlend;
+#endif
             }
         }
     }

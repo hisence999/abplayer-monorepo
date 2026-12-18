@@ -69,4 +69,65 @@
 
 ## 开发者构建
 
+### PICO Space Pro 测试版
+
+在 PICO 开发环境中加载 `tools\env.cmd`，进入本仓库根目录。开发环境需要 Unity 6000.0.85f2、PICO XR 6.3.2、OpenXR 1.16.1 和同版本的 `examples/UnityOpenXR` 模板。
+
+构建测试桌面前，在当前终端将 `ABPLAYER_PICO_CERT_SHA256` 设为受信任的 PICO 开发签名证书的 SHA-256 指纹（64 位十六进制）。从已确认的开发证书获取指纹，不从待安装的新 APK 导入。仅 `-PicoTest` 需要此参数。
+
+```bat
+py -3 scripts\build_pico.py
+pwsh -NoProfile -File scripts\build_desktop.ps1 -PicoTest
+copy /Y desktop\dist\ABPlayer-Desktop-PICO-Test.exe "%PICO_ROOT%\outputs\"
+```
+
+两端共用源文件，PICO 的平台差异由 `ABPLAYER_PICO` 与构建脚本控制。只改仓库内的源码和 .meta。构建会同步到 `%PICO_ROOT%\work\abplayer\pico-apk`，保留独立 Library。可加 `--prepare` 仅同步，或加 `--check` 进行 Unity 场景校验。两个工程串行构建。
+
+PICO 的「雾气草原」和「雾气麦浪草原」使用 `quest-apk/Tools/PicoMeadows` 下的轻量资源。构建时按 `Assets` 相对路径替换，沿用原预制体和 GUID。更新植被时应同时核对网格、材质和着色器的 UV 布局。在生成的 PICO 工程运行 `ABPlayer.EnvironmentFilmLight.Check` 可检查植被三角形数、影片联动和退出播放后的环境亮度。
+
+需要实机排查时用 `py -3 scripts\build_pico.py --field-debug` 生成同签名的诊断包。首页右上角点 LOG 记录数据，点 REC 同时申请录屏，再点停止。抓取手追卡顿优先用 LOG。文件和拉取命令见 [FieldDebugRecorder](quest-apk/Assets/Modules/FieldDebugRecorder/README.md)。普通构建和模拟器回放包默认排除这组诊断组件。
+
+将测试 EXE 和 `ABPlayer-PICO.apk` 放在同一目录，连接 Space Pro 后选择本地安装。PICO 沿用包名 `com.abplayer.vr`，同版本号也可以手动覆盖。安装后桌面会比较单包文件的 SHA-256。分包、系统改写或无法读取时，界面只确认包名和版本，不能据此判断内容一致。签名冲突时请换用同签名包，桌面不会自动卸载，手动卸载会删除头显内的应用数据。
+
+测试桌面可连接 Space Pro 或 Quest，只允许本地安装。启动时强制使用 `%LOCALAPPDATA%\ABPlayer-PICO-Test` 和 18770、18790 端口，不继承已有的 `ABPLAYER_DATA_DIR`。模拟器联调需要显式设置 `ABPLAYER_PICO_EMULATOR_SERIAL`。
+
+首次联调时先佩戴头显完成系统空间确认，再进入首页。空间数据用于定位墙面与天窗，普通播放无需授权。徒手操作需要允许手势追踪。定位方式跟随 PICO 系统，播放器不再保存单独的偏好。系统关闭眼动、未获得眼动权限或眼动不可用时，用手指向目标并捏合确认。
+
+播放平面影片时，选「空间环境」→「雾灰放映室」。入座后正对约 3.28 米宽的固定幕布，播放时室内灯渐暗，暂停后部分回亮，退出播放恢复照明。「电影氛围联动」控制影片在软包、地毯和家具上的反光。音频选「屏幕锚定」并开启「跟随场景混响」，可按左右落地箱和中置箱的位置模拟声源，配合吸音小厅的短混响。
+
+Space Pro（B3110，代号 Swan）的系统透视目前只做亮度控制。PICO SDK 6.3 的 Video Seethrough 文档将 Project Swan 列为不支持透视特效的设备。2026-12-16 的真机对照中，PICO 和 FB 透视扩展均已启用，开启特效返回成功，提交 LUT 时 `xrPassthroughLayerSetStylePICO` 返回 `XR_ERROR_FEATURE_UNSUPPORTED`。SDK 6.3.2 为 OpenXR 应用生成 `pvr.app.type=vr`，`enable_scene_anchor=1` 用于查询房间。系统或 SDK 更新后，复测须确认色表提交成功、实景颜色可逆变化且影片颜色稳定。仅凭扩展存在或特效开关成功无法判断 LUT 生效。
+
+手部定位和手柄显示射线，眼动定位只显示落点。眼动命中按钮或开关后，落点会向控件内部吸附。保持捏合时用手拖动，视线移动不会改选目标。进度条和网页保留连续定位。
+
+PICO OS 6.3 的系统交互模式由空间运行时写入 `spatial_interaction_model`。播放器只读该值，仅在已验证的眼手模式（3）且获得有效眼动姿态时使用视线。手柄（4）、纯手（5）和未知值均不会启用视线定位。升级系统时应对照系统当前模式和 `[PICO input]` 日志复核这些编号。
+
+排查启动时，先用 `adb -s <序列号> shell dumpsys activity activities` 查看 `mFocusedApp`。系统边界确认、权限页和播放器是独立窗口。进入 AB Player 后，在应用日志中依次查 `ABPlayerRig` 的跟踪位置、`ABPlayerCanvas` 的首页合成、`ABPlayerDisplay` 的实际刷新率，以及 `PicoVideo` 的解码尺寸和提交频率。测试离线 3D 与实时 3D 时分开记录来源分辨率、实际每眼尺寸和持续帧率。
+
+#### PICO 自动回归
+
+构建和 `--check` 都会运行 180 帧合成头动、双眼投影与错误注入检查。下列命令不会自动安装或授权。按 [PICO 官方指南](https://developer.picoxr.com/document/pico-unity-quickstart/pdc-basic-info/) 打开开发者模式和 USB 调试，接入数据线并在头显内确认这台电脑。在 PICO 开发终端执行 `adb devices -l`，用目标设备的序列号替换 `SERIAL`。
+
+```bat
+py -3 scripts/pico_xr_check.py --serial emulator-5582
+py -3 scripts/pico_media_check.py --serial emulator-5582 --stress
+py -3 scripts/pico_xr_check.py --serial SERIAL --require-motion --seconds 25
+py -3 scripts/pico_xr_check.py --serial SERIAL --visual-tour
+py -3 scripts/pico_xr_check.py --serial SERIAL --light-status
+py -3 scripts/pico_replay.py --serial emulator-5582 --presets pico-visuals pico-scenes relight-no-room relight-mesh
+```
+
+- 首页检查按两秒窗口记录双眼提交参数、位置和角度漂移、提交频率与帧间隔。保持面板固定。任一窗口偏移超过 1 毫米或旋转超过 0.1 度会报错。可用 `--min-hz` 限制提交频率和帧间隔，包含启动后的首个采样窗口。普通启动不启用采样。
+- `--require-motion` 要求窗口内头位变化至少 2 厘米或转动至少 5 度。退出码 0 表示所选检查通过，1 表示出错，2 表示样本不足、设备休眠或系统接管。测到的是交给合成器的数据，双眼最终画面和舒适度仍需佩戴验证。
+- 仅真机可显式加 `--stayon` 临时唤醒。设备端退出时还原插电保活原值，主机读回校验。原本休眠时测试结束会在系统桌面或空间确认页恢复休眠。系统空间确认仍需在头显内完成。
+- `--visual-tour` 适用于已唤醒的 Space Pro 或模拟器。先安装 `scripts/build_pico.py --replay` 生成的同版本 Debug 包，准备好 FFmpeg 和 Tier 1 测试环境。保持播放器关闭、系统桌面在前台。脚本经 USB 临时映射 18791、18792 两个回环端口，播放合成片，自动演示透视、染光、黑曜湖、内外羽化、随 3D 联动和返回透视，结束后关闭本次启动的播放器并移除自己的映射。只核对播放器状态，不截屏、不读取房间数据、不请求空间权限。
+- PICO 透视平面播放沿用 Quest 的整帧均色、普通和沉浸两种亮度曲线及屏幕边缘羽化。开启「沉浸染光」无需相机或空间数据权限。点选「海景天窗」时才会申请空间权限。
+- 仅 B3110 真机诊断包（`--field-debug`）提供「设置」→「单测色温」。在透视空间观察白墙，单独提交一次色温 +50，5 秒后关闭特效。按实际观感点「有变色」或「无变色」。设置页和 `[PicoColourProbe]` 日志分别列出接口返回、肉眼观察及运行时可用扩展中的深度和光照估计项。
+- PICO 构建可用 `PICO_OPENXR_INCLUDE` 指定包含 `openxr/openxr.h` 的官方头文件目录。默认优先使用工作区中提供 XR_PICO_spatial_sensing 的 PICOOpenXR 头文件，只有旧版原生 SDK 时改用 Unity SDK 查询房间。
+- 透视播放由系统合成视频。系统助手接管输入且播放器仍可见时，保留已就绪的视频层。进入虚拟环境后，画面和环境一起画进左右眼，实时 3D 沿用原来的深度和视频配对。返回透视时等待视频层完成新一次交换。
+- `--light-status` 读取 Debug 进程的房间网格和旧版屏幕扩散状态。用 `pico-visuals` 检查两种亮度曲线、原生调色未启用，以及切换房间数据前后透视亮度是否一致。
+- `pico_replay.py` 仅运行于模拟器，也使用上述 Debug 包。`pico-input-switch` 用合成输入检查相邻按钮防抖、捏合锁定、无眼动时的手部定位、手柄与手势切换、网页和拖动取消。`pico-visuals` 对同一暂停画面采样，检查内外羽化、单侧缺色、视频内部色偏、关闭恢复和模拟房间切换。`pico-scenes` 检查自由场景、固定座席与透视往返。
+- `pico_media_check.py` 仅允许 PICO 模拟器。需要 FFmpeg 支持 libx265 且 18770 端口空闲。合成片与取样画面只在内存中处理。依次核对 2D、左右 3D、全景和来回切换的画面色条、解码日志和进程，`--stress` 追加 4K60 与 8K24 输入。模拟器的输出尺寸及播放帧率不代表真机。
+
+### Quest 构建
+
 源码分为 [Windows 桌面](desktop/)、[AVM](services/avm/)、[Spatial](services/spatial/) 和 [Quest Unity 工程](quest-apk/)。按 [AGENTS.md](AGENTS.md) 准备独立数据目录后，可运行 `pwsh -NoProfile -File scripts/build_desktop.ps1` 和 `pwsh -NoProfile -File scripts/build_apk.ps1` 构建开发包；正式签名构建见 [发布说明](docs/blueprint/WAVE-3-PERF-UX-AND-RELEASE.md) 与 `scripts/build_release.ps1 -LocalSigning`。

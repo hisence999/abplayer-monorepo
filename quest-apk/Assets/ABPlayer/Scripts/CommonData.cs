@@ -153,8 +153,14 @@ namespace ABPlayer.Interaction
             _instance = this;
         }
 
-        private static bool IsHandActive(Oculus.Interaction.HandActiveState state)
+        private static bool IsHandActive(CommonData inst, bool left)
         {
+#if ABPLAYER_PICO
+            var rig = GetOVRCameraRig();
+            var pinch = rig ? (left ? rig.leftPinch : rig.rightPinch) : null;
+            return pinch && pinch.Active;
+#else
+            var state = left ? inst.leftHandActiveState : inst.rightHandActiveState;
             if (state == null || !Application.isPlaying) return false;
             try
             {
@@ -164,6 +170,7 @@ namespace ABPlayer.Interaction
             {
                 return false;
             }
+#endif
         }
 
         public static Transform getCurrentRayIntertactorSelectingTransform()
@@ -171,11 +178,11 @@ namespace ABPlayer.Interaction
             CommonData inst = EnsureInstance();
             if (inst == null) return null;
 
-            if (IsHandActive(inst.rightHandActiveState) &&
+            if (IsHandActive(inst, false) &&
                 inst.rightHandRayInteractor != null && inst.rightHandRayInteractor.State == Oculus.Interaction.InteractorState.Select)
                 return inst.rightHandRayInteractor.transform;
 
-            if (IsHandActive(inst.leftHandActiveState) &&
+            if (IsHandActive(inst, true) &&
                 inst.leftHandRayInteractor != null && inst.leftHandRayInteractor.State == Oculus.Interaction.InteractorState.Select)
                 return inst.leftHandRayInteractor.transform;
 
@@ -217,11 +224,11 @@ namespace ABPlayer.Interaction
                 return null;
             }
 
-            if (IsHandActive(inst.rightHandActiveState) &&
+            if (IsHandActive(inst, false) &&
                 inst.rightHandRayInteractor != null && inst.rightHandRayInteractor.State == Oculus.Interaction.InteractorState.Select)
                 return inst.rightHandRaycasterCursorVisual;
 
-            if (IsHandActive(inst.leftHandActiveState) &&
+            if (IsHandActive(inst, true) &&
                 inst.leftHandRayInteractor != null && inst.leftHandRayInteractor.State == Oculus.Interaction.InteractorState.Select)
                 return inst.leftHandRaycasterCursorVisual;
 
@@ -231,6 +238,12 @@ namespace ABPlayer.Interaction
             if (inst.leftControllerRayInteractor != null && inst.leftControllerRayInteractor.State == Oculus.Interaction.InteractorState.Select)
                 return inst.leftControllerRaycasterCursorVisual;
 
+#if ABPLAYER_PICO
+            if (IsHandActive(inst, false) && inst.rightHandRayInteractor && inst.rightHandRayInteractor.State == InteractorState.Hover)
+                return inst.rightHandRaycasterCursorVisual;
+            if (IsHandActive(inst, true) && inst.leftHandRayInteractor && inst.leftHandRayInteractor.State == InteractorState.Hover)
+                return inst.leftHandRaycasterCursorVisual;
+#endif
             return inst.rightControllerRaycasterCursorVisual != null
                 ? inst.rightControllerRaycasterCursorVisual
                 : inst.leftControllerRaycasterCursorVisual;
@@ -292,8 +305,14 @@ namespace ABPlayer.Interaction
         public const float MaxScaleFraction = 5.0f;
         public const float MinDistance = 0.5f;
         public const float MaxDistance = 5.0f;
+#if ABPLAYER_PICO
+        // Increase the initial convergence distance without shrinking the visible UI.
+        public const float DefaultDistance = 1.7f;
+        public const float DefaultScale = 0.58f * DefaultDistance / 1.15f;
+#else
         public const float DefaultDistance = 1.15f;
         public const float DefaultScale = 0.58f;
+#endif
         public const float DefaultVerticalDrop = 0.06f;
         public const float MaxPlacementUpPitchDegrees = 6.0f;
         public const float MaxPlacementDownPitchDegrees = 4.0f;

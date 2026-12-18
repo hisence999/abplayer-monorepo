@@ -13,7 +13,7 @@ namespace ABPlayer
         PhotoCells photoCells;
         PhotoView photo;
         PhotoToolbar photoToolbar;
-        const string PhotoDeviceKey = "abp.photo.on_device";
+        internal const string PhotoDeviceKey = "abp.photo.on_device";
 
         static readonly CatalogMedia NextPagePhotoPlaceholder = new() { Title = "下一页图片" };
         static readonly CatalogMedia PrevPagePhotoPlaceholder = new() { Title = "上一页图片" };
@@ -137,7 +137,7 @@ namespace ABPlayer
                 tile.Cover.gameObject.SetActive(!folder);
                 if (folder) home.Network.Covers.Unbind(tile.Cover);
                 else home.Network.Covers.Bind(tile.Cover,
-                    home.Repository.Avm.Asset(AvmFolderBrowser.PhotoPath(item, false) + "&thumb=true"), null);
+                    home.Repository.Avm.Asset(AvmFolderBrowser.PhotoPath(item, false, thumbnail: true)), null);
             }
 
             public override void ReturnObject(Transform cell)
@@ -1087,7 +1087,12 @@ namespace ABPlayer
             {
                 using var request = UnityWebRequestTexture.GetTexture(url, options);
                 view.Request = request;
+#if ABPLAYER_PICO
+                // A first 4K-per-eye request can include model loading and engine setup.
+                request.timeout = stereo ? 150 : 20;
+#else
                 request.timeout = stereo ? 120 : 20;
+#endif
                 request.redirectLimit = 0;
                 string token = Network.Connections.TokenForRequest(Network.avmOrigin, url);
                 if (token.Length > 0) request.SetRequestHeader("X-Access-Token", token);

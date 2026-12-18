@@ -1,12 +1,15 @@
 using System;
+#if !ABPLAYER_PICO
 using Meta.XR;
+#endif
 using UnityEngine;
 using UnityEngine.Android;
 
 namespace ABPlayer
 {
-    public class PassthroughCameraCaptureManager : MonoBehaviour
+    public partial class PassthroughCameraCaptureManager : MonoBehaviour
     {
+#if !ABPLAYER_PICO
         const string CameraPermission = "horizonos.permission.HEADSET_CAMERA";
         const int TargetCameraFramerate = 12;
         const float IdlePauseSeconds = 2.5f;
@@ -180,5 +183,6 @@ namespace ABPlayer
                 }
             }
         }
+#endif
     }
 }

@@ -3,9 +3,7 @@ using UnityEngine;
 namespace ObsidianLake
 {
     // Owns the aurora sky texture shared by the sky dome and the lake reflections.
-    // Runs after VirtualEnvironmentManager.LateUpdate (order 85) so head-motion deferral
-    // uses the current frame's movement state before triggering periodic aurora blits.
-    [ExecuteAlways, DisallowMultipleComponent, DefaultExecutionOrder(90)]
+    [ExecuteAlways, DisallowMultipleComponent]
     public sealed class LakeSky : MonoBehaviour
     {
         [SerializeField] Material auroraPass;
@@ -16,10 +14,10 @@ namespace ObsidianLake
         float auroraTurn = 6f;
         [SerializeField, Tooltip("Degrees per minute the stars and Milky Way turn around the pole.")]
         float starTurn = 2f;
-        [SerializeField, Range(8f, 60f), Tooltip("Aurora texture refreshes per second. The lake ripples still move every frame.")]
-        float refreshRate = 12f;
+        [SerializeField, Range(10f, 60f), Tooltip("Aurora texture refreshes per second. The lake ripples still move every frame.")]
+        float refreshRate = 20f;
 
-        const int Width = 512, Height = 128;
+        const int Width = 1024, Height = 256;
         static readonly Vector3 Pole = new Vector3(0f, Mathf.Sin(50f * Mathf.Deg2Rad), -Mathf.Cos(50f * Mathf.Deg2Rad));
         static readonly int SkyTex = Shader.PropertyToID("_LakeSkyTex");
         static readonly int LakeTime = Shader.PropertyToID("_LakeTime");
@@ -35,27 +33,8 @@ namespace ObsidianLake
         float runtimeBrightnessScale = 1f;
         float runtimeFilmTint = -1f;
         bool hasRuntimeAtmosphereRender;
-        bool deferPeriodicRefresh;
 
         public float EffectiveAuroraBrightness => auroraBrightness * runtimeBrightnessScale;
-
-        public void SetHeadMoving(bool moving) => deferPeriodicRefresh = moving;
-
-        float EffectiveRefreshRate()
-        {
-            float rate = Application.platform == RuntimePlatform.Android
-                ? Mathf.Min(refreshRate, 12f)
-                : refreshRate;
-            return Mathf.Max(rate, 1f);
-        }
-
-        float CurrentRefreshInterval()
-        {
-            float interval = 1f / EffectiveRefreshRate();
-            // Defer periodic aurora blits briefly (up to 4x interval ~= 0.33s, <0.03 deg drift)
-            // during active head translation so lateral movement stays free of blit spikes.
-            return deferPeriodicRefresh ? interval * 4f : interval;
-        }
 
         public void SetRuntimeAtmosphere(float brightnessScale, float filmTintOverride)
         {
@@ -66,13 +45,12 @@ namespace ObsidianLake
             runtimeBrightnessScale = nextScale;
             runtimeFilmTint = nextTint;
             if (!changed || !isActiveAndEnabled) return;
-            // Sync immediately on EditMode, cold start, or the first runtime atmosphere push after OnEnable
-            // (so the opening frame never flashes default 1.0 brightness); throttle subsequent smooth fades
-            // to the strict CurrentRefreshInterval() cadence.
-            if (!Application.isPlaying || !sky || !hasRuntimeAtmosphereRender || sinceRefresh >= CurrentRefreshInterval())
+            // Apply the first authored level immediately. Later fade updates can
+            // share the periodic blit without lowering the 20 Hz sky cadence.
+            if (!Application.isPlaying || !sky || !hasRuntimeAtmosphereRender)
             {
-                hasRuntimeAtmosphereRender = true;
                 Render(clock);
+                hasRuntimeAtmosphereRender = true;
             }
         }
 
@@ -81,14 +59,9 @@ namespace ObsidianLake
             runtimeBrightnessScale = 1f;
             runtimeFilmTint = -1f;
             hasRuntimeAtmosphereRender = false;
-            deferPeriodicRefresh = false;
         }
 
-        void OnEnable()
-        {
-            hasRuntimeAtmosphereRender = false;
-            Render(clock);
-        }
+        void OnEnable() => Render(clock);
 
         void OnDisable()
         {
@@ -109,13 +82,7 @@ namespace ObsidianLake
             clock += Time.deltaTime;
             sinceRefresh += Time.deltaTime;
             Shader.SetGlobalFloat(LakeTime, clock);
-        }
-
-        void LateUpdate()
-        {
-            if (!Application.isPlaying) return;
-            if (sinceRefresh >= CurrentRefreshInterval())
-                Render(clock);
+            if (sinceRefresh >= 1f / refreshRate) Render(clock);
         }
 
         public void Render(float time)

@@ -28,6 +28,15 @@
     #include <jni.h>
     #include <sys/resource.h>
     #include <sys/syscall.h>
+    #include <sys/system_properties.h>
+    #if defined(__aarch64__)
+      #include <cerrno>
+      #include <cstdarg>
+      #include <elf.h>
+      #include <fcntl.h>
+      #include <link.h>
+      #include <sys/mman.h>
+    #endif
   #endif
 #endif
 
@@ -40,6 +49,9 @@
 #include "litert/c/litert_tensor_buffer.h"
 
 namespace {
+
+static_assert(sizeof(AbpDepthResultMeta) == 48 && sizeof(AbpDepthEngineInfo) == 36,
+              "Depth ABI must match the sequential C# output records");
 
 double now_ms() {
     using clk = std::chrono::steady_clock;
@@ -109,6 +121,155 @@ std::mutex& litert_init_mutex() {
     static auto* s_init_mu = new std::mutex();
     return *s_init_mu;
 }
+
+#if defined(__ANDROID__) && defined(__aarch64__)
+bool is_pico_space_emulator() {
+    char value[PROP_VALUE_MAX]{};
+    __system_property_get("ro.product.device", value);
+    if (std::strcmp(value, "pico_spaceos_emulator_x86_64") == 0) return true;
+    __system_property_get("ro.product.model", value);
+    return std::strcmp(value, "swan_x86_64") == 0 || std::strcmp(value, "swan x86_64") == 0;
+}
+
+using Open2Fn = int (*)(const char*, int);
+using OpenFn = int (*)(const char*, int, ...);
+Open2Fn g_litert_real_open2 = nullptr;
+OpenFn g_litert_real_open = nullptr;
+
+bool is_emu_cpu_index2_sysfs(const char* path) {
+    return path &&
+           std::strncmp(path, "/sys/devices/system/cpu/cpu", 27) == 0 &&
+           std::strstr(path, "/cache/index2/") != nullptr;
+}
+
+int litert_emu_open2(const char* path, int flags) {
+    if (is_emu_cpu_index2_sysfs(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return g_litert_real_open2(path, flags);
+}
+
+int litert_emu_open(const char* path, int flags, ...) {
+    if (is_emu_cpu_index2_sysfs(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    if ((flags & O_CREAT) != 0
+#ifdef O_TMPFILE
+        || (flags & O_TMPFILE) == O_TMPFILE
+#endif
+    ) {
+        va_list ap;
+        va_start(ap, flags);
+        const mode_t mode = static_cast<mode_t>(va_arg(ap, unsigned int));
+        va_end(ap);
+        return g_litert_real_open(path, flags, mode);
+    }
+    return g_litert_real_open(path, flags);
+}
+
+// On the PICO x86_64 emulator (ARM64 via houdini64), libLiteRt.so's bundled ARM64 cpuinfo
+// allocates a 2-entry L2 cache array in pass 1 (no ARM MIDR in x86 /proc/cpuinfo) and then
+// unconditionally writes one entry per virtual CPU from /sys/devices/system/cpu/cpu*/cache/index2/*
+// in pass 2, overflowing 128 bytes past the 64-byte Scudo chunk. Real ARM64 devices do not expose
+// those x86 sysfs nodes (ENOENT). Guarding only libLiteRt.so's PLT slots on the emulator matches
+// real-device ENOENT behavior and keeps the full LiteRT compiled-model path intact.
+void install_litert_emulator_cpuinfo_guard(void* any_litert_sym) {
+    if (!any_litert_sym) return;
+    Dl_info dli{};
+    if (!dladdr(any_litert_sym, &dli) || !dli.dli_fbase) return;
+
+    struct Ctx {
+        void* fbase;
+        void** open2_slot;
+        void** open_slot;
+    } ctx{dli.dli_fbase, nullptr, nullptr};
+
+    dl_iterate_phdr(
+        [](struct dl_phdr_info* info, size_t, void* data) -> int {
+            auto* c = static_cast<Ctx*>(data);
+            if (reinterpret_cast<void*>(info->dlpi_addr) != c->fbase) return 0;
+
+            const Elf64_Dyn* dyn = nullptr;
+            uintptr_t max_vaddr = 0;
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+                const auto& ph = info->dlpi_phdr[i];
+                if (ph.p_type == PT_LOAD) {
+                    const uintptr_t end = ph.p_vaddr + ph.p_memsz;
+                    if (end > max_vaddr) max_vaddr = end;
+                } else if (ph.p_type == PT_DYNAMIC) {
+                    dyn = reinterpret_cast<const Elf64_Dyn*>(info->dlpi_addr + ph.p_vaddr);
+                }
+            }
+            if (!dyn) return 1;
+
+            auto resolve = [&](Elf64_Addr v) -> uintptr_t {
+                return (v < max_vaddr) ? (info->dlpi_addr + v) : v;
+            };
+
+            const Elf64_Sym* symtab = nullptr;
+            const char* strtab = nullptr;
+            const Elf64_Rela* jmprel = nullptr;
+            size_t pltrelsz = 0;
+            for (; dyn->d_tag != DT_NULL; ++dyn) {
+                switch (dyn->d_tag) {
+                    case DT_SYMTAB:
+                        symtab = reinterpret_cast<const Elf64_Sym*>(resolve(dyn->d_un.d_ptr));
+                        break;
+                    case DT_STRTAB:
+                        strtab = reinterpret_cast<const char*>(resolve(dyn->d_un.d_ptr));
+                        break;
+                    case DT_JMPREL:
+                        jmprel = reinterpret_cast<const Elf64_Rela*>(resolve(dyn->d_un.d_ptr));
+                        break;
+                    case DT_PLTRELSZ:
+                        pltrelsz = static_cast<size_t>(dyn->d_un.d_val);
+                        break;
+                    default:
+                        break;
+                }
+            }
+            if (!symtab || !strtab || !jmprel || pltrelsz == 0) return 1;
+
+            const size_t count = pltrelsz / sizeof(Elf64_Rela);
+            for (size_t i = 0; i < count; ++i) {
+                if (ELF64_R_TYPE(jmprel[i].r_info) != R_AARCH64_JUMP_SLOT) continue;
+                const uint32_t sidx = ELF64_R_SYM(jmprel[i].r_info);
+                const char* name = strtab + symtab[sidx].st_name;
+                if (std::strcmp(name, "__open_2") == 0) {
+                    c->open2_slot = reinterpret_cast<void**>(info->dlpi_addr + jmprel[i].r_offset);
+                } else if (std::strcmp(name, "open") == 0) {
+                    c->open_slot = reinterpret_cast<void**>(info->dlpi_addr + jmprel[i].r_offset);
+                }
+            }
+            return 1;
+        },
+        &ctx);
+
+    const long pg_raw = sysconf(_SC_PAGESIZE);
+    if (pg_raw <= 0) return;
+    const size_t pg = static_cast<size_t>(pg_raw);
+
+    auto patch_slot = [&](void** slot, auto replacement, auto& real_fn) -> bool {
+        if (!slot || !*slot) return false;
+        void* repl = reinterpret_cast<void*>(replacement);
+        if (*slot == repl) return true;
+        const uintptr_t page = reinterpret_cast<uintptr_t>(slot) & ~(pg - 1u);
+        if (mprotect(reinterpret_cast<void*>(page), pg, PROT_READ | PROT_WRITE) != 0) return false;
+        real_fn = reinterpret_cast<decltype(replacement)>(*slot);
+        std::atomic_thread_fence(std::memory_order_release);
+        *slot = repl;
+        mprotect(reinterpret_cast<void*>(page), pg, PROT_READ);
+        return true;
+    };
+
+    const bool ok_open2 = patch_slot(ctx.open2_slot, &litert_emu_open2, g_litert_real_open2);
+    const bool ok_open = patch_slot(ctx.open_slot, &litert_emu_open, g_litert_real_open);
+    log_info("PICO emulator: guarded libLiteRt cpuinfo index2 sysfs probes (open2=%d open=%d)",
+             ok_open2 ? 1 : 0, ok_open ? 1 : 0);
+}
+#endif
 
 // Dynamically loaded LiteRT 2.4.1 C API table (works identically on Android ARM64 & Windows x86_64).
 struct LiteRtApi {
@@ -250,6 +411,11 @@ private:
             std::string p(info.dli_fname);
             size_t slash = p.find_last_of('/');
             if (slash != std::string::npos) detected_lib_dir = p.substr(0, slash);
+        }
+#endif
+#if defined(__ANDROID__) && defined(__aarch64__)
+        if (is_pico_space_emulator()) {
+            install_litert_emulator_cpuinfo_guard(reinterpret_cast<void*>(CreateEnvironment));
         }
 #endif
         loaded = true;

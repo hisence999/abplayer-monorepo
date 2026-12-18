@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"ab-player-desktop/internal/config"
 )
 
 // The release gate runs the same verifier as the downloaded-APK path, in
@@ -28,6 +30,26 @@ func TestSignedReleaseAPK(t *testing.T) {
 	got, err := verifiedSigner(path)
 	if err != nil || !validDigest(pin) || !strings.EqualFold(got, pin) {
 		t.Fatalf("desktop verifier rejected release: signer=%q err=%v", got, err)
+	}
+}
+
+func TestPicoDeniesReleaseNetwork(t *testing.T) {
+	old := config.DefaultOutputProfile
+	t.Cleanup(func() { config.DefaultOutputProfile = old })
+	config.DefaultOutputProfile = "pico_space_pro"
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("PICO release check issued unexpected request %s", r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	defer s.Close()
+	u := NewUpdater()
+	u.origin, u.certPin = s.URL, strings.Repeat("1", 64)
+	rel := &ReleaseInfo{Repo: "test/test", APKAsset: &ReleaseAsset{Name: "ABPlayer-Release.apk"}}
+	if _, err := u.FetchLatest(t.Context(), rel.Repo); err == nil || !strings.Contains(err.Error(), "本地更新") {
+		t.Fatal(err)
+	}
+	if _, err := u.DownloadReleaseAPK(t.Context(), rel, t.TempDir(), nil); err == nil || !strings.Contains(err.Error(), "本地更新") {
+		t.Fatal(err)
 	}
 }
 
@@ -125,6 +147,24 @@ func TestSignedAPK(t *testing.T) {
 	if want := os.Getenv("ABPLAYER_TEST_CERT_SHA256"); want != "" && !strings.EqualFold(got, want) {
 		t.Fatal("signer mismatch")
 	}
+	t.Log("Verified signer SHA256", got)
+	oldQuest, oldPico := ReleaseCertSHA256, PicoCertSHA256
+	t.Cleanup(func() { ReleaseCertSHA256, PicoCertSHA256 = oldQuest, oldPico })
+	ReleaseCertSHA256, PicoCertSHA256 = strings.Repeat("0", 64), got
+	if VerifyLocalSignature(path, true) != nil || VerifyLocalSignature(path, false) == nil {
+		t.Fatal("platform-specific signer check failed")
+	}
+	ReleaseCertSHA256, PicoCertSHA256 = got, strings.Repeat("0", 64)
+	if VerifyLocalSignature(path, true) == nil || VerifyLocalSignature(path, false) != nil {
+		t.Fatal("Quest key cannot authorize a PICO install")
+	}
+	oldProfile := config.DefaultOutputProfile
+	t.Cleanup(func() { config.DefaultOutputProfile = oldProfile })
+	config.DefaultOutputProfile = "pico_space_pro"
+	PicoCertSHA256 = ""
+	if VerifyLocalSignature(path, true) == nil {
+		t.Fatal("PICO test EXE without a signing pin must fail closed")
+	}
 }
 
 func TestDiscoverLocalAPK(t *testing.T) {
@@ -151,22 +191,19 @@ func TestDiscoverLocalAPK(t *testing.T) {
 	if err := os.WriteFile(oldPicked, []byte("PK\x03\x04old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if got := discoverForPlatform(exeDir, "", "", true); got != nil {
+		t.Fatalf("PICO must not pick the adjacent Quest release: %+v", got)
+	}
+	pico := filepath.Join(exeDir, "ABPlayer-PICO.apk")
+	if err := os.WriteFile(pico, []byte("PK\x03\x04pico"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := discoverForPlatform(exeDir, "", "", true); got == nil || got.Path != pico || !got.Adjacent {
+		t.Fatalf("PICO sibling not discovered: %+v", got)
+	}
 	foundSib := discoverLocalAPKIn(exeDir, dir, oldPicked)
 	if foundSib == nil || foundSib.Path != sib || foundSib.Name != "ABPlayer-Release.apk" || !foundSib.Adjacent {
 		t.Fatalf("expected sibling release APK to take priority: %+v", foundSib)
-	}
-	if discoverPicoAPKIn(exeDir) != nil {
-		t.Fatal("offered Quest sibling for PICO")
-	}
-	pico := filepath.Join(exeDir, "ABPlayer-PICO.apk")
-	if err := os.WriteFile(pico, []byte("pico"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if got := discoverPicoAPKIn(exeDir); got == nil || !got.Adjacent || got.Path != pico {
-		t.Fatal("missing PICO sibling", got)
-	}
-	if got := discoverLocalAPKIn("", "", pico); got != nil {
-		t.Fatal("Quest reused a remembered PICO path", got)
 	}
 }
 

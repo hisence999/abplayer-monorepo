@@ -13,7 +13,7 @@
 extern "C" UnityRenderingEventAndData GetUpdateTextureFunction();
 extern "C" int GetSurfaceEventBase();
 extern "C" int TryTakeSurfaceFrame(FrameView*);
-extern "C" jboolean Java_com_abplayer_xr_PlayerAPI_SendHardwareBufferToNative(JNIEnv*, jobject, jobject, jint);
+extern "C" jboolean Java_com_abplayer_xr_PlayerAPI_SendHardwareBufferToNative(JNIEnv*, jobject, jobject, jint, jboolean);
 
 template<typename T> static T handle(uintptr_t value) { return reinterpret_cast<T>(value); }
 static unsigned nextHandle = 100;
@@ -181,9 +181,9 @@ int main() {
     setup();
     AHardwareBuffer buffers[4];
     for (auto& b : buffers) b = {{1280, 360, 1, 1, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE}, 1};
-    auto submit = [&](int index, int id) {
+    auto submit = [&](int index, int id, bool scene = false) {
         return Java_com_abplayer_xr_PlayerAPI_SendHardwareBufferToNative(&env,handle<jobject>(1),
-                    reinterpret_cast<jobject>(&buffers[index]),id);
+                    reinterpret_cast<jobject>(&buffers[index]),id,scene ? JNI_TRUE : JNI_FALSE);
     };
     auto tick = [](uint64_t frame, uint64_t safe, int retire = 0) {
         state.currentFrameNumber=frame; state.safeFrameNumber=safe;
@@ -192,6 +192,7 @@ int main() {
     FrameView frame;
     assert(TryTakeSurfaceFrame(&frame) == 0);
     assert(submit(0,1) && !submit(1,2));
+    assert(!submit(1,2,true)); // do not queue a scene behind an unrelated pending frame
     assert(TryTakeSurfaceFrame(&frame) == -1);
     tick(1,0);
     assert(TryTakeSurfaceFrame(&frame) && frame.id == 1 && frame.width == 1280 && frame.height == 360);
@@ -231,8 +232,42 @@ int main() {
     onDevice(kUnityGfxDeviceEventInitialize);
     assert(submit(0,++id)); tick(1,0); assert(TryTakeSurfaceFrame(&frame));
     onDevice(kUnityGfxDeviceEventShutdown);
+    onDevice(kUnityGfxDeviceEventInitialize);
+    // 60 source frames per 90 Unity ticks. In the worst phase the producer
+    // delivers both before the render thread has imported the first.
+    const int before = id;
+    previous = 0;
+    for (int pair = 0; pair < 300; ++pair) {
+        int first = ++id, second = ++id;
+        int base = pair * 3 + 2;
+        assert(submit((2*pair)%4,first,true));
+        assert(!submit(3,second));
+        assert(submit((2*pair+1)%4,second,true));
+        assert(!submit(3,second+1,true));
+        tick(base,base-1,previous);
+        assert(!submit(3,second+1,true));
+        assert(TryTakeSurfaceFrame(&frame) == 1 && frame.id == first);
+        assert(TryTakeSurfaceFrame(&frame) == -1);
+        tick(base+1,base,first);
+        assert(TryTakeSurfaceFrame(&frame) == 1 && frame.id == second);
+        assert(!returned.count(first));
+        tick(base+2,base+1);
+        assert(returned.count(first));
+        previous = second;
+    }
+    assert(id - before == 600);
+    assert(submit(0,++id,true) && submit(1,++id,true));
+    GetUpdateTextureFunction()(GetSurfaceEventBase()+1,nullptr);
+    assert(!TryTakeSurfaceFrame(&frame) && returned.size() == static_cast<size_t>(id));
+    // A failed first import must not lose or rename the next image.
+    assert(submit(0,++id,true) && submit(1,++id,true));
+    failure=Query; tick(910,909);
+    assert(returned.count(id-1) && !returned.count(id) && TryTakeSurfaceFrame(&frame) == -1);
+    failure=None; tick(911,910);
+    assert(TryTakeSurfaceFrame(&frame) == 1 && frame.id == id);
+    onDevice(kUnityGfxDeviceEventShutdown);
     UnityPluginUnload();
     for (auto& b : buffers) assert(b.references == 1);
     assert(acquires == releases && returned.size() == static_cast<size_t>(id));
-    std::printf("PASS %zu leases, 600 frame rotations, 4 cached imports, 5 failure paths, scene drain and device restart\n", returned.size());
+    std::printf("PASS %zu leases, 600 single and 600 pipelined frames, import errors, drain and device restart\n", returned.size());
 }

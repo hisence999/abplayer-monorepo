@@ -8,7 +8,11 @@ using TMPro;
 namespace ABPlayer
 {
     [DefaultExecutionOrder(105)]
+#if ABPLAYER_PICO
+    public class PlayerOverlayCanvas : MonoBehaviour
+#else
     public class PlayerOverlayCanvas : OVRRayTransformer
+#endif
     {
         public enum DrawMode : int
         {
@@ -42,6 +46,7 @@ namespace ABPlayer
         private Canvas canvas;
         private SharedOVROverlayCanvas shared;
         private SharedOVROverlayCanvas flat;
+#if !ABPLAYER_PICO
         private OVROverlayCanvas curved;
         private readonly OverlayCanvasChanges curvedChanges = new();
         private readonly List<Canvas> curvedCanvases = new();
@@ -54,6 +59,7 @@ namespace ABPlayer
         }
 #endif
         private bool ownsCurved;
+#endif
         private OVROverlay.OverlayType placement = OVROverlay.OverlayType.Underlay;
         private int depth;
         private Vector2 fixedTextureBounds;
@@ -76,11 +82,13 @@ namespace ABPlayer
             placement = type;
             depth = order;
             if (flat != null) { flat.placement = type; flat.compositionDepth = order; }
+#if !ABPLAYER_PICO
             if (curved != null && curved.Overlay != null)
             {
                 curved.Overlay.currentOverlayType = type;
                 curved.Overlay.compositionDepth = order;
             }
+#endif
         }
 
         private void Update()
@@ -88,10 +96,14 @@ namespace ABPlayer
             bool draw = SharedOVROverlayCanvas.XrActive && _overlayEnabled && canvas != null &&
                 canvas.isActiveAndEnabled && shared == null && placement != OVROverlay.OverlayType.None;
             if (!draw) { DisableOwned(); return; }
+#if !ABPLAYER_PICO
             if (shape == CanvasShape.Flat)
+#endif
             {
+#if !ABPLAYER_PICO
                 if (ownsCurved) SetCurvedVisible(false);
                 else if (curved) curved.enabled = false;
+#endif
                 if (flat == null)
                 {
                     flat = gameObject.AddComponent<SharedOVROverlayCanvas>();
@@ -108,6 +120,9 @@ namespace ABPlayer
                 float bh = fixedTextureBounds.y > 0f ? fixedTextureBounds.y : rect.rect.height * Mathf.Abs(rect.lossyScale.y);
                 float aspect = Mathf.Max(0.001f, bw) / Mathf.Max(0.001f, bh);
                 int edge = Mathf.Clamp(maxTextureSize > 0 ? maxTextureSize : 1024, 16, SystemInfo.maxTextureSize);
+#if ABPLAYER_PICO
+                edge = Mathf.Min(edge * 2, SystemInfo.maxTextureSize);
+#endif
                 flat.textureResolution = aspect >= 1f ? new Vector2Int(edge, Mathf.Max(2, Mathf.RoundToInt(edge / aspect))) :
                     new Vector2Int(Mathf.Max(2, Mathf.RoundToInt(edge * aspect)), edge);
                 flat.drawInterval = Mathf.Max(1, renderInterval);
@@ -117,6 +132,7 @@ namespace ABPlayer
                 flat.releaseResourcesOnDisable = releaseOnDisable;
                 flat.enabled = true;
             }
+#if !ABPLAYER_PICO
             else
             {
                 if (flat != null) flat.enabled = false;
@@ -154,6 +170,7 @@ namespace ABPlayer
                 if (curvedChanges.Dirty) { curved.SetFrameDirty(); curvedChanges.Consume(); }
                 SetComposition(placement, depth);
             }
+#endif
         }
 
         private int ResolveCaptureLayer(int maskLayer)
@@ -169,11 +186,14 @@ namespace ABPlayer
         private void DisableOwned()
         {
             if (flat != null) flat.enabled = false;
+#if !ABPLAYER_PICO
             if (ownsCurved) SetCurvedVisible(false);
             else if (curved) curved.enabled = false;
             if (curved) curvedChanges.Invalidate();
+#endif
         }
 
+#if !ABPLAYER_PICO
         private void SetCurvedVisible(bool visible)
         {
             if (curved is CurvedOverlayCanvas owned) owned.SetVisible(visible);
@@ -228,4 +248,10 @@ namespace ABPlayer
             if (mask) mask.forceRenderingOff = !visible;
         }
     }
+#else
+        private void OnDisable() => DisableOwned();
+        private void OnDestroy() { if (flat) Destroy(flat); }
+        public Ray TransformRay(Ray ray) => ray;
+    }
+#endif
 }

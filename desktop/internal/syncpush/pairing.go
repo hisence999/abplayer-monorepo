@@ -33,11 +33,6 @@ type ConfigPayload struct {
 	AvmEnabled      *bool  `json:"avm_enabled,omitempty"`
 	SpatialOrigin   string `json:"spatial_origin,omitempty"`
 	BilibiliCookie  string `json:"bilibili_cookie,omitempty"`
-	ExtSourceName   string `json:"ext_source_name,omitempty"`
-	ExtSourceOrigin string `json:"ext_source_origin,omitempty"`
-	ExtSourceDial   string `json:"ext_source_dialect,omitempty"`
-	ExtSourceAuth   string `json:"ext_source_auth_mode,omitempty"`
-	ExtSourceSecret string `json:"ext_source_secret,omitempty"`
 	TrustedUSB      bool   `json:"trusted_usb,omitempty"`
 }
 
@@ -51,14 +46,9 @@ type ItemResult struct {
 func (r ItemResult) Failed() bool { return r.Requested && !(r.Saved && r.Verified) }
 
 type Results struct {
-	Avm            ItemResult  `json:"avm"`
-	Spatial        ItemResult  `json:"spatial"`
-	Bilibili       ItemResult  `json:"bilibili"`
-	ExternalSource *ItemResult `json:"external_source,omitempty"`
-}
-
-func (r Results) ExternalFailed() bool {
-	return r.ExternalSource != nil && r.ExternalSource.Failed()
+	Avm      ItemResult `json:"avm"`
+	Spatial  ItemResult `json:"spatial"`
+	Bilibili ItemResult `json:"bilibili"`
 }
 
 // AckResult retains the v1 flags only for explicit legacy confirmations.
@@ -79,9 +69,8 @@ type AckResult struct {
 // PairingSession holds a live single-use HTTP pairing listener.
 type PairingSession struct {
 	SessionID string
-	desktopID    string
-	requested    [3]bool
-	requestedExt bool
+	desktopID string
+	requested [3]bool
 	Port      int
 	Code      string
 	DeepLink  string
@@ -113,14 +102,11 @@ func StartPairing(bindHost, advertiseHost string, payload ConfigPayload, ttl tim
 	if payload.AvmOrigin == "" && payload.AvmToken != "" {
 		return nil, errors.New("缺少令牌对应的 AVM 片匣地址")
 	}
-	if payload.ExtSourceOrigin == "" && payload.ExtSourceSecret != "" {
-		return nil, errors.New("缺少外部源地址")
-	}
 	var id [16]byte
 	rand.Read(id[:])
 	payload.SessionID = hex.EncodeToString(id[:])
-	if payload.AvmOrigin == "" && payload.SpatialOrigin == "" && payload.BilibiliCookie == "" && payload.ExtSourceOrigin == "" {
-		return nil, errors.New("请至少勾选一项同步内容（B 站、电脑连接、PC 3D 转换或外部媒体源）")
+	if payload.AvmOrigin == "" && payload.SpatialOrigin == "" && payload.BilibiliCookie == "" {
+		return nil, errors.New("请至少勾选一项同步内容（B 站、电脑连接或 PC 3D 转换）")
 	}
 
 	tokBytes := make([]byte, 24)
@@ -142,8 +128,7 @@ func StartPairing(bindHost, advertiseHost string, payload ConfigPayload, ttl tim
 	s := &PairingSession{
 		SessionID: payload.SessionID,
 		desktopID: payload.DesktopID,
-		requested:    [3]bool{payload.AvmOrigin != "", payload.SpatialOrigin != "", payload.BilibiliCookie != ""},
-		requestedExt: payload.ExtSourceOrigin != "",
+		requested: [3]bool{payload.AvmOrigin != "", payload.SpatialOrigin != "", payload.BilibiliCookie != ""},
 		Port:      port,
 		Code:      code,
 		DeepLink:  deepLink,
@@ -282,14 +267,6 @@ func (s *PairingSession) validate(raw []byte) AckResult {
 			return bad
 		}
 		failed = failed || r.Failed()
-	}
-	if s.requestedExt {
-		if a.Results.ExternalSource == nil || !a.Results.ExternalSource.Requested {
-			return bad
-		}
-		failed = failed || a.Results.ExternalSource.Failed()
-	} else if a.Results.ExternalSource != nil && a.Results.ExternalSource.Requested {
-		return bad
 	}
 	if failed {
 		a.Status = "partial"

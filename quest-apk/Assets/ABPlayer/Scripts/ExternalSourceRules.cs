@@ -38,6 +38,18 @@ namespace ABPlayer
             return v.StartsWith("tvcore-", StringComparison.OrdinalIgnoreCase);
         }
 
+        // A lost POST response can hide a successful session change. Only replay
+        // /play if tvcore explicitly rejected it before creating the session.
+        internal static bool CanRetryLocalRequest(string method, string path, long status, string code, string action)
+        {
+            if (status == 401 || status == 403)
+                return string.IsNullOrEmpty(code) || code == "unauthorized";
+            if (status == 0) return method == "GET";
+            if (method != "GET" && !(method == "POST" && path == "/api/v1/play")) return false;
+            return action == "retry" &&
+                ((status == 502 && code == "upstream") || (status == 504 && code == "timeout"));
+        }
+
         public static bool HasControlOrFormat(string value)
         {
             if (string.IsNullOrEmpty(value)) return false;

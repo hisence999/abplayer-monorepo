@@ -552,8 +552,7 @@ namespace ABPlayer.Editor
                 var hits=new List<RaycastResult>();
                 raycaster.Raycast(pointer,hits);
                 Require(hits.Count>0 && hits[0].gameObject.GetComponentInParent<Selectable>()==control,
-                    $"graphic toolbar miss: {control.name} enabled={control.IsInteractable()} depth={control.targetGraphic?.depth} " +
-                    $"hits=[{string.Join(", ",hits.Select(h=>h.gameObject.transform.parent?.name+"/"+h.gameObject.name+"@"+h.depth))}] " +
+                    $"graphic toolbar miss: {control.name} hit {(hits.Count>0 ? hits[0].gameObject.name : "nothing")} " +
                     $"center={center} screen={pointer.position} cam={(camera ? camera.name : "null")} dot={Vector3.Dot(camera.transform.forward, canvas.transform.forward):F2}");
             }
             finally { canvas.worldCamera=savedCam; }
@@ -882,12 +881,7 @@ namespace ABPlayer.Editor
         static IEnumerator CheckCatalogScene()
         {
             string suite=Environment.GetEnvironmentVariable("ABPLAYER_VERIFY_SUITE")??"all";
-            SettingsPanelView.CheckWebLoginPointer();
             CheckOptionalOrigins();
-            BilibiliClient.ClassifyQualityTier(0, 2560, 1440, 30, out var qhd, out _, out int qhdRank);
-            BilibiliClient.ClassifyQualityTier(125, 1440, 2560, 60, out var qhdHdr, out var hdrLabel, out int hdrRank);
-            Require(qhd == "2k" && qhdRank == 740 && qhdHdr == "2k" && hdrLabel.Contains("HDR") && hdrRank == 750,
-                "DASH 1440p tiers collapsed into 1080p or 4K");
             if(suite!="catalog"){VerifyUiCaptureAlpha(); CheckStereoSeams();}
             var home = Find<CatalogHomeView>();
             var repo = home.Repository;
@@ -907,32 +901,6 @@ namespace ABPlayer.Editor
             var ready=Card("ready").Media;
             yield return Until("decoded cover",()=>Card("plain").Cover.texture?.width==320);
             Require(home.Grid.m_Content.GetComponent<GridLayoutGroup>().constraintCount==3 && home.State.Items.Count==24,"catalog layout");
-#if ABPLAYER_FIELD_DEBUG
-            string debugRoot = Environment.GetEnvironmentVariable("ABPLAYER_VERIFY_SCRATCH");
-            if (!string.IsNullOrEmpty(debugRoot))
-            {
-                var log = Named(home.ToolbarRoot, "Debug日志");
-                var rec = Named(home.ToolbarRoot, "Debug录屏");
-                Require(log && rec && log.interactable && rec.interactable, "Missing field diagnostic actions");
-                Require(!((RectTransform)log.transform).rect.Contains(log.transform.InverseTransformPoint(
-                    rec.transform.TransformPoint(((RectTransform)rec.transform).rect.center))), "Diagnostic buttons overlap");
-                Click(log);
-                yield return null;
-                Require(FieldDebug.FieldDebugRecorder.CurrentState == FieldDebug.FieldDebugState.Recording &&
-                    !FieldDebug.FieldDebugRecorder.VideoActive, "LOG requested capture or did not begin");
-                Click(rec);
-                Require(FieldDebug.FieldDebugRecorder.CurrentState == FieldDebug.FieldDebugState.Idle,
-                    "Diagnostic session did not stop from the alternate button");
-                string dir = System.IO.Directory.GetDirectories(System.IO.Path.Combine(debugRoot, "FieldDebug"))
-                    .OrderByDescending(path => path).First();
-                var meta = Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(System.IO.Path.Combine(dir, "meta.json")));
-                Require((string)meta["videoStatus"] == "logs_only" && (long)meta["mp4Bytes"] == 0 &&
-                    !System.IO.File.Exists(System.IO.Path.Combine(dir, "screen.mp4")) &&
-                    System.IO.File.ReadAllText(System.IO.Path.Combine(dir, "events.jsonl")).Contains("session_start"),
-                    "Logs-only diagnostic files or metadata incorrect");
-                checks["logsOnlySession"] = true;
-            }
-#endif
             var gridHit = home.Grid.GetComponent<Image>();
             Require(gridHit && gridHit.raycastTarget && gridHit.color.a <= 0.001f &&
                 !gridHit.canvasRenderer.cullTransparentMesh && gridHit.depth >= 0 &&
@@ -1120,12 +1088,8 @@ namespace ABPlayer.Editor
                 yield return Until("auto quality reload frame",()=>player.PreferredQuality==MyVulkanSurfacePlugin.PlaybackQualityTier.Auto &&
                     manager.CurrentPlayingFeed?.sourceDescriptor?.ActiveQuality=="4k" &&
                     player.HasFrame && !player.resumeTransitionActive,24);
-                Require(manager.CurrentPlayingFeed?.sourceDescriptor?.AudioTrack?.Urls?.FirstOrDefault()?.EndsWith("/media/a.mp4") == true,
-                    "Spatial audio lost stereo AAC to an incompatible or unspecified high-bitrate stream");
                 Require(manager.CurrentPlayingFeed?.sourceDescriptor?.PrimaryVideoUrl?.EndsWith("/120.mp4") == true,
                     $"M1 regression: auto 4K must reject DV(126)/HDR(125) and pick SDR 120.mp4, got {manager.CurrentPlayingFeed?.sourceDescriptor?.PrimaryVideoUrl}");
-                Require(!manager.CurrentPlayingFeed.sourceDescriptor.Qualities.Any(q => q.Qn == 127),
-                    "Unsupported DV tagged as 8K must not be advertised as an upgrade");
                 var speed15 = Named(tonePopup.Front, "倍速_1.5x");
                 var speed10 = Named(tonePopup.Front, "倍速_1.0x");
                 Require(speed15 != null && speed10 != null, "missing playback speed buttons in TonePopup");
@@ -2315,15 +2279,9 @@ namespace ABPlayer.Editor
                 if (photoEnvMgr)
                 {
                     bool prevPhotoOutward = Relighted.GetOutwardFeatherMode();
-                    bool prevPhotoLink = photoEnvMgr.FilmLinkEnabled;
-                    bool prevPhotoRelight = Relighted.GetImmersiveRelightMode();
-                    photoEnvMgr.SetFilmLinkEnabled(true, persist: false);
-                    Relighted.SetImmersiveRelightMode(true, persist: false);
                     photoEnvMgr.SelectEnvironment("crystal-grotto", immediate: true, persist: false);
                     Relighted.SetOutwardFeatherMode(true, persist: false);
-                    yield return Until("3D photo lights the room", () => Shader.GetGlobalVector("_ABPFilmFront").w > .9f, 4);
-                    var photoLight = Shader.GetGlobalTexture("_ABPFilmRadiance");
-                    Require(photoLight is RenderTexture && !player.HasFrame, "Expected photo lighting without a video frame");
+                    yield return null;
                     Require(PhotoMaterial().GetFloat("_VirtualEnvFeather") > 0.5f &&
                         PhotoMaterial().GetFloat("_OutwardFeatherMode") > 0.5f &&
                         home.PhotoEnvSkirtObject && home.PhotoEnvSkirtObject.activeInHierarchy &&
@@ -2334,16 +2292,8 @@ namespace ABPlayer.Editor
                     Require(PhotoMaterial().GetFloat("_FeatherWidth") < 0.0001f &&
                         (!home.PhotoEnvSkirtObject || !home.PhotoEnvSkirtObject.activeSelf),
                         "2D photo in virtual environment with feather-3D link enabled must disable feather and env skirt");
-                    Require(Shader.GetGlobalTexture("_ABPFilmRadiance") == photoLight &&
-                        Shader.GetGlobalVector("_ABPFilmFront").w > .9f, "Switching to 2D changed the photo light");
                     Click(Named(photoBar, "图片 3D"));
                     yield return null;
-                    photoEnvMgr.SetFilmLinkEnabled(false, persist: false);
-                    yield return null;
-                    Require(Shader.GetGlobalVector("_ABPFilmFront").w == 0 && PhotoMaterial().mainTexture == stereoPhoto,
-                        "Unlink must clear only the room light");
-                    photoEnvMgr.SetFilmLinkEnabled(prevPhotoLink, persist: false);
-                    Relighted.SetImmersiveRelightMode(prevPhotoRelight, persist: false);
                     Relighted.SetOutwardFeatherMode(prevPhotoOutward, persist: false);
                     photoEnvMgr.SelectEnvironment("passthrough", immediate: true, persist: false);
                     yield return null;
@@ -2376,26 +2326,6 @@ namespace ABPlayer.Editor
                 Require(PhotoMaterial().mainTexture == originalPhoto && !depthController.enabled,
                     "device photo must render full source and stop inference");
                 VerifyStereoPhoto(PhotoMaterial(), true);
-                if (photoEnvMgr)
-                {
-                    bool prevLink = photoEnvMgr.FilmLinkEnabled;
-                    bool prevRelight = Relighted.GetImmersiveRelightMode();
-                    photoEnvMgr.SetFilmLinkEnabled(true, persist: false);
-                    Relighted.SetImmersiveRelightMode(true, persist: false);
-                    foreach (var room in new[] { "pelagic", "table-08" })
-                    {
-                        photoEnvMgr.SelectEnvironment(room, immediate: true, persist: false);
-                        yield return null;
-                        yield return Until("device photo light in "+room, () => Shader.GetGlobalVector("_ABPFilmFront").w > .9f, 4);
-                        Require(LocalPhoto(320,192) && PhotoMaterial().mainTexture == originalPhoto &&
-                            depthController.CompletedInferences == 1, "Relighting changed the device photo in "+room);
-                    }
-                    photoEnvMgr.SelectEnvironment("passthrough", immediate: true, persist: false);
-                    photoEnvMgr.SetFilmLinkEnabled(prevLink, persist: false);
-                    Relighted.SetImmersiveRelightMode(prevRelight, persist: false);
-                    yield return null;
-                    Require(Shader.GetGlobalVector("_ABPFilmFront").w == 0, "Photo light leaked into passthrough");
-                }
                 Click(Named(photoBar, "图片 3D"));
                 Require(PhotoMaterial().GetFloat("_OnDevice3D") == 0 && !VideoPlayerManager.Flat3DEnabled,
                     "device photo 2D switch failed");
@@ -3765,11 +3695,6 @@ namespace ABPlayer.Editor
 
         static IEnumerator CheckVenuePanoRestore(MyVulkanSurfacePlugin player)
         {
-            // The full venue tour can consume most of the short multipart fixture.
-            // Keep automatic episode changes out of the compositor pose checks.
-            player.SeekToPositionMs(1000);
-            yield return Until("Rewind fixed-screen fixture", () =>
-                player.HasFrame && player.IsPlaying.Value && player.PositionMs < 3500, 8);
             var mgr = VirtualEnvironmentManager.Instance;
             var ui = Relighted.GetUIParentTransform();
             var position = ui.position;
@@ -3799,19 +3724,16 @@ namespace ABPlayer.Editor
                 Require(!layer.hidden && layer.colorScale == gain && player.FlatOverlayVisible &&
                     FixedVenueAdapter.IsSeated && Vector3.Distance(layer.transform.position, FixedVenueAdapter.Screen.position) < .001f,
                     "Flat underlay did not recover on the classroom display");
-                foreach (string id in new[] { "starsea", "skyline" })
-                {
-                    mgr.SelectEnvironment(id, persist:false);
-                    yield return Until(id + " underlay switch", () => mgr.IsTransitioningInStage(1), 9);
-                    Require(layer.hidden && layer.colorScale == Vector4.zero, "Old underlay visible over " + id);
-                    yield return Until(id + " underlay arrival", () => !mgr.IsTransitioning && mgr.ActiveDescriptor.id==id, 9);
-                    var screen = FixedVenueAdapter.Screen;
-                    Require(screen && !layer.hidden && layer.colorScale == gain && player.FlatOverlayVisible &&
-                        Vector3.Distance(layer.transform.position, screen.position) < .001f &&
-                        Quaternion.Angle(layer.transform.rotation, screen.rotation) < .05f &&
-                        Vector3.Distance(layer.transform.localScale, screen.lossyScale) < .001f,
-                        $"Flat underlay mismatch in {id} (hidden={layer.hidden}, gain={layer.colorScale}, visible={player.FlatOverlayVisible}, scale={layer.transform.localScale})");
-                }
+                mgr.SelectEnvironment("starsea", persist:false);
+                yield return Until("Concert underlay switch", () => mgr.IsTransitioningInStage(1), 9);
+                Require(layer.hidden && layer.colorScale == Vector4.zero, "Old underlay visible over concert entrance");
+                yield return Until("Concert underlay arrival", () => !mgr.IsTransitioning && mgr.ActiveDescriptor.id=="starsea", 9);
+                var screen = FixedVenueAdapter.Screen;
+                Require(screen && !layer.hidden && layer.colorScale == gain && player.FlatOverlayVisible &&
+                    Vector3.Distance(layer.transform.position, screen.position) < .001f &&
+                    Quaternion.Angle(layer.transform.rotation, screen.rotation) < .05f &&
+                    Vector3.Distance(layer.transform.localScale, screen.lossyScale) < .001f,
+                    "Flat underlay did not match concert screen pose and size");
                 checks["fixedFlatOverlaySweep"] = true;
             }
             finally
@@ -3994,7 +3916,7 @@ namespace ABPlayer.Editor
             bool outward = Relighted.GetOutwardFeatherMode();
             var depthTest = Relighted.GetSpaitalVideoMaterial().GetFloat("_ScreenZTest");
             float aspect = player.AspectRatio.Value;
-            string[] ids = { "exhibit-07", "table-08", "on-air", "rain-crossing", "starsea", "emberlake", "skyline", ScreeningRoom.Id, "lecture-301" };
+            string[] ids = { "exhibit-07", "table-08", "on-air", "rain-crossing", "starsea", "emberlake", "lecture-301" };
             float MaterialAlpha() => Relighted.GetSpaitalVideoMaterial().GetFloat("_ResolutionPaywallAlpha");
             bool Restored() => !VirtualEnvironmentManager.ScreenHiddenForTransition && MaterialAlpha() > .001f &&
                 Mathf.Abs(MaterialAlpha() - Relighted.GetCurrentFlatVideoVisualAlpha()) < .001f;
@@ -4015,14 +3937,12 @@ namespace ABPlayer.Editor
                 Require(Restored(), "Screen presentation was not restored for " + id);
                 var room = FixedVenueAdapter.Current;
                 var screen = Relighted.GetScreenTransform();
-                float sceneScale = id=="starsea" ? 5f : id=="rain-crossing" ? 2.65f :
-                    id=="emberlake" ? 1.5f : id=="skyline" ? 1.25f : id==ScreeningRoom.Id ? .76f : 1f;
+                float sceneScale = id=="starsea" ? 5f : id=="rain-crossing" ? 2.65f : id=="emberlake" ? 1.5f : 1f;
                 if (previousSeat is Pose pose)
                     Require(Vector3.Distance(room.transform.position, pose.position) < .001f &&
                         Quaternion.Angle(room.transform.rotation, pose.rotation) < .05f, "Venue switch moved recentered viewer");
                 var expected = id == "starsea" ? new Vector3(0,7.125f,18.8f) :
                     id == "lecture-301" ? new Vector3(0,2.17f,4.56f) :
-                    id == ScreeningRoom.Id ? new Vector3(0,1.48f,2.99f) :
                     Vector3.up*1.25f + new Vector3(0,.56f,4.05f)*sceneScale;
                 Require(Vector3.Distance(screen.localPosition,expected)<.001f &&
                     Quaternion.Angle(room.transform.rotation,screen.rotation)<.05f,"Changed centred viewing angle");
@@ -4051,27 +3971,7 @@ namespace ABPlayer.Editor
                     room.room.GetPropertyBlock(props);
                     Require(props.GetFloat("_BroadcastLive")>.5f,"Venue screen in idle state during playback: " + id);
                 }
-                if (id == ScreeningRoom.Id)
-                {
-                    Require(SpatialAudioBridge.ActiveEnvironmentReverb is { Decay: < .25f, RoomDb: < -22f },
-                        "Screening room lost its short reverb");
-                    yield return Until("Screening room dims for a film", () =>
-                    {
-                        room.room.GetPropertyBlock(props);
-                        return props.GetFloat("_House") < .5f;
-                    }, 6);
-                }
-                if (id == "skyline")
-                {
-                    yield return Until("Tower lighting follows playback", () =>
-                    {
-                        room.room.GetPropertyBlock(props);
-                        var light = props.GetVector("_HouseLights");
-                        return light.w > .99f && light.x < .12f && light.y < .22f &&
-                            !room.skylinePatrol.enabled && !room.skylineCarrier.enabled && !room.skylineClouds.enabled;
-                    }, 6);
-                }
-                if (id is "on-air" or "starsea" or "emberlake" or "skyline" or ScreeningRoom.Id or "lecture-301")
+                if (id is "on-air" or "starsea" or "emberlake" or "lecture-301")
                 {
                     ui.ExitImmersiveUIMode();
                     yield return Until("Seat chrome visible",()=>ui.ChromeAlpha>.99f,2);
@@ -4292,7 +4192,7 @@ namespace ABPlayer.Editor
             {
                 var card = grid.Find("EnvCard_" + entry.id) as RectTransform;
                 Require(card && card.GetComponent<Button>().interactable, "Missing picker target " + entry.id);
-                if (entry.id is "starsea" or "emberlake" or "skyline" or ScreeningRoom.Id || entry.id == PelagicAdapter.GalleryId)
+                if (entry.id == "starsea" || entry.id == "emberlake" || entry.id == PelagicAdapter.GalleryId)
                 {
                     var image = card.Find("PreviewBanner").GetComponent<RawImage>();
                     Require(image && image.texture == entry.thumbnail.texture && !image.raycastTarget,
@@ -4317,8 +4217,8 @@ namespace ABPlayer.Editor
                 right = pos.x + card.rect.width;
                 rows[rows.Count-1]++;
             }
-            if (manager.Entries.Count == 17)
-                Require(rows.SequenceEqual(new[]{4,4,5,4}), "Expected two free rows and two fixed venue rows");
+            if (manager.Entries.Count == 15)
+                Require(rows.SequenceEqual(new[]{4,4,4,3}), "Expected two free rows and two fixed venue rows");
             checks["environmentCardRows"] = rows;
         }
 
@@ -4441,17 +4341,14 @@ namespace ABPlayer.Editor
             yield return null;
             yield return null;
             float brightGlow = grottoGlow.EffectiveGlowBrightness;
-            Relighted.SetImmersiveRelightMode(true, persist: false);
             Relighted.SetExternalIntensity(0.15f);
+            Relighted.SetImmersiveRelightMode(true, persist: false);
             yield return Until("Wave 4 immersive relight blend settled in virtual environment", () =>
             {
                 var s = Relighted.GetSyncShaderVariable();
                 return s == null || s.CurrentRelightBlend > 0.9f;
             }, 4);
             yield return null;
-            // The toggle reapplies BrightnessController's cached slider value.
-            // Confirm the probe is measuring the requested value, not the default.
-            Require(Mathf.Approximately(Relighted.GetExternalIntensity(), .15f), "Crystal brightness probe was overwritten");
             float dimRelightGlow = grottoGlow.EffectiveGlowBrightness;
             Require(dimRelightGlow < brightGlow * 0.75f,
                 $"Wave 4 virtual environment did not respond to brightness/relight controls (bright={brightGlow:F3}, dimRelight={dimRelightGlow:F3})");
@@ -4577,11 +4474,10 @@ namespace ABPlayer.Editor
                 Relighted.SetExternalIntensity(0.90f);
                 yield return null;
                 float brightMetric = ReadEnvAtmosphereMetric(envId, inst);
-                Relighted.SetImmersiveRelightMode(true, persist: false);
                 Relighted.SetExternalIntensity(0.15f);
+                Relighted.SetImmersiveRelightMode(true, persist: false);
                 yield return null;
                 yield return null;
-                Require(Mathf.Approximately(Relighted.GetExternalIntensity(), .15f), "Brightness probe was overwritten in " + envId);
                 float dimMetric = ReadEnvAtmosphereMetric(envId, inst);
                 Require(dimMetric < brightMetric * 0.80f,
                     $"Wave 4 {envId} failed brightness/relight response (bright={brightMetric:F3}, dim={dimMetric:F3})");

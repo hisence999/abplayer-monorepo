@@ -165,7 +165,7 @@ namespace ABPlayer
         {
             var rt = tracedCanvas.CapturedUI;
             traceFrames++;
-            if (!rt || rt.width != 2048 || rt.height != 1536) wrongSizeFrames++;
+            if (!rt || rt.width != tracedCanvas.textureResolution.x || rt.height != tracedCanvas.textureResolution.y) wrongSizeFrames++;
             if (rt && rt.GetInstanceID() != firstTexture) textureChanges++;
             if (trackingTagClick && tracedCanvas.CaptureCamera)
             {
@@ -356,6 +356,34 @@ namespace ABPlayer
             yield return Frames(2);
         }
 
+        // On PICO the library is a memoryless MSAA attachment. The layer
+        // samples its persistent resolve, but ReadPixels on the attachment
+        // can read an empty tile. Sample the same resolve as the layer first.
+        static void ReadUiPixels(RenderTexture source, Texture2D crop, Rect area)
+        {
+            var saved = RenderTexture.active;
+            RenderTexture staging = null;
+            try
+            {
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+                if (source.antiAliasing > 1 && !source.bindTextureMS)
+                {
+                    staging = RenderTexture.GetTemporary(source.width,source.height,0,source.graphicsFormat);
+                    using var copy = new UnityEngine.Rendering.CommandBuffer();
+                    copy.Blit(source,staging);
+                    Graphics.ExecuteCommandBuffer(copy);
+                }
+#endif
+                RenderTexture.active = staging ? staging : source;
+                crop.ReadPixels(area,0,0,false);
+            }
+            finally
+            {
+                RenderTexture.active = saved;
+                if (staging) RenderTexture.ReleaseTemporary(staging);
+            }
+        }
+
         IEnumerator TagTopEdge(SharedOVROverlayCanvas canvas, Image tag, string state)
         {
             // Compare the same tag edge and glass background at the same subpixel alignment in all three draws.
@@ -379,11 +407,10 @@ namespace ABPlayer
             var active = RenderTexture.active;
             Color32[] Read(RenderTexture target, RectInt area, string file)
             {
-                RenderTexture.active = target;
                 var data = new Texture2D(area.width, area.height, TextureFormat.RGBA32, false, true);
                 try
                 {
-                    data.ReadPixels(new Rect(area.x,area.y,area.width,area.height),0,0,false);
+                    ReadUiPixels(target,data,new Rect(area.x,area.y,area.width,area.height));
                     data.Apply();
                     if (file != null) File.WriteAllBytes(Path.Combine(output, file + ".png"), data.EncodeToPNG());
                     return data.GetPixels32();
@@ -436,8 +463,7 @@ namespace ABPlayer
             var saved = RenderTexture.active;
             try
             {
-                RenderTexture.active = rt;
-                crop.ReadPixels(new Rect(x,y,w,h),0,0,false);
+                ReadUiPixels(rt,crop,new Rect(x,y,w,h));
                 var bytes = crop.GetPixels32();
                 for (int i = 0; i < bytes.Length; i++)
                 {
@@ -464,7 +490,11 @@ namespace ABPlayer
 
         public void CheckEdgeMask(Material source)
         {
+#if ABPLAYER_PICO
+            Require(source.HasProperty("_ShowTexture") && source.GetInt("_ShowTexture") == 0, "PICO UI mask configuration");
+#else
             Require(!source.IsKeywordEnabled("ALPHA_SQUARED") && source.GetInt("_AlphaWrite") == 0, "linear UI mask configuration");
+#endif
             var material = new Material(source);
             var pixel = new Texture2D(1,1,TextureFormat.RGBA32,false,true);
             var sample = new Texture2D(1,1,TextureFormat.RGBA32,false,true);
@@ -474,9 +504,14 @@ namespace ABPlayer
             {
                 pixel.SetPixel(0,0,new Color(.2f,.1f,.05f,.25f));
                 pixel.Apply();
-                Color Read(Color tint)
+                Color Read(bool showTexture)
                 {
-                    material.color = tint;
+#if ABPLAYER_PICO
+                    // VenueUI uses this value both for premultiplied RGB and the source alpha blend factor.
+                    material.SetInt("_ShowTexture", showTexture ? 1 : 0);
+#else
+                    material.color = showTexture ? Color.white : Color.black;
+#endif
                     RenderTexture.active = rt;
                     GL.Clear(true,true,Color.white);
                     Graphics.Blit(pixel,rt,material,0);
@@ -484,18 +519,36 @@ namespace ABPlayer
                     sample.ReadPixels(new Rect(1,1,1,1),0,0,false);
                     return sample.GetPixel(0,0);
                 }
-                Color mask = Read(Color.black), fallback = Read(Color.white);
-                Record("shared-ui-edge-mask", new { storedAlpha = .25f, mask = mask.ToString("F3"), fallback = fallback.ToString("F3") });
+                Color mask = Read(false), fallback = Read(true);
+                Record("shared-ui-edge-mask", new { shader = material.shader.name, storedAlpha = .25f,
+                    mask = mask.ToString("F3"), fallback = fallback.ToString("F3") });
+#if ABPLAYER_PICO
+                bool Near(Color c, float r, float g, float b, float a) =>
+                    Mathf.Abs(c.r-r)<.02f && Mathf.Abs(c.g-g)<.02f && Mathf.Abs(c.b-b)<.02f && Mathf.Abs(c.a-a)<.01f;
+                Require(Near(mask, .75f, .75f, .75f, .75f) && Near(fallback, .95f, .85f, .80f, 1f),
+                    "PICO UI shader lost premultiplied colour or edge coverage");
+#else
                 Require(Mathf.Abs(mask.a-.75f)<.02f && Mathf.Abs(mask.r-.75f)<.02f && Mathf.Abs(fallback.r-.95f)<.02f &&
                     Mathf.Abs(fallback.a-mask.a)<.01f, "shared UI shader lost edge coverage");
+#endif
             }
             finally { RenderTexture.active = saved; RenderTexture.ReleaseTemporary(rt); Destroy(material); Destroy(sample); Destroy(pixel); }
         }
 
         IEnumerator QuestSearchEntry(CatalogHomeView home)
         {
-            var field = home.MainRoot.GetComponentInChildren<TMPro.TMP_InputField>();
+            TMPro.TMP_InputField field = null;
+            yield return Until("search-toolbar", () =>
+            {
+                field = home.ToolbarRoot.GetComponentInChildren<TMPro.TMP_InputField>();
+                return field && field.isActiveAndEnabled && field.IsInteractable();
+            });
             var focus = field.gameObject.AddComponent<ReplayProbe>();
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            int submissions = 0;
+            void Submitted(string _) => submissions++;
+            field.onSubmit.AddListener(Submitted);
+#endif
             try
             {
                 yield return AimAway(false);
@@ -562,12 +615,27 @@ namespace ABPlayer
             }
             finally
             {
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+                if (field) field.onSubmit.RemoveListener(Submitted);
+#endif
 #if UNITY_ANDROID && !UNITY_EDITOR
                 Record("quest-search-state", new { queryMatched = home.State.Search == "calibration", length=home.State.Search.Length,
                     ups=focus?focus.ups:0, clicks=focus?focus.clicks:0, resultsVisible=home.Grid.isActiveAndEnabled });
 #endif
                 Destroy(focus);
             }
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            // The keyboard can hand app focus back after the submitted result appears.
+            var detector = Interaction.CommonData.GetInputDetector();
+            yield return Until("pico-ime-restore", () => OVRManager.hasInputFocus && detector &&
+                !detector.IsSuspended && detector.rightSelector.Active && !detector.rightSelector.Pressed &&
+                (!field || !field.isFocused) && !TouchScreenKeyboard.visible, 15);
+            Require(submissions == 1, "PICO search expected one IME submit, got " + submissions);
+            yield return Click(CatalogButton("清除搜索"), "pico-ime-clear");
+            yield return Until("pico-ime-cleared", () => string.IsNullOrEmpty(home.State.Search) &&
+                home.State.Loaded && home.Grid.isActiveAndEnabled);
+            Record("pico-ime-restored", new { submissions, restored = detector.rightSelector.Active });
+#endif
         }
 
         IEnumerator PlaybackHandles(bool hidden)

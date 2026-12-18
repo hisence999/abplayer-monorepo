@@ -21,6 +21,45 @@ namespace ABPlayer
         MyVulkanSurfacePlugin player;
         PassThroughRelight relight;
         string lightingSession;
+#if ABPLAYER_PICO
+        MaterialPropertyBlock flatMask;
+        bool maskApplied;
+
+        void UpdateFlatMask(bool visible)
+        {
+            if (!visible || FixedVenueAdapter.IsSeated)
+            {
+                if (maskApplied && screen) screen.SetPropertyBlock(null);
+                maskApplied = false;
+                return;
+            }
+
+            // Only the floating mesh uses this block. Depth updates reset the shared material,
+            // which is also used by the fixed screen and copied when freezing a return frame.
+            flatMask ??= new MaterialPropertyBlock();
+            var sync = scene.syncShaderVariable;
+            var glowMaterial = Relighted.GetSptialVideoGlowingMaterial();
+            bool feather = Relighted.IsVideoFeatherEnabled();
+            bool outward = feather && Relighted.GetOutwardFeatherMode();
+            bool environment = VirtualEnvironmentManager.RequiresUnderlayHolePunch;
+            float blend = sync ? sync.CurrentRelightBlend : (Relighted.GetImmersiveRelightMode() ? 1f : 0f);
+            EnvironmentScreenHole.ComputeFlatFeatherMetrics(screen.transform.localScale, feather, environment,
+                outward, blend, Relighted.GetExternalIntensity(), out float aspect, out float corner, out float width);
+            flatMask.SetFloat("_PhotoFeather", 1f);
+            flatMask.SetFloat("_ScreenAspect", aspect);
+            flatMask.SetFloat("_CornerRNorm", corner);
+            flatMask.SetFloat("_FeatherWidth", width);
+            flatMask.SetFloat("_Immersive", !environment && sync ? sync.CurrentImmersive : 0f);
+            flatMask.SetFloat("_SliderValue", glowMaterial ? glowMaterial.GetFloat("_SliderValue") : 0.61146724f);
+            flatMask.SetFloat("_RelightBlend", blend);
+            flatMask.SetFloat("_OutwardFeatherMode", outward ? 1f : 0f);
+            flatMask.SetFloat("_VirtualEnvFeather", environment ? 1f : 0f);
+            screen.SetPropertyBlock(flatMask);
+            maskApplied = true;
+        }
+
+        void OnDisable() => UpdateFlatMask(false);
+#endif
         Texture lastVideoTexture;
         int lastNativeBuffers = -1;
         int lastStereoLayout = -1;
@@ -55,6 +94,9 @@ namespace ABPlayer
             if (scene.syncShaderVariable) scene.syncShaderVariable.SycHorizontalDisparityAdjustment(fixedHorizontalDisparityAdjustment);
             bool visible = player.HasFrame && !Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying() && !player.IsPanoMode.Value;
             if (screen) screen.enabled = visible && (player.UsingMeshVideoOutput && !player.FlatOverlayVisible);
+#if ABPLAYER_PICO
+            UpdateFlatMask(screen && screen.enabled && player.VideoTexture);
+#endif
             if (!visible || !player.VideoTexture)
             {
                 if (glow) glow.enabled = false;
@@ -74,13 +116,40 @@ namespace ABPlayer
                 | EnsureCreated(scene.smooth32Texture)
                 | EnsureCreated(scene.doubleSmooth32Texture);
             bool sessionChanged = lightingSession != player.currentTrackedPlaySessionId;
+            if (!previous.IsCreated() || !filtered.IsCreated() || !near.IsCreated() ||
+                !scene.smooth32Texture.IsCreated() || !scene.doubleSmooth32Texture.IsCreated()) return;
+#if ABPLAYER_PICO
+            // Depth matching may hold an older frame while the decoder advances.
+            var shown = player.PresentedLightSource(screen && screen.enabled && !player.FlatOverlayVisible
+                ? screen.sharedMaterial : null, out var sequence, out _, out var held);
+            int layout = held ? 0 : player.VideoTextureLayout;
+            int buffers = held ? unchecked((int)sequence) : player.NativeBuffersThisSelection;
+#else
+            var shown = player.VideoTexture;
+            int layout = player.StereoLayout;
+            int buffers = player.NativeBuffersThisSelection;
+#endif
             if (sessionChanged || historyRecreated)
             {
                 // The external texture can keep the same native pointer across selections,
                 // and recreated history RTs start with undefined contents. Clear them to black.
                 lightingSession = player.currentTrackedPlaySessionId;
+#if ABPLAYER_PICO
+                // These two 32x1 targets are mono. A default Blit enters Unity's
+                // BlitStereoHelper even for history and can crash on PICO.
+                var active = RenderTexture.active;
+                try
+                {
+                    RenderTexture.active = previous;
+                    GL.Clear(false, true, Color.black);
+                    RenderTexture.active = filtered;
+                    GL.Clear(false, true, Color.black);
+                }
+                finally { RenderTexture.active = active; }
+#else
                 Graphics.Blit(Texture2D.blackTexture, previous);
                 Graphics.Blit(Texture2D.blackTexture, filtered);
+#endif
                 upstreamInitialized = false;
                 pendingSmooth32 = false;
                 pendingDoubleSmooth32 = false;
@@ -90,14 +159,14 @@ namespace ABPlayer
                 lastDesktopPosMs = long.MinValue;
                 nextDesktopSampleAt = 0f;
             }
-            bool textureChanged = lastVideoTexture != player.VideoTexture;
+            bool textureChanged = lastVideoTexture != shown;
             bool sourceDirty = PassThroughRelight.ShouldRefreshVideoLighting(
                 Application.platform == RuntimePlatform.Android,
                 rtRecreated,
                 upstreamInitialized,
                 sessionChanged || textureChanged,
-                player.StereoLayout, lastStereoLayout,
-                player.NativeBuffersThisSelection, lastNativeBuffers,
+                layout, lastStereoLayout,
+                buffers, lastNativeBuffers,
                 player.IsPlaying.Value, player.PositionMs, lastDesktopPosMs,
                 Time.unscaledTime, nextDesktopSampleAt);
             bool runSmooth32 = pendingSmooth32;
@@ -113,6 +182,10 @@ namespace ABPlayer
             }
             if (sourceDirty)
             {
+#if ABPLAYER_PICO
+                near.material.SetTexture("_Tex", shown);
+                near.material.SetFloat("_StereoLayout", layout);
+#endif
                 near.Update();
                 if (rtRecreated || !upstreamInitialized)
                 {
@@ -121,21 +194,29 @@ namespace ABPlayer
                 }
                 pendingSmooth32 = true;
                 upstreamInitialized = true;
-                lastVideoTexture = player.VideoTexture;
-                lastNativeBuffers = player.NativeBuffersThisSelection;
-                lastStereoLayout = player.StereoLayout;
+                lastVideoTexture = shown;
+                lastNativeBuffers = buffers;
+                lastStereoLayout = layout;
                 lastDesktopPosMs = player.PositionMs;
                 nextDesktopSampleAt = Time.unscaledTime + PassThroughRelight.LightingSampleIntervalSeconds;
             }
             if ((Time.frameCount & 1) == 0) filtered.Update();
+#if ABPLAYER_PICO
+            else Graphics.CopyTexture(filtered, previous);
+#else
             else Graphics.Blit(filtered, previous);
+#endif
             // Keep filteredSmooth32Texture alive in virtual environments and when 2D feathering is suppressed
             // (used by EnvironmentScreenHole ambient halo, room relighting, and instant 3D/passthrough return).
             // In MR room-window environments (e.g. pelagic-mr), GlowingMesh stays active strictly outside portal
             // windows (Stencil != 64, OneMinusDstAlpha One, queue 2885) so passthrough walls retain full
             // original/outward feathering while ocean windows stay owned by EnvironmentScreenHole.
+#if ABPLAYER_PICO
+            if (glow) glow.enabled = false;
+#else
             if (glow) glow.enabled = ShouldEnableGlowingMesh(
                 VirtualEnvironmentManager.RequiresUnderlayHolePunch, roomWindows, Relighted.IsVideoFeatherEnabled());
+#endif
         }
 
         public static bool ShouldEnableGlowingMesh(bool requiresUnderlayHolePunch, bool roomWindowsVisible, bool featherEnabled) =>

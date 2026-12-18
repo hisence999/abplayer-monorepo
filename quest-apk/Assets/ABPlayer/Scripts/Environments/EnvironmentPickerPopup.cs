@@ -23,7 +23,10 @@ namespace ABPlayer
         const float CloseBtnW = 88f;
         const float RecenterBtnW = 82f;
         const float PassthroughBtnW = 108f;
+#if !ABPLAYER_PICO
         const float FreeScreenBtnW = 138f;
+        Button returnFreeScreenButton;
+#endif
         const float CardGapX = 14f;
         const float CardGapY = 14f;
         const float CardWidth = 184f;
@@ -36,7 +39,6 @@ namespace ABPlayer
         FloatingOverlayHost host;
         RectTransform front;
         RectTransform cardsContainer;
-        Button returnFreeScreenButton;
         Button quickPassthroughButton;
         Button recenterButton;
         Button closeButton;
@@ -50,6 +52,16 @@ namespace ABPlayer
 
         public bool IsOpen => host != null && host.IsOpen;
         public bool IsHovered => host != null && host.IsHovered;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+        internal float DebugAlpha => IsOpen && host.FrontAlpha ? host.FrontAlpha.alpha : 0f;
+        void TraceVisibility()
+        {
+            if (FieldDebug.PicoFieldTrace.Current == null) return;
+            FieldDebug.FieldDebugRecorder.RecordCustomEvent("environment_picker", new {
+                open = IsOpen, seated = FixedVenueAdapter.IsSeated
+            });
+        }
+#endif
         public RectTransform Front => front;
         public BoxCollider HitCollider => host?.HitCollider;
 
@@ -109,6 +121,9 @@ namespace ABPlayer
             hoveredCard = null;
             RefreshVisuals();
             host.Open(this, player, anchor, placeAbove: true);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            TraceVisibility();
+#endif
         }
 
         public void Toggle(Transform customAnchor = null)
@@ -117,7 +132,14 @@ namespace ABPlayer
             else Open(customAnchor);
         }
 
-        public bool Close() => host != null && host.Close(this);
+        public bool Close()
+        {
+            if (host == null || !host.Close(this)) return false;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            TraceVisibility();
+#endif
+            return true;
+        }
 
         void OnDisable()
         {
@@ -207,8 +229,10 @@ namespace ABPlayer
             heading.fontStyle = FontStyles.Bold;
             Box(heading.rectTransform, PadX, 14f, 140f, 34f);
 
+#if !ABPLAYER_PICO
             returnFreeScreenButton = PillButton(front, "返回自由屏幕", OnReturnFreeScreenClicked, style, true, false, 15.5f);
             returnFreeScreenButton.name = "EnvReturnFreeScreenButton";
+#endif
 
             quickPassthroughButton = PillButton(front, "返回透视", OnQuickPassthroughClicked, style, false, false, 15.5f);
             quickPassthroughButton.name = "EnvQuickPassthroughButton";
@@ -311,8 +335,12 @@ namespace ABPlayer
                 btn.onClick.AddListener(() =>
                 {
                     Haptics.Click();
-                    if (VirtualEnvironmentManager.Instance?.SelectEnvironment(capturedId) == true)
-                        ScheduleDismissAfterSelect();
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+                    if (desc.usesRoomWindows && Relighted.Instance && Relighted.Instance.RoomProvider)
+                        Relighted.Instance.RoomProvider.RequestSpatialPermission();
+#endif
+                    if (VirtualEnvironmentManager.Instance?.SelectEnvironment(capturedId) != true) return;
+                    ScheduleDismissAfterSelect();
                 });
 
                 // Accent highlight strip / ring for selected state
@@ -326,7 +354,7 @@ namespace ABPlayer
                 Box(bannerRect, 10f, 14f, cardW - 20f, 58f);
                 if (desc.thumbnail)
                 {
-                    // The 4- and 6-column rows share a height. Crop full images to
+                    // All rows share a height. Crop full images to
                     // the banner, including when hovering, without distorting them.
                     var sprite = desc.thumbnail;
                     var texture = sprite.texture;
@@ -393,7 +421,12 @@ namespace ABPlayer
                     if (entered)
                     {
                         hoveredCard = slot;
+#if ABPLAYER_PICO
+                        // Leave enough time to start async loading before a short tap.
+                        warmAt = Time.unscaledTime + .06f;
+#else
                         warmAt = Time.unscaledTime + .12f;
+#endif
                     }
                     else if (hoveredCard == slot) hoveredCard = null;
                 };
@@ -418,6 +451,7 @@ namespace ABPlayer
             dismissAt = Time.unscaledTime + .16f;
         }
 
+#if !ABPLAYER_PICO
         void OnReturnFreeScreenClicked()
         {
             Haptics.Click();
@@ -432,6 +466,7 @@ namespace ABPlayer
             RefreshVisuals();
         }
 
+#endif
         void OnQuickPassthroughClicked()
         {
             Haptics.Click();
@@ -468,6 +503,7 @@ namespace ABPlayer
                     Box((RectTransform)quickPassthroughButton.transform, cursorRight, HeaderBtnY, PassthroughBtnW, HeaderBtnH);
                 }
             }
+#if !ABPLAYER_PICO
             if (returnFreeScreenButton)
             {
                 returnFreeScreenButton.gameObject.SetActive(inFixedVenue);
@@ -479,6 +515,7 @@ namespace ABPlayer
                     Box((RectTransform)returnFreeScreenButton.transform, cursorRight, HeaderBtnY, FreeScreenBtnW, HeaderBtnH);
                 }
             }
+#endif
         }
 
         void OnEnvironmentStateChanged(VirtualEnvironmentDescriptor _) => RefreshVisuals();

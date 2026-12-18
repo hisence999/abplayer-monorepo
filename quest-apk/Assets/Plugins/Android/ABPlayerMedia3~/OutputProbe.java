@@ -27,7 +27,7 @@ public final class OutputProbe implements VideoOutput.PresentedFrameListener {
         if ((pixel.get(3)&255)<150) return 0;
         return red>100 && red>blue*2 ? 1 : blue>100 && blue>red*2 ? 2 : 0;
     }
-    @Override public void onFrame(VideoOutput.Input input,int width,int height,boolean switched) {
+    @Override public void onFrame(VideoOutput.Input input,int width,int height,boolean switched,boolean sourcePacked) {
         if (!measuring) return;
         if (cadenceOnly) {
             // The seek fixture has 60 fps and one-second closed GOPs. Observe
@@ -48,9 +48,16 @@ public final class OutputProbe implements VideoOutput.PresentedFrameListener {
             }
             return;
         }
-        int y=height/2;
-        int a=sample(width/8,y), b=sample(width*3/8,y), c=sample(width*5/8,y), d=sample(width*7/8,y);
-        boolean right=input.layout==0 ? a==1 && b==2 && c==1 && d==2 : a==1 && b==1 && c==2 && d==2;
+        // Red/blue calibration frame. Only a mono frame expanded into two eye images
+        // (Quest) repeats its two halves. A shared mono image and stereo SBS are R,R,B,B.
+        boolean vertical = sourcePacked && input.layout == 2;
+        int[] samples = new int[4];
+        for (int n=0; n<4; n++)
+            // The AHB shader flips Y. GL row zero contains the source's top eye.
+            samples[n] = vertical ? sample(width/2,height*(2*n+1)/8) : sample(width*(2*n+1)/8,height/2);
+        boolean repeated = input.layout == 0 && !sourcePacked;
+        boolean right = samples[0]==1 && samples[1]==(repeated ? 2 : 1) &&
+                        samples[2]==(repeated ? 1 : 2) && samples[3]==2;
         synchronized (this) { frames++; if (!right) badFrames++; if (switched) switches++; }
         api.main.post(() -> {
             if (measuring && !audible(api.active) && !audible(api.fading)) synchronized(this) { audioGaps++; }

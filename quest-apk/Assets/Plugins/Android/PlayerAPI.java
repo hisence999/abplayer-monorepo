@@ -44,50 +44,69 @@ import org.json.JSONObject;
  */
 public final class PlayerAPI implements VideoOutput.Events {
     static { System.loadLibrary("vulkansurface"); }
-    private native boolean SendHardwareBufferToNative(HardwareBuffer buffer, int resourceId);
+    private native boolean SendHardwareBufferToNative(HardwareBuffer buffer, int resourceId, boolean scene);
     private volatile boolean disposed;
 
     private static final class Lease {
         final ImageReader reader; final Image image; final HardwareBuffer buffer;
-        Lease(ImageReader reader, Image image, HardwareBuffer buffer) {
+        String tag;
+        VideoOutput.Input flat;
+        final long swapNs;
+        final HardwareFrames.SceneStats scene;
+        Lease(ImageReader reader, Image image, HardwareBuffer buffer, String tag,
+              VideoOutput.Input flat, long swapNs, HardwareFrames.SceneStats scene) {
             this.reader = reader; this.image = image; this.buffer = buffer;
+            this.tag = tag; this.flat = flat; this.swapNs = swapNs; this.scene = scene;
         }
+        void forgetTag() { tag = null; flat = null; }
     }
     private static final Map<Integer, Lease> leases = new HashMap<>();
     private static final Set<ImageReader> retiredReaders = new HashSet<>();
     private static int nextResource;
-    private static int submittedId;
-    private static String submitted;
-
-    static synchronized boolean awaitingTextureCallback() {
-        return awaitingTextureCallback(null, HardwareFrames.MAX_IMAGES);
+    // An unread tag is waiting for Unity. A consumed lease still owns an Image
+    // until Vulkan releases it at a safe GPU frame. Bound both independently.
+    static final int READY = 0, WAIT_UNITY = 1, WAIT_RELEASE = 2;
+    static synchronized int frameCapacity(ImageReader reader, int maxImages,
+                                          HardwareFrames.SceneStats scene, int preparing) {
+        int unread = preparing, held = preparing;
+        for (Lease lease : leases.values()) {
+            if (lease.reader == reader) held++;
+            if (lease.tag == null) continue;
+            if (scene == null || lease.scene != scene || lease.reader != reader) return WAIT_UNITY;
+            unread++;
+        }
+        if (unread >= (scene == null ? 1 : 2)) return WAIT_UNITY;
+        // A scene reserves the image on the fence thread in 'preparing'.
+        int limit = scene == null ? Math.max(2, maxImages - 1) : maxImages;
+        return held >= limit ? WAIT_RELEASE : READY;
     }
-    static synchronized boolean awaitingTextureCallback(ImageReader reader, int maxImages) {
-        if (submittedId != 0) return true;
-        int limit = Math.max(2, maxImages - 1);
-        if (reader == null) return leases.size() >= limit;
-        int count = 0;
-        for (Lease lease : leases.values()) if (lease.reader == reader) count++;
-        return count >= limit;
+    static synchronized void clearSubmitted() {
+        for (Lease lease : leases.values()) lease.forgetTag();
     }
-    static synchronized void clearSubmitted() { submitted = null; submittedId = 0; }
     public static synchronized String ConsumeTextureTag(int id) {
-        if (id == 0 || id != submittedId) return "";
-        String tag = submitted; clearSubmitted(); return tag;
+        Lease lease = leases.get(id);
+        if (lease == null || lease.tag == null) return "";
+        String tag = lease.tag;
+        // PICO flat only. Keep both ends on the same monotonic clock. A
+        // swap measures submission to EGL, not when a photon reached the eye.
+        if (lease.flat != null)
+            tag += ",0," + lease.flat.picoFlatSeq + "," + ((System.nanoTime() - lease.swapNs) / 1000L);
+        if (lease.scene != null) lease.scene.consumed.incrementAndGet();
+        lease.forgetTag();
+        return tag;
     }
-    boolean submitBuffer(String tag, ImageReader reader, Image image, HardwareBuffer buffer) {
-        return submitBuffer(tag, reader, image, buffer, HardwareFrames.MAX_IMAGES);
-    }
-    boolean submitBuffer(String tag, ImageReader reader, Image image, HardwareBuffer buffer, int maxImages) {
+    boolean submitBuffer(String tag, ImageReader reader, Image image, HardwareBuffer buffer, int maxImages,
+                         VideoOutput.Input flat, long swapNs, HardwareFrames.SceneStats scene) {
         int id;
         synchronized (PlayerAPI.class) {
-            if (disposed || awaitingTextureCallback(reader, maxImages)) { image.close(); buffer.close(); return false; }
+            if (disposed || frameCapacity(reader, maxImages, scene, 0) != READY) {
+                image.close(); buffer.close(); return false;
+            }
             do { id = ++nextResource; } while (id == 0 || leases.containsKey(id));
-            leases.put(id, new Lease(reader, image, buffer));
-            submitted = tag; submittedId = id;
+            leases.put(id, new Lease(reader, image, buffer, tag, flat, swapNs, scene));
         }
         try {
-            if (!SendHardwareBufferToNative(buffer, id)) {
+            if (!SendHardwareBufferToNative(buffer, id, scene != null)) {
                 releaseSpecificResource(id);
                 return false;
             }
@@ -102,7 +121,6 @@ public final class PlayerAPI implements VideoOutput.Events {
         retiredReaders.remove(reader); reader.close();
     }
     public static synchronized void releaseSpecificResource(int id) {
-        if (id == submittedId) clearSubmitted();
         Lease lease = leases.remove(id);
         if (lease == null) return;
         lease.image.close(); lease.buffer.close();
@@ -511,7 +529,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         final List<OkHttpClient> clients = new ArrayList<>();
         OkHttpClient client;
         ExoPlayer player;
-        boolean ready, firstFlat, firstPano, firstUnityRgb, five, minute, exposedToSwitch, forceCommitted, holdingRendezvous;
+        boolean ready, firstFlat, firstPano, firstUnityRgb, firstCue, five, minute, exposedToSwitch, forceCommitted, holdingRendezvous;
         boolean endedSent;
         Boolean lastReportedSeekable;
         String lastCueText = "";
@@ -595,6 +613,12 @@ public final class PlayerAPI implements VideoOutput.Events {
         }
     }
 
+    private volatile boolean picoPlayer;
+    public void InitializePicoPlayer(String objectName) {
+        picoPlayer = true;
+        output.enablePicoMode();
+        InitializePlayer(objectName);
+    }
     public void InitializePlayer(String objectName) {
         warmVideoCacheAsync(context);
         main.post(() -> receiver = objectName);
@@ -676,10 +700,13 @@ public final class PlayerAPI implements VideoOutput.Events {
         });
     }
     private Runnable createStopTask() {
+        int oldPano = output.requestedPicoSurface(true);
         return () -> {
             wantPlay = false; clearActive(); clearSpare(); pano = false; flat = true; routeVersion++;
             output.setOnDevice3D(false, true, 0f, NativeDepthPipeline.DEFAULT_CONVERGENCE);
-            output.modes(false, true); output.bind(null, true);
+            output.modes(false, true);
+            if (picoPlayer) output.retirePicoSurface(oldPano, true);
+            else output.bind(null, true);
         };
     }
     public void StopSession() {
@@ -694,7 +721,17 @@ public final class PlayerAPI implements VideoOutput.Events {
         main.post(() -> { try { stop.run(); } finally { stopped.countDown(); } });
         try { stopped.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(e); }
     }
-    public void Dispose() { disposed = true; stopSessionSync(); output.dispose(); }
+    public void Dispose() {
+        disposed = true;
+        if (picoPlayer) {
+            output.retirePicoSurface(output.requestedPicoSurface(false), false);
+            Runnable stop = createStopTask();
+            main.post(() -> { try { stop.run(); } finally { output.dispose(); } });
+        } else {
+            stopSessionSync();
+            output.dispose();
+        }
+    }
 
     public void PlayItem(String url, String content, String session, String track, String headers, int layout) {
         PlayItemAt(url, content, session, track, headers, layout, 0L);
@@ -728,6 +765,8 @@ public final class PlayerAPI implements VideoOutput.Events {
         long clampedStart = Math.max(0L, startMs);
         String sig = descriptor.signature();
         main.post(() -> {
+            if (picoPlayer) Log.i("PicoVideo", "startMs=" + clampedStart + " replacing=" + (active != null)
+                + " sameContent=" + (active != null && active.input != null && content != null && content.equals(active.input.content)));
             clearActive(); wantPlay = true; sendProgress = sendTime = true;
             if (clampedStart == 0L && spare != null && spare.ready && spare.adjacent
                     && spare.player != null
@@ -1453,20 +1492,62 @@ public final class PlayerAPI implements VideoOutput.Events {
                 DefaultLoadControl load = buildLoadControl(s.descriptor);
                 s.player = new ExoPlayer.Builder(context)
                     .setLoadControl(load)
-                    .setRenderersFactory(SpatialAudio.renderersFactory(context))
+                    .setRenderersFactory(picoPlayer ? new SpatialAudioProcessor.Renderers(context, true, IsPicoEmulator())
+                            : SpatialAudio.renderersFactory(context))
                     .build();
+                if (picoPlayer) {
+                    // The Android display viewport may be much smaller than the XR layer.
+                    s.player.setTrackSelectionParameters(s.player.getTrackSelectionParameters().buildUpon()
+                            .clearVideoSizeConstraints().clearViewportSizeConstraints()
+                            .setForceHighestSupportedBitrate(true).build());
+                    s.player.addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
+                        @Override public void onAudioInputFormatChanged(EventTime time, Format format,
+                                androidx.media3.exoplayer.DecoderReuseEvaluation reuse) {
+                            Log.i("PicoVideo", "audioFormat=" + format.sampleMimeType + " channels=" + format.channelCount
+                                + " sampleRate=" + format.sampleRate + " external=" + s.descriptor.hasAudioTrack());
+                        }
+                        @Override public void onAudioPositionAdvancing(EventTime time, long startMs) {
+                            Log.i("PicoVideo", "audioAdvancing=true posMs=" + time.currentPlaybackPositionMs);
+                        }
+                        @Override public void onAudioTrackInitialized(EventTime time,
+                                androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig config) {
+                            Log.i("PicoVideo", "audioTrackRate=" + config.sampleRate + " bufferBytes=" + config.bufferSize
+                                + " posMs=" + time.currentPlaybackPositionMs);
+                        }
+                        @Override public void onAudioUnderrun(EventTime time, int bytes, long bufferMs, long lastFeedMs) {
+                            Log.w("PicoVideo", "audioUnderrun posMs=" + time.currentPlaybackPositionMs +
+                                " capacityMs=" + bufferMs + " sinceFeedMs=" + lastFeedMs +
+                                " bufferedMs=" + time.totalBufferedDurationMs + " syncDelayMs=" + SpatialAudio.syncDelayMs);
+                        }
+                        @Override public void onAudioSinkError(EventTime time, Exception error) {
+                            Log.w("PicoVideo", "audioSinkError=" + error.getClass().getSimpleName() + " posMs=" + time.currentPlaybackPositionMs);
+                        }
+                        @Override public void onAudioCodecError(EventTime time, Exception error) {
+                            Log.w("PicoVideo", "audioCodecError=" + error.getClass().getSimpleName() + " posMs=" + time.currentPlaybackPositionMs);
+                        }
+                        @Override public void onVideoCodecError(EventTime time, Exception error) {
+                            Log.w("PicoVideo", "videoCodecError=" + error.getClass().getSimpleName() + " posMs=" + time.currentPlaybackPositionMs);
+                        }
+                        @Override public void onVideoDecoderInitialized(EventTime time, String name, long startedMs, long elapsedMs) {
+                            input.decoderName = name;
+                            Log.i("PicoVideo", "decoderReady=" + name + " initMs=" + elapsedMs);
+                        }
+                        @Override public void onDroppedVideoFrames(EventTime time, int count, long elapsedMs) {
+                            input.decoderDrops += count;
+                            Log.w("PicoVideo", "decoderDrops=" + count + " elapsedMs=" + elapsedMs);
+                        }
+                    });
+                }
                 s.player.setSeekParameters(SeekParameters.DEFAULT);
                 s.player.setVideoSurface(surface);
                 s.player.setVideoFrameMetadataListener((pts, release, format, codec) -> {
                     if (format.width > 0 && format.height > 0) {
                         input.width = format.width; input.height = format.height; input.pixelRatio = format.pixelWidthHeightRatio;
                     }
-                    int transfer = format.colorInfo == null ? -1 : format.colorInfo.colorTransfer;
-                    if (codec != null && codec.containsKey(android.media.MediaFormat.KEY_COLOR_TRANSFER)) {
-                        int output = codec.getInteger(android.media.MediaFormat.KEY_COLOR_TRANSFER);
-                        if (output > 0) transfer = output;
-                    }
-                    input.metadata(release, s.toWindowPtsUs(pts), transfer);
+                    int source = format.colorInfo != null ? format.colorInfo.colorTransfer : -1;
+                    int output = picoPlayer && codec != null && codec.containsKey(android.media.MediaFormat.KEY_COLOR_TRANSFER)
+                            ? codec.getInteger(android.media.MediaFormat.KEY_COLOR_TRANSFER) : -1;
+                    input.metadata(release, s.toWindowPtsUs(pts), source, output);
                 });
                 s.player.addListener(new Player.Listener() {
                     @Override public void onPlayerError(PlaybackException e) {
@@ -1512,6 +1593,8 @@ public final class PlayerAPI implements VideoOutput.Events {
                         }
                     }
                     @Override public void onPositionDiscontinuity(Player.PositionInfo oldPos, Player.PositionInfo newPos, int reason) {
+                        if (picoPlayer && s == active) Log.i("PicoVideo", "discontinuity=" + reason
+                            + " oldMs=" + oldPos.positionMs + " newMs=" + newPos.positionMs);
                         syncSlotPeriodMapping(s, reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION);
                     }
                     @Override public void onCues(CueGroup cueGroup) {
@@ -1532,11 +1615,17 @@ public final class PlayerAPI implements VideoOutput.Events {
                         String text = sb.toString();
                         if (!text.equals(s.lastCueText)) {
                             s.lastCueText = text;
+                            if (picoPlayer && !s.firstCue && !text.isEmpty()) {
+                                s.firstCue = true;
+                                Log.i("PicoVideo", "subtitleCue=true");
+                            }
                             send(s, "OnNativeSubtitleCues", text);
                         }
                     }
                     @Override public void onIsPlayingChanged(boolean value) {
                         if (s == active) {
+                            if (picoPlayer) Log.i("PicoVideo", "playing=" + value + " want=" + wantPlay
+                                + " progressClock=" + sendTime);
                             output.setPlaying(value);
                             send(s, "IsPlayStatusChangedByNative", Boolean.toString(value));
                         }
@@ -1547,6 +1636,9 @@ public final class PlayerAPI implements VideoOutput.Events {
                             else s.input.setPlayerBuffering(state == Player.STATE_BUFFERING);
                         }
                         if (s != active) return;
+                        if (picoPlayer && s.player != null) Log.i("PicoVideo", "mediaState=" + state
+                            + " posMs=" + s.player.getCurrentPosition() + " bufferMs=" + s.player.getTotalBufferedDuration()
+                            + " ready=" + s.player.getPlayWhenReady() + " suppressed=" + s.player.getPlaybackSuppressionReason());
                         send(s, "IsLoadingStatusChangedByNative", Boolean.toString(state == Player.STATE_BUFFERING));
                         if (state == Player.STATE_READY) {
                             s.endedSent = false;
@@ -1717,6 +1809,8 @@ public final class PlayerAPI implements VideoOutput.Events {
         VideoOutput.Input i = s.input;
         Log.i("PlayerAPI", "onVideoSizeChanged called videoWidth: " + i.width + " videoHeight: " + i.height);
         send(s, "AspectRatioChangedByNative", Float.toString(i.aspect()));
+        if (picoPlayer && s == active)
+            send(s, "OnPicoSourceHeight", Integer.toString(i.height / (i.layout == 2 ? 2 : 1)));
         send(s, "OnVideoDimensionsChanged", i.width + "x" + i.height);
         int edge = Math.min(i.width / (i.layout == 1 ? 2 : 1), i.height / (i.layout == 2 ? 2 : 1)), bitrate = 0;
         if (s.player != null) {
@@ -1852,11 +1946,77 @@ public final class PlayerAPI implements VideoOutput.Events {
     }
     public void SetBitrateToHighest() { bitrate(true); }
     public void SetBitrateToLowest() { bitrate(false); }
+    @Override public void picoSurfaceState(int layerId, int state) {
+        main.post(() -> {
+            if (!disposed && (output.requestedPicoSurface(false) == layerId ||
+                    output.requestedPicoSurface(true) == layerId))
+                UnityPlayer.UnitySendMessage(receiver, "OnPicoVideoSurface", layerId + "," + state);
+        });
+    }
+    public void BindPicoSurface(Surface s, boolean spherical, int version, int layerId, int width, int height) {
+        if (disposed || layerId <= 0) return;
+        output.reservePicoSurface(layerId, spherical);
+        main.post(() -> {
+            if (disposed || output.requestedPicoSurface(spherical) != layerId) return;
+            if (spherical) {
+                routeVersion = version;
+                pano = true;
+                if (active != null) active.firstPano = false;
+                output.setOnDevice3D(false, true, 0f, NativeDepthPipeline.DEFAULT_CONVERGENCE);
+            } else if (active != null) active.firstFlat = false;
+            output.bind(s, spherical, layerId, width, height);
+            if (spherical) output.modes(true, flat, layerId);
+        });
+    }
+    public boolean RetirePicoSurface(int layerId, boolean spherical) {
+        return output.retirePicoSurface(layerId, spherical);
+    }
+    public void ClearPicoPanoSurface() {
+        output.retirePicoSurface(output.requestedPicoSurface(true), true);
+    }
+    private volatile Boolean picoEmulator;
+    public boolean IsPicoEmulator() {
+        if (picoEmulator == null) picoEmulator = detectPicoEmulator();
+        return picoEmulator;
+    }
+    private static boolean detectPicoEmulator() {
+        // Native translation may advertise ARM to this process. Goldfish codecs still
+        // identify the emulator, where an external video Surface can kill the runtime.
+        String hardware = android.os.Build.HARDWARE;
+        if ("pico_spaceos_emulator_x86_64".equals(android.os.Build.DEVICE)
+                || "swan_x86_64".equals(android.os.Build.MODEL)
+                || hardware.contains("ranchu") || hardware.contains("goldfish")
+                || android.os.Build.PRODUCT.contains("sdk_gphone")
+                || System.getProperty("os.arch", "").contains("x86")) return true;
+        for (String abi : android.os.Build.SUPPORTED_ABIS) if (abi.startsWith("x86")) return true;
+        for (android.media.MediaCodecInfo codec :
+                new android.media.MediaCodecList(android.media.MediaCodecList.ALL_CODECS).getCodecInfos())
+            if (codec.getName().startsWith("c2.goldfish.")) return true;
+        return false;
+    }
+    public void RoutePicoPanorama(int version) {
+        if (!picoPlayer || disposed || version == 0) return;
+        main.post(() -> {
+            if (disposed) return;
+            routeVersion = version;
+            pano = true;
+            if (active != null) active.firstPano = false;
+            output.setOnDevice3D(false, true, 0f, NativeDepthPipeline.DEFAULT_CONVERGENCE);
+            output.routePicoPanorama(version);
+        });
+    }
+    public void EnablePicoMeshOutput() {
+        main.post(() -> {
+            if (active != null) active.firstUnityRgb = false;
+            output.enablePicoMeshOutput();
+        });
+    }
     public void SetFlatOVRSurface(Surface s) {
         main.post(() -> { if (active != null) active.firstFlat = false; output.bind(s, false); });
     }
     public void ClearFlatOVRSurface() {
-        output.unbindFlatSync();
+        if (picoPlayer) output.retirePicoSurface(output.requestedPicoSurface(false), false);
+        else output.unbindSync(false);
     }
     public void RoutePano(Surface s, int version) {
         main.post(() -> {
@@ -1866,10 +2026,13 @@ public final class PlayerAPI implements VideoOutput.Events {
         });
     }
     public void ExitPano(int version) {
+        int oldPano = output.requestedPicoSurface(true);
         main.post(() -> {
             routeVersion = version; pano = false; flat = true;
-            if (active != null) active.firstFlat = false;
-            output.modes(false, true); output.bind(null, true);
+            if (active != null) { active.firstFlat = false; active.firstUnityRgb = false; }
+            output.modes(false, true);
+            if (picoPlayer) output.retirePicoSurface(oldPano, true);
+            else output.bind(null, true);
             Slot owner = active;
             output.gl.post(() -> main.post(() -> { if (!pano && routeVersion == version) send(owner, "OnPanoModeDisabled", Integer.toString(version)); }));
         });
@@ -1919,6 +2082,20 @@ public final class PlayerAPI implements VideoOutput.Events {
     public void SetNativeEyeFlatten(float v) { output.geometry(v, 8); }
     public void SetFlatRelightBlend(float v) { output.geometry(v, 9); }
     public void SetFlatOutwardPad(float v) { output.geometry(v, 10); }
+    public void SetFlatRoomTransmission(float v) { output.geometry(v, 11); }
+    public void SetPicoSceneVideo(boolean enabled) {
+        if (!picoPlayer || disposed) return;
+        main.post(() -> {
+            if (disposed) return;
+            // Re-arm the first-frame event for the destination, including
+            // returns from immersive playback with a paused decoder.
+            if (active != null) {
+                active.firstUnityRgb = false;
+                if (!enabled) active.firstFlat = false;
+            }
+            output.setPicoSceneVideo(enabled);
+        });
+    }
     public void SetFlatPresentation(float aspect, float corner, float feather, float outwardPad,
                                     float immersive, float slider, float relightBlend, float nativeEyeFlatten) {
         output.flatPresentation(aspect, corner, feather, outwardPad, immersive, slider, relightBlend, nativeEyeFlatten);

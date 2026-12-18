@@ -48,7 +48,14 @@ final class NativeDepthPipeline {
     static final int PORTRAIT_W = 192;
     static final int PORTRAIT_H = 320;
 
-    private static final int CPU_THREADS = 3;
+    private boolean picoMode;
+    String hdrSource;
+    private int boxHdr;
+    void setPicoMode() { picoMode = true; }
+    private int workerCount() {
+        // LiteRT uses the last option for GPU batching or the XNNPACK fallback thread pool.
+        return picoMode ? Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors())) : 3;
+    }
     private static final int MESH_LANDSCAPE_COLS = 192;
     private static final int MESH_LANDSCAPE_ROWS = 108;
     private static final int MESH_PORTRAIT_COLS = 108;
@@ -168,6 +175,8 @@ final class NativeDepthPipeline {
 
     // Native engine state
     private long engineHandle;
+    private boolean picoPrecompiled;
+    private long picoEnableNs;
     private int engineState = STATE_SHUTDOWN;
     private int nativeGeneration = 1;
     private String backendName = "None";
@@ -267,16 +276,15 @@ final class NativeDepthPipeline {
     private boolean sizeResourcesReady;
     private int allocModelW, allocModelH;
     private boolean allocPortrait;
-    private final String hdrSource;
-    private int boxProg, boxPos, boxOes, boxTransform, boxOutTexel, boxHdr;
+    private int boxProg, boxPos, boxOes, boxTransform, boxOutTexel;
     private int emaProg, emaPos, emaCurr, emaPrev, emaRgb, emaPrevRgb, emaTexel, emaReset;
     private int dilateProg, dilatePos, dilateDepth, dilateTexel, dilateFgDil;
     private int blurXProg, blurXPos, blurXDepth, blurXTexel, blurXInvTwoSig2;
     private int blurYProg, blurYPos, blurYDepth, blurYTexel, blurYInvTwoSig2, blurYConv, blurYTaperX, blurYTaperY;
     private int cutProg, cutPos, cutHeldY, cutRefRgb, cutModelTexel, cutSameFrame;
     private int alphaMaskProg, maskPos, maskAspect, maskCorner, maskFeather, maskCrop;
-    private int maskImmersive, maskSlider, maskRelight, maskOutwardPad;
-    private int meshProg, meshUvAttr;
+    private int maskImmersive, maskSlider, maskRelight, maskOutwardPad, meshTransmission;
+    private int meshProg, meshUvAttr, meshTargetY;
     private int meshDepthTex, meshDepthTexNext, meshDepthLerp, meshCutGuardTex, meshEyeSign, meshHalfStrength, meshConv, meshDepthMix;
     private int meshHeldY, meshHeldUV, meshAlphaMaskTex, meshTexel, meshAspect;
     private int meshBlur, meshSyncPulse, meshSyncWave;
@@ -297,7 +305,6 @@ final class NativeDepthPipeline {
         "uniform mat4 uTransform;\n" +
         "uniform vec2 uOutTexel;\n" +
         "varying vec2 vUv;\n" +
-        "// COLOR_TRANSFER\n" +
         "void main() {\n" +
         "    vec3 sum = vec3(0.0);\n" +
         "    for (int iy = 0; iy < 4; iy++) {\n" +
@@ -309,7 +316,7 @@ final class NativeDepthPipeline {
         "            sum += texture2D(uOesTex, oesUv).rgb;\n" +
         "        }\n" +
         "    }\n" +
-        "    gl_FragColor = vec4(toSdr(sum * 0.0625), 1.0);\n" +
+        "    gl_FragColor = vec4(sum * 0.0625, 1.0);\n" +
         "}\n";
 
     // Pass 0: Static-locking motion-gated temporal EMA on model-space depth.
@@ -472,6 +479,7 @@ final class NativeDepthPipeline {
         "uniform float uDepthLerp;\n" +
         "uniform sampler2D uCutGuardTex;\n" +
         "uniform float uEyeSign;\n" +
+        "uniform float uTargetY;\n" +
         "uniform float uHalfStrength;\n" +
         "uniform float uConvergence;\n" +
         "uniform float uDepthMix;\n" +
@@ -490,7 +498,7 @@ final class NativeDepthPipeline {
         "    float ndcX = outX * 2.0 - 1.0;\n" +
         "    float ndcY = (1.0 - aUv.y) * 2.0 - 1.0;\n" +
         "    float ndcZ = 0.9 - 1.8 * d;\n" +
-        "    gl_Position = vec4(ndcX, ndcY, ndcZ, 1.0);\n" +
+        "    gl_Position = vec4(ndcX, ndcY*uTargetY, ndcZ, 1.0);\n" +
         "    vVideoUv = aUv;\n" +
         "    vScreenUv = vec2(outX, aUv.y);\n" +
         "}\n";
@@ -594,6 +602,7 @@ final class NativeDepthPipeline {
         "uniform sampler2D uHeldY;\n" +
         "uniform sampler2D uHeldUV;\n" +
         "uniform sampler2D uAlphaMaskTex;\n" +
+        "uniform float uRoomTransmission;\n" +
         "uniform vec2 uTexel;\n" +
         "uniform float uAspectRatio;\n" +
         "uniform float uBlurStrength;\n" +
@@ -640,11 +649,11 @@ final class NativeDepthPipeline {
         "        rgb = clamp(rgb + vec3(0.46, 0.90, 1.00) * 0.16 * crest, 0.0, 1.0);\n" +
         "    }\n" +
         "    float outA = texture(uAlphaMaskTex, vScreenUv).r;\n" +
+        "    outA /= max(0.00001, outA + (1.0-outA)*uRoomTransmission);\n" +
         "    fragColor = vec4(rgb, outA);\n" +
         "}\n";
 
-    NativeDepthPipeline(Context context, boolean isEs3, FloatBuffer sharedQuad, String hdrSource, Listener listener, Runnable wakeupCallback) {
-        this.hdrSource = hdrSource;
+    NativeDepthPipeline(Context context, boolean isEs3, FloatBuffer sharedQuad, Listener listener, Runnable wakeupCallback) {
         this.context = context;
         this.isEs3 = isEs3;
         this.quad = sharedQuad;
@@ -679,6 +688,7 @@ final class NativeDepthPipeline {
     long recommendedPumpDelayMs() {
         if (pboPending) return 2L;
         if (hasPendingThrottledRgb()) {
+            if (picoMode) return 2L; // One in flight, no extra Quest pacing delay.
             long remMs = (MIN_CPU_INFER_INTERVAL_NS - (System.nanoTime() - lastInferKickNs) + 999_999L) / 1_000_000L;
             return Math.max(2L, Math.min(40L, remMs));
         }
@@ -754,6 +764,25 @@ final class NativeDepthPipeline {
         }
     }
 
+    // GL thread, before any decoder is active. Only the native worker compiles.
+    // No frame queue, GLES allocations, playback callbacks or preference changes.
+    boolean precompilePicoLandscape() {
+        if (!picoMode || !isEs3 || !NATIVE_LOADED || enabled || exiting || engineHandle != 0L) return false;
+        try {
+            long handle = createEngine(false, true);
+            if (handle == 0L) return false;
+            selectProfile(false);
+            engineHandle = handle;
+            engineState = STATE_INITIALIZING;
+            picoPrecompiled = true;
+            Log.i("PicoVideo", "depthPrecompile=start profile=" + modelProfile);
+            return true;
+        } catch (RuntimeException | LinkageError e) {
+            Log.w(TAG, "Skipping PICO depth precompile", e);
+            return false;
+        }
+    }
+
     void enable(VideoOutput.Input input, int outputGen, float newStrength, float newConvergence) {
         setParams(newStrength, newConvergence);
         if (!NATIVE_LOADED) {
@@ -791,8 +820,21 @@ final class NativeDepthPipeline {
         }
 
         try {
+            if (picoMode) picoEnableNs = System.nanoTime();
             ensureFallbackTextures();
             ensureShaders();
+            if (picoPrecompiled && !wantPortrait) {
+                // A failed speculative load must not count as the movie's one real attempt.
+                int state = nativeGetInfo(engineHandle, infoInts, infoFloats, infoStrings);
+                if (state != STATE_READY && state != STATE_INITIALIZING) {
+                    Log.w(TAG, "Discarding failed depth precompile: " + infoStrings[1]);
+                    destroyNativeEngineOnly();
+                } else {
+                    picoPrecompiled = false;
+                    backendName = "Initializing";
+                    Log.i("PicoVideo", "depthPrecompile=adopt ready=" + (state == STATE_READY));
+                }
+            }
             boolean reuseWarmEngine = !enabled && !exiting && engineHandle != 0L
                 && wantPortrait == activePortrait
                 && (engineState == STATE_READY || engineState == STATE_INITIALIZING);
@@ -857,8 +899,8 @@ final class NativeDepthPipeline {
             lastTelemetryDropped = 0L;
             lastTelemetryOverflow = 0L;
             lastError = "";
-            Log.i(TAG, (reuseWarmEngine ? "Reused warm" : "Enabled") + " Android native Overlay 3D (CPU ZipDepth + ForwardMesh) profile=" + modelProfile +
-                " threads=" + CPU_THREADS + " fp16=" + useFp16Depth + " str=" + strength);
+            Log.i(TAG, (reuseWarmEngine ? "Reused warm" : "Enabled") + " Android native Overlay 3D (ZipDepth + ForwardMesh) profile=" + modelProfile +
+                " gpuRequested=" + picoMode + " workerCount=" + workerCount() + " fp16=" + useFp16Depth + " str=" + strength);
         } catch (RuntimeException e) {
             failAndStop(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
         }
@@ -892,11 +934,11 @@ final class NativeDepthPipeline {
      * using the forward-displaced vertex grid + 16-bit hardware Z-buffer.
      */
     void drawForwardMeshStereo(
-        int surfaceW, int surfaceH, boolean hasDepthBuffer,
+        int surfaceW, int surfaceH, boolean hasDepthBuffer, boolean unityTarget,
         int heldYTex, int heldUvTex,
         float texelX, float texelY,
         float aspectRatio, float cornerRNorm, float featherWidth, float crop,
-        float immersive, float sliderValue, float relightBlend, float outwardPad,
+        float immersive, float sliderValue, float relightBlend, float outwardPad, float roomTransmission,
         float blurStrength, float syncPulse, float syncWave
     ) {
         DepthEntry entry = (currentDisplayIdx >= 0 && currentDisplayIdx < DEPTH_RING) ? depthRing[currentDisplayIdx] : null;
@@ -930,6 +972,9 @@ final class NativeDepthPipeline {
             }
 
             glUseProgram(meshProg);
+            // Unity samples AHardwareBuffer row 0 at the opposite end of V
+            // to an Android compositor window. Keep both depth eyes in phase.
+            glUniform1f(meshTargetY, unityTarget ? -1f : 1f);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, entry.depthTex);
             glUniform1i(meshDepthTex, 0);
@@ -949,6 +994,8 @@ final class NativeDepthPipeline {
             glActiveTexture(GL_TEXTURE4);
             glBindTexture(GL_TEXTURE_2D, !hardEdge && alphaMaskTex != 0 ? alphaMaskTex : whiteGuardTexture());
             glUniform1i(meshAlphaMaskTex, 4);
+            // Exposure follows the film, independently of the cached geometry.
+            glUniform1f(meshTransmission, roomTransmission);
 
             glActiveTexture(GL_TEXTURE5);
             glBindTexture(GL_TEXTURE_2D, nextEntry.depthTex);
@@ -1194,6 +1241,13 @@ final class NativeDepthPipeline {
         return input.aspect() < 1.0f;
     }
 
+    private void selectProfile(boolean portrait) {
+        activePortrait = portrait;
+        modelW = portrait ? PORTRAIT_W : LANDSCAPE_W;
+        modelH = portrait ? PORTRAIT_H : LANDSCAPE_H;
+        modelProfile = (portrait ? "Portrait_" : "Landscape_") + modelW + "x" + modelH;
+    }
+
     private void startEngineForOrientation(boolean portrait) {
         destroyNativeEngineOnly();
         cancelPendingPbo();
@@ -1203,47 +1257,15 @@ final class NativeDepthPipeline {
         depthRefSlot = -1;
         emaPingPong = false;
 
-        activePortrait = portrait;
-        modelW = portrait ? PORTRAIT_W : LANDSCAPE_W;
-        modelH = portrait ? PORTRAIT_H : LANDSCAPE_H;
+        selectProfile(portrait);
         currentDisplayIdx = -1;
         currentDisplayNextIdx = -1;
         currentDepthLerp = 0f;
         lastGuardDisplaySeq = -1L;
         lastGuardDepthSeq = -1L;
-        String modelFile = portrait ? PORTRAIT_MODEL : LANDSCAPE_MODEL;
-        String cacheKey = portrait ? "zipdepth_320x192_wi8_v2" : "zipdepth_192x320_wi8_v2";
-        modelProfile = portrait ? ("Portrait_" + modelW + "x" + modelH) : ("Landscape_" + modelW + "x" + modelH);
-
         ensureSizeResources(modelW, modelH);
 
-        String libDir = context.getApplicationInfo().nativeLibraryDir;
-        if (libDir == null) libDir = "";
-        File cacheDirFile = new File(getPrivateCacheRoot(), "depth_cache");
-        cacheDirFile.mkdirs();
-        String cacheDir = cacheDirFile.getAbsolutePath();
-
-        long h = 0L;
-        try (AssetFileDescriptor afd = context.getAssets().openFd("Depth/" + modelFile)) {
-            int fd = afd.getParcelFileDescriptor().getFd();
-            long off = afd.getStartOffset();
-            long len = afd.getLength();
-            if (fd >= 0 && len > 0L) {
-                h = nativeCreateFromFdAsync(fd, off, len, libDir, cacheDir, cacheKey, 0, 0, CPU_THREADS);
-            }
-        } catch (IOException e) {
-            Log.w(TAG, "openFd failed for Depth/" + modelFile + ", falling back to extraction: " + e.getMessage());
-        }
-
-        if (h == 0L) {
-            String extracted = extractModelToCache(modelFile);
-            h = nativeCreateAsync(extracted, libDir, cacheDir, cacheKey, 0, 0, CPU_THREADS);
-        }
-        if (h == 0L) {
-            throw new IllegalStateException("nativeCreate failed for " + modelFile);
-        }
-
-        engineHandle = h;
+        engineHandle = createEngine(portrait, false);
         engineState = STATE_INITIALIZING;
         backendName = "Initializing";
         nativeGeneration++;
@@ -1256,6 +1278,49 @@ final class NativeDepthPipeline {
                 Log.w(TAG, "nativeSetWakeupCallback unavailable, falling back to polling");
             }
         }
+    }
+
+    private long createEngine(boolean portrait, boolean precompile) {
+        String modelFile = portrait ? PORTRAIT_MODEL : LANDSCAPE_MODEL;
+        String cacheKey = portrait ? "zipdepth_320x192_wi8_v2" : "zipdepth_192x320_wi8_v2";
+        String libDir = context.getApplicationInfo().nativeLibraryDir;
+        if (libDir == null) libDir = "";
+        File cacheDirFile = new File(getPrivateCacheRoot(), "depth_cache");
+        // The filename is only a hint to skip idle work. A normal open always
+        // goes through LiteRT, even if the cache is missing or stale.
+        if (precompile && new File(cacheDirFile, cacheKey + "_mldrift_program_cache.bin").length() > 0L) {
+            Log.i("PicoVideo", "depthPrecompile=skip cache=present");
+            return 0L;
+        }
+        cacheDirFile.mkdirs();
+        String cacheDir = cacheDirFile.getAbsolutePath();
+
+        long h = 0L;
+        try (AssetFileDescriptor afd = context.getAssets().openFd("Depth/" + modelFile)) {
+            int fd = afd.getParcelFileDescriptor().getFd();
+            long off = afd.getStartOffset();
+            long len = afd.getLength();
+            if (fd >= 0 && len > 0L) {
+                h = nativeCreateFromFdAsync(fd, off, len, libDir, cacheDir, cacheKey, picoMode ? 1 : 0, 0, workerCount());
+            }
+        } catch (IOException e) {
+            if (precompile) {
+                Log.w(TAG, "PICO depth precompile asset: " + e.getMessage());
+                return h; // The worker owns a duplicate if only close() failed.
+            }
+            Log.w(TAG, "openFd failed for Depth/" + modelFile + ", falling back to extraction: " + e.getMessage());
+        }
+
+        if (precompile) return h; // Never extract a model on the video thread speculatively.
+        if (h == 0L) {
+            String extracted = extractModelToCache(modelFile);
+            h = nativeCreateAsync(extracted, libDir, cacheDir, cacheKey, picoMode ? 1 : 0, 0, workerCount());
+        }
+        if (h == 0L) {
+            throw new IllegalStateException("nativeCreate failed for " + modelFile);
+        }
+
+        return h;
     }
 
     private File getPrivateCacheRoot() {
@@ -1361,12 +1426,12 @@ final class NativeDepthPipeline {
         glBindFramebuffer(GL_FRAMEBUFFER, rgbSmallFbo[slot]);
         glViewport(0, 0, modelW, modelH);
         glUseProgram(boxProg);
-        glUniform1f(boxHdr, input.hdrTransfer);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, input.texture);
         glVertexAttribPointer(boxPos, 2, GL_FLOAT, false, 0, quad);
         glEnableVertexAttribArray(boxPos);
         glUniform1i(boxOes, 0);
+        glUniform1f(boxHdr, input.hdrTransfer);
         glUniformMatrix4fv(boxTransform, 1, false, input.matrix, 0);
         glUniform2f(boxOutTexel, 1f / modelW, 1f / modelH);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -1387,7 +1452,7 @@ final class NativeDepthPipeline {
 
         long seq = rgbSmallSeq[currRgbSlot];
         if (hasValidDepth && seq == lastSubmittedSeq) return;
-        if (hasValidDepth && lastInferKickNs > 0L &&
+        if (!picoMode && hasValidDepth && lastInferKickNs > 0L &&
             (nowNs - lastInferKickNs) < MIN_CPU_INFER_INTERVAL_NS) return;
 
         if (isEs3) {
@@ -1630,6 +1695,11 @@ final class NativeDepthPipeline {
 
         if (!notifiedReady) {
             notifiedReady = true;
+            if (picoEnableNs != 0L) {
+                Log.i("PicoVideo", "depthFirstResultMs=" + (System.nanoTime() - picoEnableNs) / 1_000_000L +
+                    " backend=" + backendName + " profile=" + modelProfile);
+                picoEnableNs = 0L;
+            }
             notifyState("ready", backendName, modelProfile, "");
         }
         return true;
@@ -1886,6 +1956,7 @@ final class NativeDepthPipeline {
     }
 
     private void shutdownImmediate(boolean notifyOff, boolean keepWarmEngine) {
+        picoEnableNs = 0L;
         boolean wasActive = enabled || exiting || notifiedReady || (!keepWarmEngine && engineHandle != 0L);
         enabled = false;
         exiting = false;
@@ -1943,6 +2014,10 @@ final class NativeDepthPipeline {
     }
 
     private void destroyNativeEngineOnly() {
+        if (picoPrecompiled) {
+            picoPrecompiled = false;
+            Log.i("PicoVideo", "depthPrecompile=release");
+        }
         wakeupRegistered = false;
         final long handle = engineHandle;
         engineHandle = 0L;
@@ -1995,7 +2070,8 @@ final class NativeDepthPipeline {
 
     private void ensureShaders() {
         if (shadersReady) return;
-        boxProg = linkProgram(QUAD_VS, BOX4_FS.replace("// COLOR_TRANSFER", hdrSource));
+        boxProg = linkProgram(QUAD_VS, BOX4_FS.replace("void main()", hdrSource + "void main()")
+                .replace("sum * 0.0625", "toSdr(sum * 0.0625)"));
         boxHdr = glGetUniformLocation(boxProg, "uHdrTransfer");
         boxPos = glGetAttribLocation(boxProg, "aPosition");
         boxOes = glGetUniformLocation(boxProg, "uOesTex");
@@ -2058,12 +2134,14 @@ final class NativeDepthPipeline {
             meshDepthLerp = glGetUniformLocation(meshProg, "uDepthLerp");
             meshCutGuardTex = glGetUniformLocation(meshProg, "uCutGuardTex");
             meshEyeSign = glGetUniformLocation(meshProg, "uEyeSign");
+            meshTargetY = glGetUniformLocation(meshProg, "uTargetY");
             meshHalfStrength = glGetUniformLocation(meshProg, "uHalfStrength");
             meshConv = glGetUniformLocation(meshProg, "uConvergence");
             meshDepthMix = glGetUniformLocation(meshProg, "uDepthMix");
             meshHeldY = glGetUniformLocation(meshProg, "uHeldY");
             meshHeldUV = glGetUniformLocation(meshProg, "uHeldUV");
             meshAlphaMaskTex = glGetUniformLocation(meshProg, "uAlphaMaskTex");
+            meshTransmission = glGetUniformLocation(meshProg, "uRoomTransmission");
             meshTexel = glGetUniformLocation(meshProg, "uTexel");
             meshAspect = glGetUniformLocation(meshProg, "uAspectRatio");
             meshBlur = glGetUniformLocation(meshProg, "uBlurStrength");
@@ -2207,10 +2285,10 @@ final class NativeDepthPipeline {
         int depthBufBytes = w * h * (useFp16Depth ? 2 : 1);
         depthUploadBuf = ByteBuffer.allocateDirect(depthBufBytes).order(ByteOrder.nativeOrder());
 
-        // 3. Static forward-displaced mesh VBO + IBO (192x108 landscape or 108x192 portrait)
+        // Match the full model grid on Space Pro. 321 * 193 vertices fit GL_UNSIGNED_SHORT.
         int cols = activePortrait ? MESH_PORTRAIT_COLS : MESH_LANDSCAPE_COLS;
         int rows = activePortrait ? MESH_PORTRAIT_ROWS : MESH_LANDSCAPE_ROWS;
-        allocateMeshGrid(cols, rows);
+        allocateMeshGrid(picoMode ? w : cols, picoMode ? h : rows);
 
         // 4. Global 1x1 scene-cut guard texture
         allocateLagGuardTarget(1, 1);

@@ -115,10 +115,12 @@ namespace ABPlayer
             float effectiveMoonScale = sliderMoonScale * Mathf.Lerp(1f, filmActive ? 0.42f : 0.80f, frame.HouseDimming);
             float effectiveFilmTint = filmActive ? Mathf.Lerp(0.32f, 0.88f, relight) : 0f;
             float effectiveBeatScale = filmActive ? Mathf.Lerp(1.0f, 1.65f, relight) : 0.6f;
+#if ABPLAYER_PICO
             // Facets, water and the animated pulse all receive the same signal.
             // Leave headroom for the pulse on a cut to a bright frame.
             if (frame.UsePlaybackLighting && filmActive)
                 effectiveBeatScale = Mathf.Lerp(.10f, .20f, relight) * frame.PlaybackBlend;
+#endif
 
             if (glow)
                 glow.SetRuntimeAtmosphere(effectiveGlowScale, effectiveFilmTint, effectiveBeatScale, effectiveMoonScale);
@@ -130,8 +132,10 @@ namespace ABPlayer
             }
 
             float effectiveFilmBrightness = filmBrightness * Mathf.Lerp(1.0f, 1.85f, relight);
+#if ABPLAYER_PICO
             if (frame.UsePlaybackLighting)
                 effectiveFilmBrightness = filmBrightness * Mathf.Lerp(.32f, .42f, relight) * frame.PlaybackBlend;
+#endif
             Vector4 centre = new Vector4(frame.ScreenCenter.x, frame.ScreenCenter.y, frame.ScreenCenter.z, 1f);
             Shader.SetGlobalTexture(ScreenTexId, frame.FilmMirrorTexture);
             Shader.SetGlobalVector(CenterId, centre);

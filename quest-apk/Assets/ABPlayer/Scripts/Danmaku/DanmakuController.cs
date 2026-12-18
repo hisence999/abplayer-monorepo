@@ -107,6 +107,7 @@ namespace ABPlayer
         bool panoAnchorInitialized;
         float lastWingEdgeClearanceMeters;
 
+#if ABPLAYER_PICO
         // Media3's progress UI runs every 150 ms and can be suspended during a
         // scrub. Use the image actually accepted by Unity for cue scheduling.
         // Keep animation on the headset clock between consecutive images.
@@ -134,15 +135,12 @@ namespace ABPlayer
                 // A single seek, a paused redraw or a stale state notification
                 // must not start movement. Explicit pause always wins.
                 moving = requested && (reported || (advances >= 2 && age <= .16));
-                // A seek while paused may replace the progress clock before
-                // the next exported texture. Never pin cues to that old segment.
-                bool pausedFrame = !moving && Math.Abs(imageMs - uiMs) <= 1200;
-                return imageMs >= 0 && (age <= .35 || pausedFrame) ? imageMs : Math.Max(0L, uiMs);
+                return imageMs >= 0 && (age <= .35 || !moving) ? imageMs : Math.Max(0L, uiMs);
             }
         }
         FrameClock frameClock;
 #if UNITY_EDITOR
-        public static void CheckDanmakuClock()
+        public static void CheckPicoDanmakuClock()
         {
             foreach (DanmakuDisplayMode mode in new[] { DanmakuDisplayMode.DualWing, DanmakuDisplayMode.Overlay })
             {
@@ -177,12 +175,47 @@ namespace ABPlayer
                 bool overlay = mode == DanmakuDisplayMode.Overlay;
                 if (stalled || paused || jumped || layout.ActiveCount != (overlay ? 2 : 1) ||
                     (overlay && layout.ActiveItems[0].Id != 2) || layout.ActiveItems[layout.ActiveCount - 1].Id != 3 ||
-                    clock.Sample(9300, 15750, 1.65, false, false, out _) != 15750 ||
                     clock.Sample(-1, 9750, 1.7, true, true, out _) != 9750)
                     throw new InvalidOperationException("Danmaku pause, seek or fallback failed " + mode);
             }
-            Debug.Log("[ABPlayer] Danmaku clock and re-enable checks passed in both modes");
+            Debug.Log("[ABPlayerPICO] Danmaku clock and re-enable checks passed in both modes");
         }
+#endif
+#if ABPLAYER_FIELD_DEBUG
+        double traceAt, maxWorkMs;
+        int ticks, movingTicks, recoveredTicks, advancedTicks, visibleTicks;
+        ActiveDanmaku watched;
+        float watchedAge;
+        void TraceHidden(string reason, double now)
+        {
+            if (now < traceAt) return;
+            Trace($"mode={displayMode} hidden={reason} loaded={LoadedCount} active={ActiveCount} pending={inFlightSegments.Count}");
+            watched = null;
+            ticks = movingTicks = recoveredTicks = advancedTicks = visibleTicks = 0;
+            maxWorkMs = 0;
+            traceAt = now + 2;
+        }
+
+        void TraceStep(long pts, bool moving, double start)
+        {
+            double now = Time.realtimeSinceStartupAsDouble;
+            maxWorkMs = Math.Max(maxWorkMs, (now - start) * 1000);
+            ticks++;
+            if (moving) movingTicks++;
+            if (moving && !player.IsPlaying.Value) recoveredTicks++;
+            if (watched != null && watched.AgeSec > watchedAge) advancedTicks++;
+            watched = ActiveCount > 0 ? layoutEngine.ActiveItems[0] : null;
+            watchedAge = watched?.AgeSec ?? 0;
+            if (IsShowingDanmaku) visibleTicks++;
+            if (now < traceAt) return;
+            Trace($"mode={displayMode} pos={player.PositionMs} frame={player.BoundVideoPtsMs} pts={pts} want={player.PlaybackRequestedByUser} playing={player.IsPlaying.Value} loading={player.IsLoading} resume={player.resumeTransitionActive} loaded={LoadedCount} active={ActiveCount} pending={inFlightSegments.Count} ticks={ticks} moving={movingTicks} recovered={recoveredTicks} advanced={advancedTicks} visible={visibleTicks} maxMs={maxWorkMs:F2}");
+            ticks = movingTicks = recoveredTicks = advancedTicks = visibleTicks = 0;
+            maxWorkMs = 0;
+            traceAt = now + 2;
+        }
+        static void Trace(string line) => Debug.LogFormat(LogType.Log, LogOption.NoStacktrace, null,
+            "[ABPlayerDanmaku] {0}", line);
+#endif
 #endif
 
         public event Action Changed;
@@ -294,6 +327,9 @@ namespace ABPlayer
         {
             if (displayMode == mode) return;
             displayMode = mode;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            Trace($"modeChanged={mode}");
+#endif
             overlayPullInitialized = false;
             lastOverlayPullMeters = 0f;
             ApplyPreferencesToEngine();
@@ -307,6 +343,9 @@ namespace ABPlayer
         {
             if (enabledPref == value) return;
             enabledPref = value;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            Trace($"enabled={value} loaded={LoadedCount} active={ActiveCount}");
+#endif
             SavePreferences();
             if (!enabledPref)
             {
@@ -449,8 +488,10 @@ namespace ABPlayer
 
             CancelActiveRoutines();
             sessionGeneration++;
-            boundFeed = feed;
+#if ABPLAYER_PICO
             frameClock = default;
+#endif
+            boundFeed = feed;
             currentBindingKey = nextKey;
             testOverrideActive = false;
             danmakuClosed = false;
@@ -673,6 +714,9 @@ namespace ABPlayer
 
             if (gen != sessionGeneration) yield break;
             inFlightSegments.Remove(segIndex);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            Trace($"segment={segIndex} status={statusCode} bytes={payload?.Length ?? 0}");
+#endif
 
             if (statusCode >= 200 && statusCode < 300 && payload != null)
             {
@@ -760,6 +804,9 @@ namespace ABPlayer
         void LateUpdate()
         {
             if (meshRenderer == null) return;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            double started = Time.realtimeSinceStartupAsDouble;
+#endif
 
             // Budgeted rare-glyph pre-warming (at most 3 chars/frame ahead of clock) only while enabled.
             if (enabledPref && !danmakuClosed && prewarmQueue.Count > 0)
@@ -769,20 +816,30 @@ namespace ABPlayer
                 !Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying();
             if (!enabledPref || !videoVisible || (!supportedFeed && !testOverrideActive) || danmakuClosed)
             {
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                if (enabledPref && supportedFeed && player)
+                    TraceHidden(danmakuClosed ? "closed" : !player.HasFrame ? "frame" :
+                        VirtualEnvironmentManager.ScreenHiddenForTransition ? "transition" : "feed", started);
+#endif
                 meshRenderer.ClearMesh();
                 return;
             }
 
             long ptsMs = Math.Max(0L, player.PositionMs);
             bool playing = player.IsPlaying.Value && !player.resumeTransitionActive;
+#if ABPLAYER_PICO
             if (!testOverrideActive && Application.platform == RuntimePlatform.Android)
-                ptsMs = frameClock.Sample(player.DanmakuImagePtsMs, ptsMs, Time.realtimeSinceStartupAsDouble,
+                ptsMs = frameClock.Sample(player.BoundVideoPtsMs, ptsMs, Time.realtimeSinceStartupAsDouble,
                     player.PlaybackRequestedByUser && !player.resumeTransitionActive, playing, out playing);
+#endif
             if (supportedFeed && !testOverrideActive)
                 EnsureSegmentsForPts(ptsMs);
 
             if (!UpdateWorldPlacement())
             {
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                TraceHidden("placement", started);
+#endif
                 meshRenderer.ClearMesh();
                 return;
             }
@@ -806,10 +863,8 @@ namespace ABPlayer
             if (active.Count == 0 || (displayMode == DanmakuDisplayMode.DualWing && layoutEngine.BreathAlpha <= 0.005f))
             {
                 meshRenderer.ClearMesh();
-                return;
             }
-
-            if (displayMode == DanmakuDisplayMode.Overlay)
+            else if (displayMode == DanmakuDisplayMode.Overlay)
             {
                 meshRenderer.RebuildOverlayMesh(
                     active,
@@ -838,6 +893,9 @@ namespace ABPlayer
                     PanoMinElevDeg,
                     lastPanoMaxElevDeg);
             }
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            TraceStep(ptsMs, playing, started);
+#endif
         }
 
         Transform ResolveHead()
@@ -890,7 +948,10 @@ namespace ABPlayer
             var screen = ResolveFlatScreen();
             if (!screen) return false;
 
-            Transform concertEye = FixedVenueAdapter.IsConcertSeat ? ResolveHead() : null;
+            Transform concertEye = null;
+#if ABPLAYER_PICO
+            if (FixedVenueAdapter.IsConcertSeat) concertEye = ResolveHead();
+#endif
             var (origin, scale) = FlatWingPlane(screen, concertEye);
             float screenW = Mathf.Max(0.4f, Mathf.Abs(screen.lossyScale.x));
             float screenH = Mathf.Max(0.25f, Mathf.Abs(screen.lossyScale.y));

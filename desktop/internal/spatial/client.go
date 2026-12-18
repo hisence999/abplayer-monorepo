@@ -66,6 +66,7 @@ type Item struct {
 	LibraryID             string     `json:"library_id"`
 	Mode                  JobMode    `json:"mode"`
 	RenderProfile         string     `json:"render_profile"`
+	OutputProfile         string     `json:"output_profile"`
 	RequestedPreset       string     `json:"requested_preset"`
 	EffectiveStereoMethod string     `json:"effective_stereo_method"`
 	Metrics               JobMetrics `json:"metrics"`
@@ -140,7 +141,7 @@ func (c *Client) Health(ctx context.Context) (HealthResponse, error) {
 
 func (c *Client) Items(ctx context.Context) (ItemsResponse, error) {
 	var out ItemsResponse
-	err := c.doJSON(ctx, http.MethodGet, "/api/spatial/items", nil, &out)
+	err := c.doJSON(ctx, http.MethodGet, "/api/spatial/items?output_profile=all", nil, &out)
 	return out, err
 }
 
@@ -175,7 +176,7 @@ type ClearResult struct {
 
 func (c *Client) ClearUnretained(ctx context.Context) (ClearResult, error) {
 	out := ClearResult{RemovedCount: -1, FreedBytes: -1}
-	if err := c.doJSON(ctx, http.MethodPost, "/api/spatial/cache/clear-unretained", map[string]any{}, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, "/api/spatial/cache/clear-unretained?output_profile=all", map[string]any{}, &out); err != nil {
 		return ClearResult{}, err
 	}
 	if out.Removed == nil || out.Failed == nil || out.RemovedCount != len(out.Removed) || out.FreedBytes < 0 {
@@ -187,7 +188,7 @@ func (c *Client) ClearUnretained(ctx context.Context) (ClearResult, error) {
 	return out, nil
 }
 
-func (c *Client) SubmitLocalJob(ctx context.Context, filePath, title, qualityPreset, libraryID string, mode JobMode) (Item, error) {
+func (c *Client) SubmitLocalJob(ctx context.Context, filePath, title, qualityPreset, libraryID string, mode JobMode, outputProfile string) (Item, error) {
 	var out Item
 	if mode != Auto && mode != Prewarm && mode != Full && mode != Priority {
 		return out, fmt.Errorf("未知转换模式 %q", mode)
@@ -200,6 +201,7 @@ func (c *Client) SubmitLocalJob(ctx context.Context, filePath, title, qualityPre
 		"uri":            filePath,
 		"quality_preset": qualityPreset,
 		"library_id":     libraryID,
+		"output_profile": outputProfile,
 	}
 	if mode != Auto {
 		body["mode"] = mode

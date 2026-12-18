@@ -51,7 +51,7 @@ namespace ABPlayer
             yield return Until("local-card",()=>home.VisibleCards.Any(c=>c.Media?.MovieId>0));
             yield return Click(home.VisibleCards.First(c=>c.Media.MovieId>0).OpenButton,"local-detail");
             yield return Until("foreground-overlay",()=>home.Drawer.IsOpen && !home.Grid.enabled && home.Drawer.Front.GetComponent<PlayerOverlayCanvas>() &&
-                home.Drawer.Front.GetComponentsInChildren<Button>(false).Any(b=>b.name=="立即播放 2D" || b.name=="播放 3D"));
+                home.Drawer.Front.GetComponentsInChildren<Button>(false).Any(b=>b.name=="立即播放" || b.name=="播放 3D"));
         }
         IEnumerator Stage3(CatalogHomeView home,MyVulkanSurfacePlugin player)
         {
@@ -74,7 +74,7 @@ namespace ABPlayer
             yield return Click(upgradePc,"commit-3d");
             yield return Until("stereo-active",()=>player.StereoLayout==1,12);
             if (Application.platform == RuntimePlatform.Android)
-                yield return Until("stereo-overlay-visible",()=>player.FlatOverlayVisible && player.HasFrame && player.PositionMs>0,12);
+                yield return Until("stereo-overlay-visible",()=>FlatVisible(player) && player.HasFrame && player.PositionMs>0,12);
             yield return CaptureStep("video-first-frame");
             yield return Click(convert,"return-2d");
             yield return Until("mono-restored",()=>player.StereoLayout==0,20);

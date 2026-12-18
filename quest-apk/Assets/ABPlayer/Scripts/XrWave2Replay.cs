@@ -52,7 +52,15 @@ namespace ABPlayer
                 Require(button && button.IsInteractable(), "Unavailable control " + label);
                 button.onClick.Invoke();
             }
-            void MainButton() => Press(home.Presentation.PlayControls, "转 3D");
+            void MainButton()
+            {
+                Press(home.Presentation.PlayControls, "转 3D");
+#if ABPLAYER_PICO
+                Record("depth-toggle", new { manager.DecoderGeneration, manager.DepthRequests, manager.IsOnDevice3DWarming,
+                    manager.CanUseOnDevice3DForCurrentFeed, manager.CurrentDisplayMode, manager.InCloseGuard,
+                    enabled=Enabled(), manager.ConversionMessage, manager.CurrentProjection, player.PositionMs });
+#endif
+            }
             void UpgradePcButton() => Press(home.Presentation.PlayControls, "升级 PC 3D");
             IEnumerator Format(string label)
             {
@@ -114,30 +122,52 @@ namespace ABPlayer
                 yield return Until("seek-paused", () => Pc() && !player.IsLoading &&
                     Math.Abs(player.PositionMs - .65 * duration) < 550, 20);
                 Check("seek-paused", !player.IsPlaying.Value && track == player.CurrentTrackId);
-                using (var probe = Application.platform == RuntimePlatform.Android
-                    ? new AndroidJavaObject("com.abplayer.xr.OutputProbe", player.PlayerAPI) : null)
+                IEnumerator ObserveSegments(bool realtime)
                 {
+                    using var probe = Application.platform == RuntimePlatform.Android
+                        ? new AndroidJavaObject("com.abplayer.xr.OutputProbe", player.PlayerAPI) : null;
+                    float originalSpeed = player.PlaybackSpeed;
                     try
                     {
-                        manager.Play();
-                        yield return Until("seek-running", () => Pc() && player.IsPlaying.Value &&
-                            player.PositionMs > .65 * duration + 250, 15);
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+                        // The emulator cannot present 60 fps. Slow the unchanged
+                        // 60 Hz fixture for the missing-last-sample check only.
+                        if (!realtime && player.IsPicoEmulator())
+                        {
+                            player.SetPlaybackSpeed(.25f);
+                            yield return Frames(6);
+                        }
+#endif
                         probe?.Call("startCadence");
-                        // A long GPU fixture also crosses the boundary between two render windows.
-                        long advance = duration > 70000 ? 22200 : 3600;
-                        yield return Until("seek-cross-segments", () => Pc() && player.IsPlaying.Value &&
-                            player.PositionMs > .65 * duration + advance, advance / 1000f + 15);
+                        // Sample more segments at 1x to collect enough distinct
+                        // frames even on a 20–30 fps emulator. Long GPU fixtures
+                        // must also cross the boundary between render windows.
+                        long advance = realtime ? 9000 : duration > 70000 ? 22200 : 3600;
+                        long from = player.PositionMs;
+                        yield return Until(realtime ? "seek-realtime" : "seek-cross-segments",
+                            () => Pc() && player.IsPlaying.Value && player.PositionMs > from + advance &&
+                            (!realtime || player.FlatVideoVisible), advance / (1000f * player.PlaybackSpeed) + 15);
                         if (probe != null)
                         {
                             var stats = probe.Call<int[]>("cadence");
-                            Record("seek-cadence", new { frames = stats[0], boundaries = stats[1],
-                                boundaryGaps = stats[2], gaps = stats[3] });
-                            Require(stats[0] > 150 && stats[1] >= 3 && stats[2] * 2 < stats[1],
-                                "Repeated frame loss across HEVC segment boundaries");
+                            Record(realtime ? "seek-realtime" : "seek-cadence", new { frames = stats[0], boundaries = stats[1],
+                                boundaryGaps = stats[2], gaps = stats[3], speed = player.PlaybackSpeed });
+                            Require(stats[0] > 150 && stats[1] >= (realtime ? 8 : 3) && track == player.CurrentTrackId,
+                                "Insufficient stereo frames or lost segment progression");
+                            if (!realtime)
+                                Require(stats[2] * 2 < stats[1], "Repeated frame loss across HEVC segment boundaries");
                         }
                     }
-                    finally { probe?.Call("stop"); }
+                    finally
+                    {
+                        probe?.Call("stop");
+                        if (player.PlaybackSpeed != originalSpeed) player.SetPlaybackSpeed(originalSpeed);
+                    }
                 }
+                manager.Play();
+                yield return Until("seek-running", () => Pc() && player.IsPlaying.Value &&
+                    player.PositionMs > .65 * duration + 250, 15);
+                yield return ObserveSegments(realtime: false);
                 Check("seek-forward", track == player.CurrentTrackId);
                 player.SeekToPosition(.42f);
                 yield return Frames(5);
@@ -147,6 +177,13 @@ namespace ABPlayer
                 yield return Until("seek-back-play", () => Pc() && player.IsPlaying.Value &&
                     player.PositionMs > duration * .1 + 1200 && player.PositionMs < duration * .25, 12);
                 Check("seek-back", track == player.CurrentTrackId && !player.HasPartialSeekCap);
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+                if (player.IsPicoEmulator())
+                {
+                    Require(Mathf.Approximately(player.PlaybackSpeed, 1f), "Seek speed not restored");
+                    yield return ObserveSegments(realtime: true);
+                }
+#endif
                 MainButton();
                 yield return Until("seek-return", Mono, 20);
                 Check("seek-return", !Enabled() && player.PositionMs > 0);

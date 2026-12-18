@@ -31,7 +31,7 @@ func questController(t *testing.T) *App {
 	t.Cleanup(a.Shutdown)
 	a.settings.TargetDeviceSerial = serial
 	a.devices, _ = a.adbClient.Devices(context.Background(), config.DefaultAppID)
-	if adb.SelectQuest(a.devices, serial) == nil {
+	if d := a.primaryDeviceLocked(); d == nil || !d.OnlineQuest() {
 		t.Fatal("selected Quest unavailable")
 	}
 	return a
@@ -54,7 +54,7 @@ func TestQuestInstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := adb.SelectQuest(devs, d.Serial)
+	got := adb.SelectHeadset(devs, d.Serial)
 	if got == nil || !got.Installed || got.AppCode <= old {
 		t.Fatalf("version did not increase: %s", a.apkLastResult)
 	}

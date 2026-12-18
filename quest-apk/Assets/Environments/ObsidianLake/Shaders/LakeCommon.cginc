@@ -94,17 +94,6 @@ half3 LakeStars(float3 d, float pixelAngle, float time)
          + LakeStarLayer(f * 44.0, face * 977.0 + 500.0, pixelAngle * 44.0, 0.13, 0.012, 0.03, 1.6, time);
 }
 
-// Single bright star layer for rippled water reflections (faint 150x stars dissolve below water roughness).
-half3 LakeStarsReflection(float3 d, float pixelAngle, float time)
-{
-    float3 a = abs(d);
-    float2 f; float face;
-    if (a.x >= a.y && a.x >= a.z) { f = d.yz / a.x; face = d.x > 0 ? 0 : 1; }
-    else if (a.y >= a.z) { f = d.xz / a.y; face = d.y > 0 ? 2 : 3; }
-    else { f = d.xy / a.z; face = d.z > 0 ? 4 : 5; }
-    return LakeStarLayer(f * 44.0, face * 977.0 + 500.0, pixelAngle * 44.0, 0.13, 0.012, 0.03, 1.6, time);
-}
-
 half3 LakeFilmAverage()
 {
     if (_LakeScreenCenter.w < 0.5) return 0;
@@ -148,7 +137,7 @@ half4 LakeScreenAlongRayWithAvg(float3 origin, float3 dir, float spread, float m
     // Most of the fade sits inside the frame, so the border never reads as a cut.
     half cover = smoothstep(-0.35 * soft, soft, edge) * travelFade;
     half3 frame = 0;
-    if (cover > 0.001h)
+    UNITY_BRANCH if (cover > 0)
     {
         float lod = max(minLod, log2(max(1.0, blur / (2.0 * extent.x) * _LakeScreenParams.w)));
         float2 uv = saturate(local * 0.5 + 0.5);

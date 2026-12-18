@@ -43,13 +43,50 @@ namespace ABPlayer.Interaction
             public float trackedSince;
             public bool isTrackedNow;
             public bool inputReady;
+#if ABPLAYER_PICO
+            public PicoCommands commands;
+#endif
         }
+#if ABPLAYER_PICO
+        // Hold every command behind the same tracking/release gate as the ray.
+        // A newly connected controller may already have a thumbstick or button held.
+        private struct PicoCommands
+        {
+            public Vector2 stick;
+            public bool face, back, faceDown, backDown;
+            public bool Held => face || back || faceDown || backDown ||
+                stick.sqrMagnitude > ScrollViewJoystickController.Deadzone * ScrollViewJoystickController.Deadzone;
+
+            public static PicoCommands Read(bool left)
+            {
+                var side = left ? OVRInput.Controller.LTouch : OVRInput.Controller.RTouch;
+                var primary = left ? OVRInput.Button.Three : OVRInput.Button.One;
+                var secondary = left ? OVRInput.Button.Four : OVRInput.Button.Two;
+                return new PicoCommands {
+                    stick = OVRInput.ReadRawStick(side),
+                    face = OVRInput.Get(primary, side),
+                    back = OVRInput.Get(secondary, side) || (left && OVRInput.Get(OVRInput.Button.Menu, side)),
+                    faceDown = OVRInput.GetDown(primary, side),
+                    backDown = OVRInput.GetDown(secondary, side) || (left && OVRInput.GetDown(OVRInput.Button.Menu, side))
+                };
+            }
+        }
+#endif
         private PlaceOnStart placement;
         private ABPlayer.TopBarPanelView playbackBar;
         private Gesture leftGesture;
         private Gesture rightGesture;
         private ControllerTrackingState leftCtrlState;
         private ControllerTrackingState rightCtrlState;
+#if ABPLAYER_PICO
+        public PicoControllerRay leftSelector, rightSelector;
+        // List scrolling and panel push/pull must observe the same release gate
+        // as player shortcuts, including after a system UI interruption.
+        internal Vector2 FilteredStick(bool left) =>
+            isActiveAndEnabled && !suspended && OVRManager.hasInputFocus
+                ? (left ? leftCtrlState.commands.stick : rightCtrlState.commands.stick)
+                : Vector2.zero;
+#endif
         Vector2Int heldDirection;
         float nextScrollRepeatTime;
         bool waitForStickRelease;
@@ -113,6 +150,14 @@ namespace ABPlayer.Interaction
         private void Update()
         {
             if (suspended) return;
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            if (!OVRManager.hasInputFocus)
+            {
+                if (owner != Source.None || leftCtrlState.initialized || rightCtrlState.initialized)
+                    CancelInputs();
+                return;
+            }
+#endif
             var vm = ABPlayer.PlayerApp.GetViewModel();
             bool isFeed = vm != null && vm.CurrentView.Value != null && vm.CurrentView.Value.IsFeedStream &&
                 !vm.SettingsOverlayOpen.Value;
@@ -121,14 +166,24 @@ namespace ABPlayer.Interaction
             var player = MyVulkanSurfacePlugin.Instance;
             bool inPano = isFeed && player && player.IsPanoMode.Value;
             var pano = inPano ? CommonData.GetPanoModeController() : null;
+#if ABPLAYER_PICO
+            var left = leftCtrlState.commands;
+            var right = rightCtrlState.commands;
+            Vector2 primaryStick = left.stick, secondaryStick = right.stick;
+#else
             Vector2 primaryStick = OVRInput.Get(OVRInput.Axis2D.PrimaryThumbstick, OVRInput.Controller.LTouch);
             Vector2 secondaryStick = OVRInput.Get(OVRInput.Axis2D.PrimaryThumbstick, OVRInput.Controller.RTouch);
+#endif
             Vector2 activeStick = secondaryStick.sqrMagnitude >= primaryStick.sqrMagnitude ? secondaryStick : primaryStick;
             float dt = Mathf.Min(Time.unscaledDeltaTime, 1f / 30f);
 
             if (inPano && pano)
             {
+#if ABPLAYER_PICO
+                bool faceNow = left.face || right.face;
+#else
                 bool faceNow = IsFaceButtonHeld(common);
+#endif
                 if (faceNow && !panoFaceHeld)
                 {
                     panoFaceHeld = true;
@@ -152,7 +207,11 @@ namespace ABPlayer.Interaction
                     if (!usedChord) OnControllerAButtonPressed?.Invoke();
                 }
 
+#if ABPLAYER_PICO
+                bool backNow = left.back || right.back;
+#else
                 bool backNow = IsBackButtonHeld(common);
+#endif
                 if (backNow && !panoBackHeld)
                 {
                     panoBackHeld = true;
@@ -217,6 +276,10 @@ namespace ABPlayer.Interaction
             {
                 panoFaceHeld = panoFaceUsedChord = false;
                 panoBackHeld = panoBackLongTriggered = false;
+#if ABPLAYER_PICO
+                if (left.faceDown || right.faceDown) OnControllerAButtonPressed?.Invoke();
+                if (left.backDown || right.backDown) HandleBackPress(vm, isFeed);
+#else
                 if (OVRInput.GetDown(OVRInput.Button.One, OVRInput.Controller.Touch) ||
                     OVRInput.GetDown(OVRInput.Button.Three, OVRInput.Controller.Touch))
                 {
@@ -228,6 +291,7 @@ namespace ABPlayer.Interaction
                 {
                     HandleBackPress(vm, isFeed);
                 }
+#endif
 
                 bool switchModifier = IsSwitchModifierHeld(common, out bool leftModHeld, out bool rightModHeld);
                 SampleThumbsticks(primaryStick, secondaryStick, isFeed, switchModifier, leftModHeld, rightModHeld);
@@ -238,6 +302,7 @@ namespace ABPlayer.Interaction
             SampleGesture(ref rightGesture, false, common.rightHand, common.rightController, common.rightHandRayInteractor, common.rightControllerRayInteractor);
         }
 
+#if !ABPLAYER_PICO
         private static bool IsFaceButtonHeld(CommonData common)
         {
             try
@@ -288,6 +353,7 @@ namespace ABPlayer.Interaction
             return false;
         }
 
+#endif
         private static bool AnyRaySelectingUI(CommonData common)
         {
             if (common == null) return false;
@@ -384,9 +450,36 @@ namespace ABPlayer.Interaction
 
         private void RefreshControllerTrackingStates(CommonData common)
         {
+#if ABPLAYER_PICO
+            var oldLeft = leftCtrlState.commands;
+            var oldRight = rightCtrlState.commands;
+#endif
             UpdateSingleControllerTrackingState(ref leftCtrlState, true, common != null ? common.leftController : null);
             UpdateSingleControllerTrackingState(ref rightCtrlState, false, common != null ? common.rightController : null);
+#if ABPLAYER_PICO
+            // Losing a held button is cancellation, not a short press on release.
+            if (LostHeld(oldLeft.back, oldRight.back, leftCtrlState, rightCtrlState)) panoBackHeld = false;
+            if (LostHeld(oldLeft.face, oldRight.face, leftCtrlState, rightCtrlState)) panoFaceHeld = false;
+            if (leftSelector) leftSelector.Sample(leftCtrlState.inputReady,
+                leftCtrlState.inputReady && TriggerHeld(true, common.leftController));
+            if (rightSelector) rightSelector.Sample(rightCtrlState.inputReady,
+                rightCtrlState.inputReady && TriggerHeld(false, common.rightController));
+#endif
         }
+
+#if ABPLAYER_PICO
+        static bool LostHeld(bool left, bool right, in ControllerTrackingState l, in ControllerTrackingState r) =>
+            (left && !l.inputReady) || (right && !r.inputReady);
+
+        static bool TriggerHeld(bool left, Oculus.Interaction.Input.Controller controller)
+        {
+            if (controller.IsButtonUsageAnyActive(Oculus.Interaction.Input.ControllerButtonUsage.TriggerButton)) return true;
+            if (IsSyntheticReplaySource(controller)) return false;
+            var side = left ? OVRInput.Controller.LTouch : OVRInput.Controller.RTouch;
+            return OVRInput.Get(OVRInput.Button.PrimaryIndexTrigger, side) ||
+                   OVRInput.Get(OVRInput.Axis1D.PrimaryIndexTrigger, side) > .5f;
+        }
+#endif
 
         private static void UpdateSingleControllerTrackingState(
             ref ControllerTrackingState state, bool left, Oculus.Interaction.Input.Controller controller)
@@ -395,7 +488,23 @@ namespace ABPlayer.Interaction
             bool rawHeld = IsRawControllerTriggerOrGripHeld(left, controller);
             float now = Time.unscaledTime;
             float settle = ShouldCheckOvrTracking(controller) ? ControllerRelockSettleSeconds : 0f;
+#if ABPLAYER_PICO
+            var commands = tracked && !IsSyntheticReplaySource(controller) ? PicoCommands.Read(left) : default;
+            AdvanceCommands(ref state, tracked, rawHeld, now, settle, commands);
+        }
 
+        private static void AdvanceCommands(ref ControllerTrackingState state, bool tracked, bool rawHeld,
+            float now, float settle, PicoCommands commands)
+        {
+            AdvanceTracking(ref state, tracked, rawHeld || commands.Held, now, settle);
+            state.commands = state.inputReady ? commands : default;
+#else
+            AdvanceTracking(ref state, tracked, rawHeld, now, settle);
+#endif
+        }
+
+        private static void AdvanceTracking(ref ControllerTrackingState state, bool tracked, bool rawHeld, float now, float settle)
+        {
             if (!state.initialized)
             {
                 state.initialized = true;
@@ -436,6 +545,45 @@ namespace ABPlayer.Interaction
 
             state.inputReady = !state.needsTriggerRelease;
         }
+
+#if ABPLAYER_PICO && UNITY_EDITOR
+        public static void CheckControllerRecovery()
+        {
+            var state = new ControllerTrackingState();
+            void Step(bool tracked, bool held, float time, bool expected)
+            {
+                AdvanceTracking(ref state, tracked, held, time, ControllerRelockSettleSeconds);
+                if (state.inputReady != expected) throw new InvalidOperationException($"Controller relock at {time}");
+            }
+            Step(true, true, 0, false);
+            Step(true, false, .2f, true);
+            Step(true, true, .3f, true);
+            Step(false, true, .4f, false);
+            Step(true, false, .5f, false);
+            Step(true, true, .8f, false);
+            Step(true, false, .9f, true);
+            var other = state;
+            var command = new PicoCommands { back = true, backDown = true, stick = Vector2.right };
+            void Sample(bool tracked, float time, PicoCommands sample) =>
+                AdvanceCommands(ref state, tracked, false, time, ControllerRelockSettleSeconds, sample);
+            Sample(true, 1, command);
+            var previous = state.commands;
+            if (!previous.backDown || previous.stick != Vector2.right)
+                throw new InvalidOperationException("Ready PICO controller dropped a button or axis");
+            Sample(false, 1.1f, default);
+            if (!LostHeld(previous.back, false, state, other) || LostHeld(false, true, state, other))
+                throw new InvalidOperationException("PICO controller loss affected the wrong command");
+            Sample(true, 1.2f, command);
+            Sample(true, 1.5f, new PicoCommands { stick = .15f * Vector2.up });
+            if (state.inputReady || state.commands.Held)
+                throw new InvalidOperationException("Held stick leaked through PICO relock");
+            Sample(true, 1.6f, new PicoCommands { face = true });
+            if (state.commands.face) throw new InvalidOperationException("Held face button leaked through PICO relock");
+            Sample(true, 1.7f, default);
+            Sample(true, 1.8f, new PicoCommands { faceDown = true });
+            if (!state.commands.faceDown) throw new InvalidOperationException("PICO commands did not rearm");
+        }
+#endif
 
         private bool IsPanoZoomModifierHeld(CommonData common, out bool leftHeld, out bool rightHeld)
         {
@@ -501,12 +649,23 @@ namespace ABPlayer.Interaction
             pose = default;
             ref var ctrlState = ref (left ? ref leftCtrlState : ref rightCtrlState);
             bool ctrlTracked = ctrlState.isTrackedNow;
+#if ABPLAYER_PICO
+            var handRig = CommonData.GetOVRCameraRig();
+            var pinch = handRig ? (left ? handRig.leftPinch : handRig.rightPinch) : null;
+            bool usingHand = !ctrlTracked && pinch && pinch.Active;
+            if (usingHand)
+            {
+                pose = pinch.Wrist;
+                pressed = pinch.Pressed;
+            }
+#else
             bool handAllowed = IsHandActiveState(CommonData.Instance, left) || !ctrlTracked;
             bool usingHand = handAllowed && hand != null && hand.isActiveAndEnabled && hand.IsConnected && hand.GetPointerPose(out pose);
             if (usingHand)
             {
                 pressed = hand.GetFingerIsPinching(Oculus.Interaction.Input.HandFinger.Index);
             }
+#endif
             else if (ctrlTracked && controller != null && controller.TryGetPointerPose(out pose))
             {
                 if (!ctrlState.inputReady)
@@ -517,7 +676,11 @@ namespace ABPlayer.Interaction
                     else gesture.blocked = true;
                     return;
                 }
+#if ABPLAYER_PICO
+                pressed = TriggerHeld(left, controller);
+#else
                 pressed = controller.IsButtonUsageAnyActive(Oculus.Interaction.Input.ControllerButtonUsage.TriggerButton);
+#endif
             }
             else
             {
@@ -790,10 +953,16 @@ namespace ABPlayer.Interaction
             ActiveGestureWorldPosition = Vector3.zero;
             HasActiveGestureWorldPosition = false;
             leftGesture = rightGesture = new Gesture { blocked = true };
+#if ABPLAYER_PICO
+            if (leftSelector) leftSelector.Sample(false, false);
+            if (rightSelector) rightSelector.Sample(false, false);
+            leftCtrlState = rightCtrlState = default;
+#else
             leftCtrlState.needsTriggerRelease = true;
             leftCtrlState.inputReady = false;
             rightCtrlState.needsTriggerRelease = true;
             rightCtrlState.inputReady = false;
+#endif
             heldDirection = Vector2Int.zero;
             waitForStickRelease = true;
             nextScrollRepeatTime = 0f;

@@ -31,6 +31,10 @@ namespace ABPlayer
 
         Mesh quadMesh;
         Material holeMaterial, hardMaterial;
+#if ABPLAYER_PICO
+        Material meshSkirt;
+        internal bool MeshSkirtVisible => meshSkirt && holeRenderer && holeRenderer.enabled && holeRenderer.sharedMaterial == meshSkirt;
+#endif
         MeshRenderer holeRenderer;
         MyVulkanSurfacePlugin player;
         Material screenDepth;
@@ -38,7 +42,8 @@ namespace ABPlayer
         MaterialPropertyBlock depthMask;
         static readonly int VideoAlphaId = Shader.PropertyToID("_ResolutionPaywallAlpha");
 
-        public bool IsPunchingActive => holeRenderer && holeRenderer.enabled;
+        public bool IsPunchingActive => holeRenderer && holeRenderer.enabled &&
+            (holeRenderer.sharedMaterial == holeMaterial || holeRenderer.sharedMaterial == hardMaterial);
         public float CurrentFeatherNorm => !FixedVenueAdapter.IsSeated && holeMaterial ? holeMaterial.GetFloat(FeatherId) : 0f;
         public float CurrentOutwardPadNorm => !FixedVenueAdapter.IsSeated && holeMaterial ? holeMaterial.GetFloat(OutwardPadId) : 0f;
         public float CurrentGlowStrength => !FixedVenueAdapter.IsSeated && holeMaterial ? holeMaterial.GetFloat(GlowStrengthId) : 0f;
@@ -116,24 +121,7 @@ namespace ABPlayer
                 return;
             }
 
-            quadMesh = new Mesh { name = "ABPlayer Environment Screen Hole", hideFlags = HideFlags.DontSave };
-            quadMesh.vertices = new[]
-            {
-                new Vector3(-0.5f, -0.5f, 0f),
-                new Vector3(-0.5f,  0.5f, 0f),
-                new Vector3( 0.5f,  0.5f, 0f),
-                new Vector3( 0.5f, -0.5f, 0f)
-            };
-            quadMesh.uv = new[]
-            {
-                new Vector2(0f, 0f),
-                new Vector2(0f, 1f),
-                new Vector2(1f, 1f),
-                new Vector2(1f, 0f)
-            };
-            quadMesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
-            quadMesh.RecalculateBounds();
-
+            quadMesh = CreateQuad("ABPlayer Environment Screen Hole");
             var filter = gameObject.AddComponent<MeshFilter>();
             filter.sharedMesh = quadMesh;
 
@@ -149,6 +137,29 @@ namespace ABPlayer
             holeRenderer.lightProbeUsage = LightProbeUsage.Off;
             holeRenderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
             holeRenderer.enabled = false;
+        }
+
+        internal static Mesh CreateQuad(string name)
+        {
+            var mesh = new Mesh { name = name, hideFlags = HideFlags.DontSave };
+            mesh.vertices = new[]
+            {
+                new Vector3(-0.5f, -0.5f, 0f),
+                new Vector3(-0.5f,  0.5f, 0f),
+                new Vector3( 0.5f,  0.5f, 0f),
+                new Vector3( 0.5f, -0.5f, 0f)
+            };
+            mesh.uv = new[]
+            {
+                new Vector2(0f, 0f),
+                new Vector2(0f, 1f),
+                new Vector2(1f, 1f),
+                new Vector2(1f, 0f)
+            };
+            mesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+            mesh.RecalculateNormals();
+            mesh.RecalculateBounds();
+            return mesh;
         }
 
         // Both distances are expressed in units of screen height. Keeping the
@@ -247,8 +258,14 @@ namespace ABPlayer
                 !Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying();
             bool flatOverlayShown = flat && player.FlatOverlayVisible && !player.UsingMeshVideoOutput;
             if (envBlocksUnderlay && flat && screen) DrawScreenDepth(screen, flatOverlayShown);
+            bool drawSkirt = false;
+#if ABPLAYER_PICO
+            drawSkirt = envBlocksUnderlay && flat && player.UsingMeshVideoOutput && !player.FlatOverlayVisible &&
+                player.VideoTexture && Relighted.IsVideoFeatherEnabled() &&
+                (Relighted.GetOutwardFeatherMode() || VirtualEnvironmentManager.Instance.FilmLinkEnabled);
+#endif
 
-            if (!envBlocksUnderlay || !flatOverlayShown || !screen || VirtualEnvironmentManager.ScreenHiddenForTransition)
+            if (!envBlocksUnderlay || (!flatOverlayShown && !drawSkirt) || !screen || VirtualEnvironmentManager.ScreenHiddenForTransition)
             {
                 if (holeRenderer.enabled) holeRenderer.enabled = false;
                 return;
@@ -266,7 +283,17 @@ namespace ABPlayer
                 holeRenderer.enabled = true;
                 return;
             }
-            if (holeRenderer.sharedMaterial != holeMaterial) holeRenderer.sharedMaterial = holeMaterial;
+            var material = holeMaterial;
+#if ABPLAYER_PICO
+            // Mesh video carries its own alpha. Only draw the RGB skirt behind it, never erase the environment.
+            if (drawSkirt)
+            {
+                if (!meshSkirt)
+                    meshSkirt = new Material(Resources.Load<Shader>("Shaders/ABPlayerPhotoEnvironmentSkirt")) { hideFlags = HideFlags.DontSave };
+                material = meshSkirt;
+            }
+#endif
+            if (holeRenderer.sharedMaterial != material) holeRenderer.sharedMaterial = material;
             float w = Mathf.Max(0.05f, Mathf.Abs(lossy.x));
             float h = Mathf.Max(0.05f, Mathf.Abs(lossy.y));
             float aspect = Mathf.Clamp(w / h, 0.2f, 5f);
@@ -306,20 +333,23 @@ namespace ABPlayer
             tr.SetPositionAndRotation(screen.position, screen.rotation);
             tr.localScale = new Vector3(lossy.x * padScaleX, lossy.y * padScaleY, lossy.z);
 
-            holeMaterial.SetShaderPassEnabled("OutwardSkirt", enableOutwardPass);
-            holeMaterial.SetShaderPassEnabled("AmbientHalo", enableHaloPass);
-            holeMaterial.SetFloat(AspectId, aspect);
-            holeMaterial.SetVector(QuadScaleId, new Vector4(padScaleX, padScaleY, 0f, 0f));
-            holeMaterial.SetFloat(CornerId, cornerNorm);
-            holeMaterial.SetFloat(FeatherId, effectiveFeatherNorm);
-            holeMaterial.SetFloat(OutwardPadId, outwardMode ? 1f : 0f);
-            holeMaterial.SetFloat(AlphaId, visualAlpha);
-            if (filteredTex) holeMaterial.SetTexture(FilteredSmooth32TexId, filteredTex);
-            bool roomWindows = VirtualEnvironmentManager.RoomWindowsVisible;
-            holeMaterial.SetFloat(GlowStrengthId, glowStrength);
-            holeMaterial.SetFloat(GlowReachId, glowReach);
-            holeMaterial.SetFloat(PortalMaskId, roomWindows ? 64f : 0f);
-            holeMaterial.SetFloat(PortalCompId, (float)(roomWindows ? CompareFunction.Equal : CompareFunction.Always));
+            material.SetFloat(AspectId, aspect);
+            material.SetVector(QuadScaleId, new Vector4(padScaleX, padScaleY, 0f, 0f));
+            material.SetFloat(CornerId, cornerNorm);
+            material.SetFloat(FeatherId, effectiveFeatherNorm);
+            material.SetFloat(OutwardPadId, outwardMode ? 1f : 0f);
+            material.SetFloat(AlphaId, visualAlpha);
+            if (filteredTex) material.SetTexture(FilteredSmooth32TexId, filteredTex);
+            material.SetFloat(GlowStrengthId, glowStrength);
+            material.SetFloat(GlowReachId, glowReach);
+            if (material == holeMaterial)
+            {
+                holeMaterial.SetShaderPassEnabled("OutwardSkirt", enableOutwardPass);
+                holeMaterial.SetShaderPassEnabled("AmbientHalo", enableHaloPass);
+                bool roomWindows = VirtualEnvironmentManager.RoomWindowsVisible;
+                holeMaterial.SetFloat(PortalMaskId, roomWindows ? 64f : 0f);
+                holeMaterial.SetFloat(PortalCompId, (float)(roomWindows ? CompareFunction.Equal : CompareFunction.Always));
+            }
 
             if (!holeRenderer.enabled) holeRenderer.enabled = true;
         }
@@ -331,6 +361,9 @@ namespace ABPlayer
                 if (Application.isPlaying) Destroy(screenDepth);
                 else DestroyImmediate(screenDepth);
             }
+#if ABPLAYER_PICO
+            if (meshSkirt) Destroy(meshSkirt);
+#endif
             if (hardMaterial)
             {
                 if (Application.isPlaying) Destroy(hardMaterial);

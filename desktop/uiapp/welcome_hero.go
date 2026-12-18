@@ -86,7 +86,7 @@ func (a *App) renderWelcomeScreen(c *ui.Context, pal Palette, v onboardView) {
 				Transform(ui.Translation(0, titleLift)).
 				Children(func() {
 					ui.Text(c, "欢迎使用 ABPlayer").FontSize(23).FontWeight(700).TextColor(pal.TextPrimary)
-					ui.Text(c, "把电脑上的视频、图片与 B 站，带进头显里的沉浸影院").
+					ui.Text(c, "把电脑上的视频、图片与 B 站，带进头显沉浸空间影院").
 						FontSize(13).TextColor(pal.TextSecondary).TextAlign(ui.Center)
 				})
 

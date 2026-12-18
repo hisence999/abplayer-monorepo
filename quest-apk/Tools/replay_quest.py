@@ -52,18 +52,19 @@ AVM_PORT = "tcp:18792"
 
 
 @contextmanager
-def replay_media(directory, keep):
+def replay_media(directory, keep, *, unique=False):
     if os.name != "nt" and not keep:
         with tempfile.TemporaryDirectory(dir=directory, prefix="media-") as temporary:
             yield Path(temporary)
         return
-    media = directory / "media"
+    folder = ("media-" + uuid.uuid4().hex) if unique else "media"
+    media = directory / folder
     media.mkdir()
     try:
         yield media
     finally:
         if not keep:
-            if media.resolve() != directory.resolve() / "media":
+            if media.resolve() != directory.resolve() / folder:
                 raise ValueError(f"Unexpected replay media directory: {media}")
             recycle = ("$ErrorActionPreference='Stop'; Add-Type -AssemblyName Microsoft.VisualBasic; "
                        "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory("
@@ -103,15 +104,15 @@ def stereo_markers(path):
             and right["blue"] > max(80, left["blue"] * 1.6)}
 
 
-def panel_chart(png):
+def panel_chart(png, views=2):
     """Measure the center card in each OS eye using its magenta frame."""
     import numpy as np
     from PIL import Image, ImageFilter
     from scipy.ndimage import find_objects, label
     image = Image.open(io.BytesIO(png)).convert("RGB")
     eyes = []
-    for side in range(2):
-        half = image.width // 2
+    for side in range(views):
+        half = image.width // views
         rgb = np.asarray(image.crop((side * half, 0, (side + 1) * half, image.height)))
         r, g, b = rgb[::3, ::3].astype(np.int16).transpose(2, 0, 1)
         components, count = label((r > 110) & (b > 85) & (g * 1.65 < np.minimum(r, b)))
@@ -130,14 +131,14 @@ def panel_chart(png):
     return eyes
 
 
-def room_marker(png):
+def room_marker(png, views=2):
     import numpy as np
     from PIL import Image
     from scipy.ndimage import label, find_objects
     rgb = np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
-    half = rgb.shape[1] // 2
+    half = rgb.shape[1] // views
     eyes = []
-    for side in range(2):
+    for side in range(views):
         r, g, b = rgb[:, side*half:(side+1)*half].astype(np.int16).transpose(2, 0, 1)
         mask = (g > 150) & (r < g*.35) & (b < g*.48)
         components, count = label(mask)

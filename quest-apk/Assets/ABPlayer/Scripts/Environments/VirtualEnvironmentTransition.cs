@@ -1,6 +1,11 @@
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
+#if ABPLAYER_PICO
+using Unity.Jobs;
+using PipelineStates = UnityEngine.Experimental.Rendering.GraphicsStateCollection;
+#endif
+
 namespace ABPlayer
 {
     /// <summary>
@@ -27,6 +32,7 @@ namespace ABPlayer
         int capturedFaces;
         bool captureFailed;
         float elapsed, duration;
+#if ABPLAYER_PICO
         float releaseAfter;
         bool loadingCapture;
         float firstFaceAt;
@@ -34,11 +40,96 @@ namespace ABPlayer
         readonly List<MeshRenderer> deferred = new();
         string staging;
 
-        // Spread first draws across frames while the outgoing view still
-        // covers the destination. Sectors sharing one material draw together.
+        // The headset uses two different render targets for the eyes and the
+        // glass cubemap. Warm the actual Vulkan states without loading rooms,
+        // moving the camera or issuing a hidden draw during playback.
+        internal const string PipelinePath = "Environments/PicoEnvironments";
+        JobHandle pendingWarmup;
+        bool pipelinesReady;
+#if ABPLAYER_FIELD_DEBUG
+        internal int WarmedStates { get; private set; }
+#endif
+
+        // A transition, playback start or a missed frame interrupts the idle
+        // window. Do not compete with the decoder, or wait on a job on click.
+        internal struct WarmupBudget
+        {
+            float stable;
+            internal bool Step(bool idle, float dt)
+            {
+                stable = idle && dt > 0f && dt < .020f ? Mathf.Min(.5f, stable + dt) : 0f;
+                return stable >= .5f;
+            }
+        }
+
+        System.Collections.IEnumerator PreparePipelines()
+        {
+            var budget = new WarmupBudget();
+            PipelineStates states = null;
+#if ABPLAYER_FIELD_DEBUG
+            double start = 0;
+            float peak = 0f;
+#endif
+            while (true)
+            {
+                var manager = VirtualEnvironmentManager.Instance;
+                bool idle = OVRManager.hasVrFocus && manager && !manager.IsTransitioning && !manager.IsHiddenForPano &&
+                    PlayerApp.GetViewModel()?.CurrentView.Value?.IsPanelView == true &&
+                    CatalogHomeView.Instance?.IsPhotoOpen != true;
+                if (!budget.Step(idle, Time.unscaledDeltaTime))
+                {
+                    yield return null;
+                    continue;
+                }
+                if (!states)
+                {
+                    var request = Resources.LoadAsync<PipelineStates>(PipelinePath);
+                    yield return request;
+                    states = request.asset as PipelineStates;
+                    if (!states || states.graphicsDeviceType != SystemInfo.graphicsDeviceType ||
+                        states.runtimePlatform != Application.platform || states.totalGraphicsStateCount == 0)
+                    {
+                        Debug.LogWarning("[ABPlayerEnv] No matching graphics states. Using staged draws.");
+                        yield break;
+                    }
+#if ABPLAYER_FIELD_DEBUG
+                    start = Time.realtimeSinceStartupAsDouble;
+#endif
+                    continue;
+                }
+                if (states.isWarmedUp) break;
+                int done = states.completedWarmupCount;
+                pendingWarmup = states.WarmUpProgressively(1);
+                JobHandle.ScheduleBatchedJobs();
+                do
+                {
+                    yield return null;
+                    if (Time.unscaledDeltaTime >= .020f) budget = default;
+#if ABPLAYER_FIELD_DEBUG
+                    peak = Mathf.Max(peak, Time.unscaledDeltaTime);
+#endif
+                } while (!pendingWarmup.IsCompleted);
+                pendingWarmup.Complete();
+#if ABPLAYER_FIELD_DEBUG
+                WarmedStates = states.completedWarmupCount;
+#endif
+                if (states.isWarmedUp || states.completedWarmupCount <= done) break;
+            }
+            pipelinesReady = states.isWarmedUp;
+#if ABPLAYER_FIELD_DEBUG
+            Debug.LogFormat(LogType.Log, LogOption.NoStacktrace, this,
+                "[ABPlayerEnv] pipelines ready={0}/{1} elapsedMs={2:F1} peakMs={3:F1}",
+                states.completedWarmupCount, states.totalGraphicsStateCount, (Time.realtimeSinceStartupAsDouble-start)*1000, peak*1000);
+#endif
+        }
+
+        // PICO creates graphics pipelines on their first actual draw. Spread
+        // different materials across frames in the eye target under the opaque
+        // source. All wheat sectors share one material and can draw together.
         internal void StageMaterials(GameObject root)
         {
-            if (!Destination || staging != null || drawn.Contains(Destination.id)) return;
+            if (!Destination || staging != null || drawn.Contains(Destination.id) ||
+                (pipelinesReady && !Destination.usesRoomWindows)) return;
             staging = Destination.id;
             root.GetComponentsInChildren(false, deferred);
             for (int i = deferred.Count - 1; i >= 0; --i)
@@ -99,6 +190,7 @@ namespace ABPlayer
             if (snapshot && !IsTransitioning && capturedFaces == 0 && Time.unscaledTime >= releaseAfter)
                 DiscardSource();
         }
+#endif
 
         public VirtualEnvironmentDescriptor Destination { get; private set; }
         public bool IsTransitioning => Destination != null;
@@ -128,6 +220,10 @@ namespace ABPlayer
             domeRenderer.lightProbeUsage = LightProbeUsage.Off;
             domeRenderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
             domeRenderer.enabled = false;
+#if ABPLAYER_PICO && !UNITY_EDITOR
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan)
+                StartCoroutine(PreparePipelines());
+#endif
         }
 
         bool EnsureSnapshot()
@@ -150,18 +246,20 @@ namespace ABPlayer
         // Keep one origin for all six faces, even when the viewer moves.
         public bool PrepareSource(VirtualEnvironmentGlassCapture glass, Vector3 eye, bool loading = false)
         {
-            // An Android surface loss invalidates even a complete snapshot.
-            if (capturedFaces > 0 && (!snapshot || !snapshot.IsCreated())) capturedFaces = 0;
+#if ABPLAYER_PICO
             if (loadingCapture && !loading)
             {
                 loadingCapture = false;
                 if (StaleCapture(Time.unscaledTime - firstFaceAt, eye - captureOrigin)) capturedFaces = 0;
             }
+#endif
             if (capturedFaces == 6 || captureFailed || !domeRenderer) return true;
             if (capturedFaces == 0)
             {
+#if ABPLAYER_PICO
                 loadingCapture = loading;
                 firstFaceAt = Time.unscaledTime;
+#endif
                 captureOrigin = eye;
                 captureFailed = !EnsureSnapshot();
             }
@@ -175,7 +273,9 @@ namespace ABPlayer
 
         public void DiscardSource()
         {
+#if ABPLAYER_PICO
             loadingCapture = false;
+#endif
             capturedFaces = 0;
             captureFailed = false;
             if (domeMaterial) domeMaterial.SetTexture(SourceId, null);
@@ -241,12 +341,14 @@ namespace ABPlayer
 
         public bool Advance(bool superseded)
         {
+#if ABPLAYER_PICO
             if (superseded) CancelStaging();
             else if (DrawNextMaterial())
             {
                 UpdateDome();
                 return false;
             }
+#endif
             // Finish the existing motion faster on retarget. Never restart at zero
             // over a partially revealed world. Only the latest request will follow.
             float dt = Mathf.Min(Time.unscaledDeltaTime, 0.05f);
@@ -273,11 +375,14 @@ namespace ABPlayer
 
         public void Stop()
         {
+#if ABPLAYER_PICO
             CancelStaging();
             bool reuse = Destination && !Destination.isPassthrough && snapshot && capturedFaces == 6;
+#endif
             Destination = null;
             NeedsPassthrough = false;
             if (domeRenderer) domeRenderer.enabled = false;
+#if ABPLAYER_PICO
             if (reuse)
             {
                 capturedFaces = 0;
@@ -285,6 +390,7 @@ namespace ABPlayer
                 releaseAfter = Time.unscaledTime + 6f;
                 return;
             }
+#endif
             DiscardSource();
         }
 
@@ -340,7 +446,10 @@ namespace ABPlayer
 
         void OnDestroy()
         {
+#if ABPLAYER_PICO
+            pendingWarmup.Complete();
             CancelStaging();
+#endif
             DiscardSource();
             if (domeMaterial)
             {

@@ -111,10 +111,28 @@ namespace ABPlayer
             }
         }
 
+#if ABPLAYER_PICO && DEVELOPMENT_BUILD
+        public long FirstPresentedMs { get; private set; } = -1;
+        void RememberFirstPts(string payload)
+        {
+            if (FirstPresentedMs < 0 && TryReadUpdate(payload, out var stamp) && long.TryParse(stamp, out long pts))
+                FirstPresentedMs = pts;
+        }
+#endif
+
         [UnityEngine.Scripting.Preserve]
         public void OnTrackedFlatFrame(string payload)
         {
-            if (PlaybackError != null || !IsCurrentEvent(payload) || !isFlatOverlayModeActive || panoRequested) return;
+            if (PlaybackError != null || !IsCurrentEvent(payload) || panoRequested) return;
+#if ABPLAYER_PICO
+            if (!isFlatOverlayModeActive && _flatOverlay && _flatOverlay.HasSwappedFrame && !picoMeshOutput)
+                EnableFlatOverlayMode();
+            Debug.Log($"[PicoVideo] tagged first frame active={isFlatOverlayModeActive} bound={flatBound}");
+#endif
+            if (!isFlatOverlayModeActive) return;
+#if ABPLAYER_PICO && DEVELOPMENT_BUILD
+            RememberFirstPts(payload);
+#endif
             flatFrameReady = nativeSessionConfirmed = true;
             if (nativeTexture && NativeBuffersThisSelection > 0) PresentFrame(nativeTexture, true);
             else { HasFrame = true; SetPlaybackState(wantsPlay && _isPlyaingByAndroid, false); }
@@ -124,8 +142,17 @@ namespace ABPlayer
         public void OnTrackedUnityFrame(string payload)
         {
             if (PlaybackError != null || !IsCurrentEvent(payload) || panoRequested) return;
+#if ABPLAYER_PICO && DEVELOPMENT_BUILD
+            RememberFirstPts(payload);
+#endif
             unityRgbFrameReady = nativeSessionConfirmed = true;
             if (nativeTexture && NativeBuffersThisSelection > 0) PresentFrame(nativeTexture, true);
+#if ABPLAYER_PICO
+            // Java has queued an AHB. Unity can receive this event before the
+            // render thread imports the image. Keep this selection loading until
+            // TickNativeSurface binds its own texture, even if the old one exists.
+            else if (picoMeshOutput || PicoScenePanel) return;
+#endif
             else { HasFrame = true; SetPlaybackState(wantsPlay && _isPlyaingByAndroid, false); }
         }
 
@@ -230,6 +257,11 @@ namespace ABPlayer
             lastNativeFramePtsMs = -1L;
             lastNativeFrameGen = 0;
             lastNativeFrameFullRgb = false;
+#if ABPLAYER_PICO
+            BoundVideoPtsMs = -1L;
+            picoWaitForQuad = false;
+            picoSceneLayout = -1;
+#endif
             desktopGeneration++;
             SetFlatOverlayVisible(false);
             wantsPlay = false;
@@ -244,6 +276,9 @@ namespace ABPlayer
             HighestResolutionWidth.Value = HighestResolutionP.Value = 0;
             HighestBitrate.Value = 0;
             PlaybackError = LastResumeOutcome = null;
+#if ABPLAYER_PICO && DEVELOPMENT_BUILD
+            FirstPresentedMs = -1;
+#endif
             LastPlaybackErrorCode = "";
             VideoTexture = null;
             BindVideoTextureToMaterials(null);
@@ -879,12 +914,22 @@ namespace ABPlayer
         {
             if (Instance != this) return;
             ClearSecondary();
+#if ABPLAYER_PICO
+            if (IsAndroidPlayer && _playerAPI != null)
+            {
+                if (_flatOverlay) _flatOverlay.enabled = false;
+                if (panoOverlay) panoOverlay.enabled = false;
+            }
+#endif
             if (_flatOverlay) _flatOverlay.externalSurfaceObjectCreated -= BindFlat;
             if (panoOverlay) Destroy(panoOverlay.gameObject);
             ReleaseDesktopPlayback();
             if (IsAndroidPlayer && _playerAPI != null)
             {
                 CallPlayerApi("Dispose");
+#if ABPLAYER_PICO
+                PicoVideoLayer.DrainRetiredWindows();
+#endif
                 _playerAPI.Dispose();
             }
             if (_flatOverlayGameObject) Destroy(_flatOverlayGameObject);

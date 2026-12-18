@@ -429,7 +429,13 @@ namespace ABPlayer
         }
 
         public static bool HasActiveRoomRelightMesh =>
+#if ABPLAYER_PICO
+            // The room provider still serves MR windows. Global video tint
+            // never draws a room mesh, even when that provider has a scan.
+            false;
+#else
             Instance != null && Instance.roomRelight != null && Instance.roomRelight.HasActiveRoomMesh;
+#endif
 
         public static object GetRelightDiagnostics()
         {
@@ -444,6 +450,9 @@ namespace ABPlayer
                 lutWeight = ptr ? Math.Round(ptr.CurrentLutWeight, 3) : 0.0,
                 usingLut = ptr && ptr.UsingDarkAlbedoLut,
                 roomMeshActive = HasActiveRoomRelightMesh,
+#if ABPLAYER_PICO
+                screenSpill = inst && inst.roomRelight && inst.roomRelight.ScreenSpillActive,
+#endif
                 roomStatus = inst && inst.roomRelight ? inst.roomRelight.DiagnosticStatus : "none",
                 relightBlend = sync ? Math.Round(sync.CurrentRelightBlend, 3) : 0.0,
                 outwardFeather = GetOutwardFeatherMode(),

@@ -84,7 +84,7 @@ type Manager struct {
 // NewManager creates an AVM backend supervisor.
 func NewManager(dir string, port int, rt *bootstrap.RuntimeManager, onChange func()) *Manager {
 	if port <= 0 {
-		port = 8770
+		port = config.AvmPort()
 	}
 	return &Manager{
 		dir:      dir,
@@ -161,10 +161,17 @@ func (m *Manager) GitBranch(ctx context.Context) string {
 }
 
 func (m *Manager) Probe(ctx context.Context) (HealthInfo, error) {
+	if config.IsPicoTest() && !m.ManagedRunning() {
+		return HealthInfo{}, errors.New("当前 PICO 测试版尚未启动电脑共享服务")
+	}
 	base := m.BaseURL()
 	var health HealthInfo
 	err := m.getJSON(ctx, base+"/api/health", &health)
 	m.mu.Lock()
+	if config.IsPicoTest() && m.child.Ownership() != service.Managed {
+		m.mu.Unlock()
+		return HealthInfo{}, errors.New("当前 PICO 测试版的电脑共享服务已停止")
+	}
 	if base == fmt.Sprintf("http://127.0.0.1:%d", m.port) {
 		m.child.Observe(err == nil && health.OK)
 	}
@@ -220,6 +227,9 @@ func (m *Manager) Start(cfg config.Settings) error {
 	rt := m.runtime
 	m.mu.Unlock()
 
+	if err := service.CheckTestPort(cfg, port); err != nil {
+		return err
+	}
 	if dir == "" {
 		return errors.New("未配置 AVM 片匣目录")
 	}
@@ -264,7 +274,9 @@ func (m *Manager) Start(cfg config.Settings) error {
 		pipe.Close()
 		return errors.New("服务配置已变更或桌面已关闭")
 	}
-	err = m.child.Start(cmd)
+	if err = service.CheckTestPort(cfg, port); err == nil {
+		err = m.child.Start(cmd)
+	}
 	m.mu.Unlock()
 	if err != nil {
 		pipe.Close()

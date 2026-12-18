@@ -1193,14 +1193,17 @@ namespace ABPlayer
                 return false;
 
             var allVideos = new List<DashCandidate>();
-            // A returned but incompatible stream cannot be unlocked by signing in.
+#if ABPLAYER_PICO
             var returnedQualities = new HashSet<int>();
+#endif
             foreach (var vObj in videoArr.OfType<JObject>())
             {
                 var urls = CollectMediaUrls(vObj);
                 if (urls.Count == 0) continue;
                 int qn = (int?)vObj["id"] ?? 0;
+#if ABPLAYER_PICO
                 returnedQualities.Add(qn);
+#endif
                 if (qn == 126) continue;
                 int w = (int?)vObj["width"] ?? 0;
                 int h = (int?)vObj["height"] ?? 0;
@@ -1210,12 +1213,8 @@ namespace ABPlayer
                 string codecs = ((string)vObj["codecs"] ?? "").Trim();
                 string mime = ((string)vObj["mimeType"] ?? (string)vObj["mime_type"] ?? "video/mp4").Trim();
                 if (!IsQuestDecodableVideoCodec(codecId, codecs)) continue;
-                bool hdr = qn == 125 || qn == 129;
-                if (hdr && (w <= 0 || h <= 0)) continue;
-#if UNITY_ANDROID && !UNITY_EDITOR
-                // Preserve the known Quest SDR path. Only query codec limits for demanding tracks.
-                if ((hdr || qn == 127 || Math.Max(w,h) > 4096 || Math.Min(w,h) > 2160 || fps > 60f) &&
-                    !HasHardwareDecoder(codecId, codecs, w, h, fps, hdr)) continue;
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+                if (!HasHardwareDecoder(codecId, codecs, w, h, fps, qn == 125 || qn == 129)) continue;
 #endif
 
                 ClassifyQualityTier(qn, w, h, fps, out string tierKey, out string tierLabel, out int tierRank);
@@ -1235,23 +1234,27 @@ namespace ABPlayer
                     TierLabel = tierLabel,
                     TierRank = tierRank,
                     CodecPref = codecPref,
-                    IsHdr = hdr,
+                    IsHdr = qn == 125 || qn == 129,
                     Urls = urls
                 });
             }
 
             if (allVideos.Count == 0) return false;
 
+#if ABPLAYER_PICO
+            var videos = allVideos;
+#else
             // Drop HDR (125) / HDR Vivid (129) whenever an SDR 4K track (qn=120) exists so Quest 3 picks clean SDR 4K;
             // Dolby Vision (qn=126 and dvh1/dvhe/dav1) is unconditionally excluded above so DV-only streams fall back cleanly.
             bool hasSdr4k = allVideos.Any(v => v.Qn == 120);
             var videos = hasSdr4k
                 ? allVideos.Where(v => v.Qn != 125 && v.Qn != 129).ToList()
                 : allVideos;
+#endif
 
             var bestAudio = (audioArr != null && audioArr.Count > 0) ? PickBestStereoAacAudio(audioArr) : null;
 
-            // Group by distinct TierKey (preserving 8K, 4K, 2K, 1080p60, 1080p, 720p60, 720p, 480p, 360p separately).
+            // Group by distinct TierKey (preserving 8K, 4K, 1080p60, 1080p, 720p60, 720p, 480p, 360p separately).
             var bestByTier = new Dictionary<string, DashCandidate>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < videos.Count; i++)
             {
@@ -1268,10 +1271,16 @@ namespace ABPlayer
 
             var qualityEntries = new List<(int rank, PlaybackQualityOption opt)>(orderedTiers.Count + 4);
             var presentKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var presentQns = new HashSet<int>();
+            for (int i = 0; i < allVideos.Count; i++)
+            {
+                if (allVideos[i].Qn > 0) presentQns.Add(allVideos[i].Qn);
+            }
             for (int i = 0; i < orderedTiers.Count; i++)
             {
                 var t = orderedTiers[i];
                 presentKeys.Add(t.TierKey);
+                presentQns.Add(t.Qn);
                 qualityEntries.Add((t.TierRank, new PlaybackQualityOption
                 {
                     Key = t.TierKey,
@@ -1310,11 +1319,17 @@ namespace ABPlayer
             }
             if (advertisedUnavailable.Count > 0)
             {
+                bool sfHasSdr4k = advertisedUnavailable.Contains(120);
                 for (int i = 0; i < advertisedUnavailable.Count; i++)
                 {
                     int sfQn = advertisedUnavailable[i];
-                    // HDR tags carry no resolution. Do not invent a VIP-only 4K option.
-                    if (sfQn < 80 || sfQn == 126 || sfQn == 125 || sfQn == 129 || returnedQualities.Contains(sfQn)) continue;
+                    if (sfQn < 80 || sfQn == 126 || presentQns.Contains(sfQn)) continue;
+#if ABPLAYER_PICO
+                    // Sign-in cannot enable a decoder the device lacks or supply missing HDR dimensions.
+                    if (returnedQualities.Contains(sfQn) || sfQn == 125 || sfQn == 129) continue;
+#endif
+                    // Never infer a 4K HDR placeholder from 125/129 when size is unknown and 120/4K exists or HDR is ambiguous.
+                    if ((sfQn == 125 || sfQn == 129) && (sfHasSdr4k || presentKeys.Contains("4k"))) continue;
                     float estFps = (sfQn == 116 || sfQn == 74) ? 60f : 30f;
                     ClassifyQualityTier(sfQn, 0, 0, estFps, out string sfKey, out string sfLabel, out int sfRank);
                     if (!presentKeys.Add(sfKey)) continue;
@@ -1642,6 +1657,7 @@ namespace ABPlayer
                 long bw = (long?)aObj["bandwidth"] ?? 0L;
                 string cLow = codecs.ToLowerInvariant();
                 bool implicitMp4 = cLow.Length == 0 && mime.IndexOf("audio/mp4", StringComparison.OrdinalIgnoreCase) >= 0;
+#if ABPLAYER_PICO
                 // SpatialAudioProcessor accepts mono and stereo PCM only. A higher bitrate
                 // surround representation must not silently turn off the user's spatial mix.
                 var count = aObj["channelCount"] ?? aObj["channel_count"] ?? aObj["channels"];
@@ -1652,6 +1668,9 @@ namespace ABPlayer
                 // multichannel only as a fallback when no DSP-compatible AAC is offered.
                 int preference = !aac && !implicitMp4 ? 0 : channels > 2 ? 1 :
                     !aac ? 2 : channels == 1 ? 3 : channels == 2 ? 5 : 4;
+#else
+                int preference = cLow.StartsWith("mp4a", StringComparison.Ordinal) || implicitMp4 ? 1 : 0;
+#endif
                 var cand = new AudioCandidate
                 {
                     Urls = urls,
@@ -1741,7 +1760,7 @@ namespace ABPlayer
             return float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float v) && v > 0f ? v : 0f;
         }
 
-#if UNITY_ANDROID && !UNITY_EDITOR
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
         static bool HasHardwareDecoder(int id, string codec, int width, int height, float fps, bool hdr)
         {
             if (width <= 0 || height <= 0) return !hdr;
@@ -1762,7 +1781,6 @@ namespace ABPlayer
             }
         }
 #endif
-
         static bool IsQuestDecodableVideoCodec(int codecId, string codecs)
         {
             string c = (codecs ?? "").ToLowerInvariant();
@@ -1783,10 +1801,14 @@ namespace ABPlayer
             bool isAvc = c.StartsWith("avc", StringComparison.Ordinal) || codecId == 7;
             bool isHevc = c.StartsWith("hev", StringComparison.Ordinal) || c.StartsWith("hvc", StringComparison.Ordinal) || codecId == 12;
             bool isAv1 = c.StartsWith("av01", StringComparison.Ordinal) || codecId == 13;
+#if ABPLAYER_PICO
+            return isAv1 ? 3 : isHevc ? 2 : isAvc ? 1 : 0;
+#else
             // Quest 3 MediaCodec decodes HEVC/AVC/AV1 in hardware; prefer HEVC for 4K+, AVC >= HEVC > AV1 for <=1080p.
             if (qn >= 120)
                 return isHevc ? 3 : isAvc ? 2 : isAv1 ? 1 : 0;
             return isAvc ? 3 : isHevc ? 2 : isAv1 ? 1 : 0;
+#endif
         }
 
         public static void ClassifyQualityTier(int qn, int width, int height, float fps, out string key, out string label, out int rank)
@@ -1794,6 +1816,15 @@ namespace ABPlayer
             bool highFps = fps >= 48f;
             int shortEdge = (width > 0 && height > 0) ? Math.Min(width, height) : Math.Max(width, height);
 
+#if ABPLAYER_PICO
+            if (qn == 125 || qn == 129)
+            {
+                // HDR does not imply 4K. Keep one entry per actual resolution/rate.
+                ClassifyQualityTier(0, width, height, fps, out key, out label, out rank);
+                label = (shortEdge > 0 ? label + " " : "") + "HDR 转 SDR";
+                return;
+            }
+#endif
             if (qn == 127 || shortEdge >= 4000)
             {
                 key = "8k"; label = "8K"; rank = 900; return;
@@ -1802,10 +1833,6 @@ namespace ABPlayer
             {
                 if (shortEdge > 0 && shortEdge < 2000)
                 {
-                    if (shortEdge >= 1400)
-                    {
-                        key = "2k"; label = highFps ? "2K 60 HDR" : "2K HDR"; rank = highFps ? 750 : 740; return;
-                    }
                     if (shortEdge >= 1000)
                     {
                         key = highFps ? "1080p60" : "1080p";
@@ -1821,10 +1848,12 @@ namespace ABPlayer
             {
                 key = "4k"; label = highFps ? "4K 60" : "4K"; rank = highFps ? 810 : 800; return;
             }
+#if ABPLAYER_PICO
             if (shortEdge >= 1400)
             {
                 key = "2k"; label = highFps ? "2K 60" : "2K"; rank = highFps ? 750 : 740; return;
             }
+#endif
             if (qn == 116 || (shortEdge >= 1000 && highFps))
             {
                 key = "1080p60"; label = "1080P60"; rank = 700; return;
@@ -1851,13 +1880,15 @@ namespace ABPlayer
         static bool IsBetterWithinTier(DashCandidate candidate, DashCandidate current)
         {
             // Prefer SDR over HDR/DV inside the same tier (e.g. qn=120 over qn=125/129),
-            // then higher Qn (e.g. 1080P+ qn=112 over 1080P qn=80), then codec preference, frame rate and bandwidth.
+            // then higher Qn (e.g. 1080P+ qn=112 over 1080P qn=80), then codec pref, then bandwidth.
             bool candSdr = candidate.Qn != 125 && candidate.Qn != 126 && candidate.Qn != 129;
             bool curSdr = current.Qn != 125 && current.Qn != 126 && current.Qn != 129;
             if (candSdr != curSdr) return candSdr;
             if (candidate.Qn != current.Qn) return candidate.Qn > current.Qn;
-            if (candidate.CodecPref != current.CodecPref) return candidate.CodecPref > current.CodecPref;
+#if ABPLAYER_PICO
             if (candidate.Fps != current.Fps) return candidate.Fps > current.Fps;
+#endif
+            if (candidate.CodecPref != current.CodecPref) return candidate.CodecPref > current.CodecPref;
             return candidate.Bandwidth > current.Bandwidth;
         }
 
@@ -1866,6 +1897,7 @@ namespace ABPlayer
             string pref = (preferredQuality ?? "").Trim().ToLowerInvariant();
             if (pref.Length == 0 || pref == "auto")
             {
+#if !ABPLAYER_PICO
                 // Cap default auto selection at <= 4K SDR (rank <= 810, !IsHdr) so Quest 3 avoids accidental 8K decode stutter
                 // or un-tonemapped PQ HDR tinting when SDR alternatives exist.
                 for (int i = 0; i < orderedHighToLow.Count; i++)
@@ -1878,6 +1910,7 @@ namespace ABPlayer
                     if (orderedHighToLow[i].TierRank <= 810)
                         return orderedHighToLow[i];
                 }
+#endif
                 return orderedHighToLow[0];
             }
 
@@ -1893,7 +1926,10 @@ namespace ABPlayer
             // 2. Cap-based graceful match (e.g. "2k" -> highest <= 1440p; "4k" when guest -> highest available)
             int desiredRank = pref switch
             {
-                "8k" or "4320p" => 900,
+                "8k" => 900,
+#if ABPLAYER_PICO
+                "4320p" => 900,
+#endif
                 "4k" or "2160p" => 810,
                 "2k" or "1440p" => 750,
                 "1080p60" => 700,

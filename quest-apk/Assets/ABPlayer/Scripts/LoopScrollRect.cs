@@ -55,8 +55,9 @@ namespace ABPlayer
         protected int itemTypeEnd;
         protected Vector2 m_Velocity;
         protected bool m_Dragging;
-        int lastScrollFrame = -10;
-        internal bool PaceCovers => isActiveAndEnabled && Time.frameCount - lastScrollFrame <= 2;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+        internal bool DebugDragging => m_Dragging;
+#endif
         protected Vector2 m_PrevDragLocalPos;
 
         public Vector2 velocity
@@ -192,6 +193,9 @@ namespace ABPlayer
             cell.localPosition = new Vector3(position.x, position.y, 0);
             go.SetActive(true);
             go.name = $"DiscoveryCell_{index}";
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            FieldDebug.PicoFieldTrace.Current?.Bind();
+#endif
             dataSource?.ProvideData(cell, index);
         }
 
@@ -233,9 +237,6 @@ namespace ABPlayer
                 if (!Mathf.Approximately(clampedX, pos.x)) m_Velocity.x = 0f;
                 pos.x = clampedX;
             }
-            // Thumbstick, drag and inertia all pass through this clamp. Ignore
-            // a held stick at the boundary and subpixel tails of a fling.
-            if (Mathf.Abs(m_Content.anchoredPosition.y - pos.y) >= .5f) lastScrollFrame = Time.frameCount;
             m_Content.anchoredPosition = pos;
             m_OnValueChanged?.Invoke(new Vector2(0f, verticalNormalizedPosition));
             if (pastVerticalEnd) onScrollPastEnd?.Invoke();
@@ -280,8 +281,44 @@ namespace ABPlayer
         protected override void OnDisable()
         {
             m_FirstDragFrame = false;
+#if ABPLAYER_PICO
+            dragHand = null;
+            paceCoversUntil = 0;
+#endif
             base.OnDisable();
         }
+
+#if ABPLAYER_PICO
+        private PicoGazePinch dragHand;
+        private PicoScrollMotion handMotion;
+        private float paceCoversUntil;
+        internal bool HandScrolling => dragHand && (m_Dragging || m_Velocity.y != 0f);
+        internal bool PaceCovers => HandScrolling || Time.unscaledTime < paceCoversUntil;
+
+        private static PicoGazePinch HandForPointer(int pointerId)
+        {
+            var rig = Interaction.CommonData.GetOVRCameraRig();
+            if (!rig) return null;
+            bool Matches(PicoGazePinch hand) => hand && hand.ray && hand.ray.Identifier == pointerId;
+            return Matches(rig.leftPinch) ? rig.leftPinch : Matches(rig.rightPinch) ? rig.rightPinch : null;
+        }
+
+        protected override void LateUpdate()
+        {
+            if (!dragHand) { base.LateUpdate(); return; }
+            // A cancelled pointer can disappear without an end-drag callback.
+            if (m_Dragging && dragHand.Active) return;
+            if (m_Dragging || !m_Inertia || !m_Content || m_Velocity.y == 0f)
+            {
+                m_Dragging = false;
+                m_Velocity = Vector2.zero;
+                dragHand = null;
+                return;
+            }
+            float dy = handMotion.Coast(ref m_Velocity.y, Time.unscaledDeltaTime);
+            ClampAndSetContentAnchoredPosition(m_Content.anchoredPosition + Vector2.up * dy);
+        }
+#endif
 
         public virtual void OnInitializePotentialDrag(PointerEventData eventData)
         {
@@ -293,24 +330,46 @@ namespace ABPlayer
         {
             if (eventData.button != PointerEventData.InputButton.Left) return;
             if (!IsActive() || m_Content == null) return;
+#if ABPLAYER_PICO
+            if (m_Dragging && dragHand && dragHand.ray.Identifier != eventData.pointerId) return;
+            dragHand = m_Vertical && !m_Horizontal ? HandForPointer(eventData.pointerId) : null;
+            if (dragHand) handMotion.Begin(Time.unscaledTime);
+#endif
             m_Dragging = true;
             m_FirstDragFrame = true;
             m_Velocity = Vector2.zero;
             RectTransformUtility.ScreenPointToLocalPointInRectangle(viewRect, eventData.position, eventData.pressEventCamera, out m_PrevDragLocalPos);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            FieldDebug.PicoFieldTrace.Current?.DragEdge(this, eventData.pointerId, true, dragHand, 0f);
+#endif
         }
 
         public virtual void OnDrag(PointerEventData eventData)
         {
             if (!m_Dragging || eventData.button != PointerEventData.InputButton.Left) return;
             if (!IsActive() || m_Content == null) return;
+#if ABPLAYER_PICO
+            if (dragHand && dragHand.ray.Identifier != eventData.pointerId) return;
+#endif
             if (RectTransformUtility.ScreenPointToLocalPointInRectangle(viewRect, eventData.position, eventData.pressEventCamera, out Vector2 localCursor))
             {
                 Vector2 delta = localCursor - m_PrevDragLocalPos;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                FieldDebug.PicoFieldTrace.Current?.Drag(eventData.pointerId, delta.y);
+#endif
                 if (delta.sqrMagnitude < 1e-6f) return;
                 m_PrevDragLocalPos = localCursor;
                 Vector2 newPos = m_Content.anchoredPosition;
                 if (m_Horizontal) newPos.x += delta.x;
                 if (m_Vertical) newPos.y += delta.y;
+#if ABPLAYER_PICO
+                if (dragHand)
+                {
+                    m_Velocity.y = handMotion.Sample(m_Velocity.y, delta.y, Time.unscaledTime);
+                    ClampAndSetContentAnchoredPosition(newPos);
+                    return;
+                }
+#endif
                 float dt = Mathf.Max(0.001f, Time.unscaledDeltaTime);
                 if (m_FirstDragFrame)
                 {
@@ -333,6 +392,23 @@ namespace ABPlayer
         public virtual void OnEndDrag(PointerEventData eventData)
         {
             if (eventData.button != PointerEventData.InputButton.Left) return;
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+            float beforeRelease = m_Velocity.y;
+#endif
+#if ABPLAYER_PICO
+            if (dragHand)
+            {
+                if (!m_Dragging || dragHand.ray.Identifier != eventData.pointerId) return;
+                bool released = dragHand.Active && !PicoControllerRay.IsCancelling(eventData.pointerId);
+                // A page requested at the edge of the grid may arrive after release.
+                paceCoversUntil = Time.unscaledTime + 1f;
+                m_Velocity.y = released && m_Inertia
+                    ? handMotion.Release(m_Velocity.y, viewRect.rect.height, Time.unscaledTime) : 0f;
+            }
+#if ABPLAYER_FIELD_DEBUG
+            if (m_Dragging) FieldDebug.PicoFieldTrace.Current?.DragEdge(this, eventData.pointerId, false, dragHand, beforeRelease);
+#endif
+#endif
             m_Dragging = false;
             m_FirstDragFrame = false;
         }
@@ -348,6 +424,77 @@ namespace ABPlayer
             ScrollByDelta(new Vector2(0f, scaledY));
         }
     }
+
+#if ABPLAYER_PICO
+    // Keep the drag itself 1:1. Only a recent, deliberate flick gets a short
+    // coast. ISDK skips stationary samples, so use real sample intervals.
+    public struct PicoScrollMotion
+    {
+        const float CoastTime = .16f;
+        float lastMove, remaining;
+
+        internal void Begin(float now)
+        {
+            lastMove = now;
+            remaining = 0;
+        }
+
+        internal float Sample(float speed, float dy, float now)
+        {
+            float dt = now - lastMove;
+            if (dt <= 0) return speed;
+            lastMove = now;
+            if (dt > .06f) return 0;
+            if (speed * dy < 0) speed = 0;
+            return Mathf.Lerp(speed, dy / dt, 1 - Mathf.Exp(-dt / .032f));
+        }
+
+        internal float Release(float velocity, float height, float now)
+        {
+            if (height <= 0 || now - lastMove > .055f) return 0;
+            float flick = Mathf.Clamp(Mathf.Abs(velocity) / height - .65f, 0, 4f);
+            remaining = CoastTime;
+            return Mathf.Sign(velocity) * flick * height;
+        }
+
+        internal float Coast(ref float velocity, float dt)
+        {
+            // Integrate a quadratic falloff exactly, including a long last frame.
+            if (remaining <= 0) { velocity = 0; return 0; }
+            float next = Mathf.Max(0, remaining - dt);
+            float factor = next / remaining;
+            float delta = velocity * remaining * (1 - factor * factor * factor) / 3;
+            velocity *= factor * factor;
+            remaining = next;
+            return delta;
+        }
+
+#if UNITY_EDITOR
+        public static void Check()
+        {
+            foreach (int hz in new[] { 45, 60, 72, 90, 120 })
+            {
+                var motion = new PicoScrollMotion();
+                float dt = 1f / hz, v = 0;
+                motion.Begin(0);
+                for (int i = 1; i <= hz; i++) v = motion.Sample(v, -3000 * dt, i * dt);
+                if (motion.Release(v, 1000, 1.08f) != 0 || motion.Release(450, 1000, 1) != 0 ||
+                    motion.Release(0, 1000, 1) != 0)
+                    throw new InvalidOperationException($"PICO stationary or slow hand coast at {hz} Hz.");
+                float speed = motion.Release(v, 1000, 1);
+                float distance = 0;
+                for (int i = 0; i < Mathf.CeilToInt(CoastTime * hz); i++)
+                    distance += motion.Coast(ref speed, dt);
+                if (speed != 0 || Mathf.Abs(distance + 2350 * CoastTime / 3) > .1f)
+                    throw new InvalidOperationException($"PICO flick travel at {hz} Hz: {distance}");
+                speed = motion.Release(50000, 1000, 1);
+                if (Mathf.Abs(motion.Coast(ref speed, .25f) - 4000 * CoastTime / 3) > .1f || speed != 0)
+                    throw new InvalidOperationException("PICO flick limit failed.");
+            }
+        }
+#endif
+    }
+#endif
 
     public class LoopVerticalScrollRect : LoopScrollRect
     {

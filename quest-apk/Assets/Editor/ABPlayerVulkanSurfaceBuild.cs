@@ -23,7 +23,17 @@ namespace ABPlayer.Editor
             string prebuilt = Path.Combine(AndroidExternalToolsSettings.ndkRootPath, "toolchains/llvm/prebuilt");
             string compiler = Directory.GetDirectories(prebuilt).Select(p => Path.Combine(p, "bin",
                 Application.platform == RuntimePlatform.WindowsEditor ? "clang++.exe" : "clang++")).Single(File.Exists);
-            Run(compiler, source, $"@arm64.rsp -I\"{Path.Combine(EditorApplication.applicationContentsPath, "PluginAPI")}\" -o \"{output}\"");
+            string room = "";
+#if ABPLAYER_PICO
+            string headers = Environment.GetEnvironmentVariable("PICO_OPENXR_INCLUDE");
+            if (string.IsNullOrEmpty(headers) || !File.Exists(Path.Combine(headers,"openxr/openxr.h")))
+                throw new BuildFailedException("PICO_OPENXR_INCLUDE must contain openxr/openxr.h");
+            room = $"PicoRoom.cpp -I\"{headers}\"";
+#if ABPLAYER_FIELD_DEBUG
+            room += " -DABPLAYER_FIELD_DEBUG=1";
+#endif
+#endif
+            Run(compiler, source, $"@arm64.rsp {room} -I\"{Path.Combine(EditorApplication.applicationContentsPath, "PluginAPI")}\" -o \"{output}\"");
             // Apply the same ELF normalization that the Android Gradle plugin uses.
             string strip = Path.Combine(Path.GetDirectoryName(compiler), "llvm-strip" + Path.GetExtension(compiler));
             Run(strip, source, $"--strip-unneeded \"{output}\"");

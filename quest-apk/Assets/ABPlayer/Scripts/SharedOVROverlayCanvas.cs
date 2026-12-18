@@ -140,11 +140,22 @@ namespace ABPlayer
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
         internal Bounds LastBounds => bounds;
 #endif
+#if ABPLAYER_PICO && DEVELOPMENT_BUILD
+        internal static bool PicoWorldReplay;
+#endif
         internal bool DrawsInWorld
         {
             get
             {
-#if UNITY_ANDROID && !UNITY_EDITOR
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+#if DEVELOPMENT_BUILD
+                if (PicoWorldReplay) return true;
+#endif
+                // In full immersion, a panorama can fill the projection's alpha.
+                // Keep its controls and subtitles in the eye buffer with the picture.
+                var player = MyVulkanSurfacePlugin.Instance;
+                return player && player.IsPanoMode.Value;
+#elif UNITY_ANDROID && !UNITY_EDITOR
                 return false;
 #else
                 return viewer && view && view.CurrentView.Value?.IsPanelView == true;
@@ -309,6 +320,9 @@ namespace ABPlayer
             {
                 Camera.onPreCull += BeginEye;
                 Camera.onPostRender += EndEye;
+#if ABPLAYER_PICO
+                Application.onBeforeRender += PresentPicoLayers;
+#endif
             }
             active.Add(this);
         }
@@ -326,6 +340,9 @@ namespace ABPlayer
             {
                 Camera.onPreCull -= BeginEye;
                 Camera.onPostRender -= EndEye;
+#if ABPLAYER_PICO
+                Application.onBeforeRender -= PresentPicoLayers;
+#endif
             }
             HideLayer();
             if (releaseResourcesOnDisable) ReleaseResources();
@@ -360,6 +377,37 @@ namespace ABPlayer
 
         private void OnDestroy() => ReleaseResources();
 
+#if ABPLAYER_PICO
+        [BeforeRenderOrder(200)]
+        private static void PresentPicoLayers()
+        {
+            var cam = Camera.main;
+            if (!cam) return;
+            // Registration order changes as panels, popups and cursors reopen.
+            // Keep an already ordered list allocation-free and stable for ties.
+            for (int i = 1; i < active.Count; i++)
+            {
+                var item = active[i];
+                int depth = OVROverlay.LayerDepth(item.compositionDepth);
+                int j = i;
+                while (j > 0 && OVROverlay.LayerDepth(active[j - 1].compositionDepth) > depth)
+                {
+                    active[j] = active[j - 1];
+                    j--;
+                }
+                if (j != i) active[j] = item;
+            }
+            foreach (var group in active) group.PresentPicoLayer(cam);
+        }
+
+        private void PresentPicoLayer(Camera cam)
+        {
+            if (DrawsInWorld || !overlay || !hasFrame || overlay.hidden) return;
+            overlay.Present(cam);
+            if (!overlay.isOverlayVisible && Parked) RestoreLayers();
+        }
+#endif
+
         private static void BeginEye(Camera cam)
         {
             if (renderingEye != null || !cam.stereoEnabled || cam.cameraType != CameraType.Game) return;
@@ -371,6 +419,13 @@ namespace ABPlayer
                 group.LastEyePath = group.DrawsInWorld ? "world-canvas" : "direct";
 #endif
                 if (group.DrawsInWorld || group.overlay == null || !group.hasFrame) continue;
+#if ABPLAYER_PICO
+                // Keep the real canvases on their ordinary Unity layers until the
+                // runtime has actually accepted a drawable image. This also covers
+                // runtimes which skip the per-eye camera callback altogether.
+                group.PresentPicoLayer(cam);
+                if (!group.overlay.isOverlayVisible) continue;
+#endif
                 bool submitted = group.CompositorDrawsEye(cam, group.overlay.isOverlayVisible && !group.overlay.hidden);
                 if (!submitted && group.hole == null) continue;
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
@@ -427,6 +482,9 @@ namespace ABPlayer
         private void LateUpdate()
         {
             bool native = XrActive;
+#if ABPLAYER_PICO
+            native &= OVRManager.CanSubmitLayers;
+#endif
             bool composite = native && !DrawsInWorld;
             bool draw = composite;
             bool forcePreview = false;
@@ -439,9 +497,6 @@ namespace ABPlayer
                 HideLayer();
                 return;
             }
-            // Refresh head-motion state BEFORE CollectVisuals so deferred hover visuals flush into the
-            // same single capture frame the instant head motion settles.
-            if (!isCursorLayer) PassthroughFrostedPanel.IsHeadMovingNow();
             CollectVisuals();
             if (!hasBounds || visuals.Count == 0 || (!anyVisibleVisual && !forcePreview) || placement == OVROverlay.OverlayType.None)
             {
@@ -475,6 +530,10 @@ namespace ABPlayer
                 forceImmediateRedraw = false;
                 try
                 {
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                    var trace = FieldDebug.PicoFieldTrace.Current;
+                    double start = trace != null ? Time.realtimeSinceStartupAsDouble : 0;
+#endif
                     capture.Render();
 #if UNITY_EDITOR || DEVELOPMENT_BUILD || ABPLAYER_FIELD_DEBUG
                     RenderCount++;
@@ -482,6 +541,10 @@ namespace ABPlayer
 #endif
                     if (multisampledCapture)
                     {
+#if ABPLAYER_PICO
+                        // Resolve explicitly on PICO. BlitStereoHelper expects an eye pair here.
+                        multisampledCapture.ResolveAntiAliasedSurface(texture);
+#else
                         var prevActive = RenderTexture.active;
                         try
                         {
@@ -491,8 +554,12 @@ namespace ABPlayer
                         {
                             RenderTexture.active = prevActive;
                         }
+#endif
                         multisampledCapture.DiscardContents(true, true);
                     }
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG
+                    trace?.Redraw(start, isCursorLayer || alwaysRedraw, poseChanged, texture.width, texture.height);
+#endif
                     changes.Consume();
                     lastRenderFrame = Time.frameCount;
                 }
@@ -508,16 +575,24 @@ namespace ABPlayer
             if (!composite) RestoreLayers();
             // Keep the SDK's dynamic RenderTexture submission. Only the camera and MSAA
             // resolve are conditional; the layer must submit the latest pose on every eye frame.
+#if ABPLAYER_PICO
+            overlay.currentOverlayType = OVROverlay.UiPlacement(placement);
+#else
             overlay.currentOverlayType = placement == OVROverlay.OverlayType.Underlay && hole == null
                 ? OVROverlay.OverlayType.Overlay : placement;
             overlay.noDepthBufferTesting = overlay.currentOverlayType == OVROverlay.OverlayType.Underlay;
+#endif
             overlay.compositionDepth = compositionDepth;
             overlay.hidden = !composite || !IsViewerInFrontOfQuad();
             if (composite && !overlay.enabled) overlay.enabled = true;
             if (!loggedSubmission && overlay.isOverlayVisible)
             {
                 loggedSubmission = true;
+#if ABPLAYER_PICO
+                Debug.Log($"[ABPlayerCanvas] Compositor visible: {name}, {texture.width}x{texture.height}, depth {compositionDepth}, canvases {sourceCanvases?.Length ?? 0}, PICO {overlay.currentOverlayType} order={OVROverlay.LayerDepth(compositionDepth)}", this);
+#else
                 Debug.Log($"[ABPlayerCanvas] Compositor visible: {name}, {texture.width}x{texture.height}, depth {compositionDepth}, canvases {sourceCanvases?.Length ?? 0}", this);
+#endif
             }
         }
 
@@ -750,7 +825,7 @@ namespace ABPlayer
         {
             int max = Mathf.Max(2, SystemInfo.maxTextureSize);
             int width = Mathf.Clamp(textureResolution.x, 2, max), height = Mathf.Clamp(textureResolution.y, 2, max);
-#if UNITY_ANDROID && !UNITY_EDITOR
+#if UNITY_ANDROID && !UNITY_EDITOR && !ABPLAYER_PICO
             int requested = 2;
 #else
             int requested = 4;
@@ -772,10 +847,33 @@ namespace ABPlayer
             descriptor.memoryless = RenderTextureMemoryless.Depth | RenderTextureMemoryless.MSAA;
 #endif
             int samples = SystemInfo.GetRenderTextureSupportedMSAASampleCount(descriptor);
-            if (samples > 1)
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            // PXR samples the resolved image via Blit in linear space. Resolve
+            // while ending the render pass instead of storing a 4x 4096x3072
+            // surface and reading it back in a separate pass on every scroll.
+            // The resolved colour must persist between dirty frames.
+            if (samples > 1 && libraryCanvas && SystemInfo.graphicsDeviceType == GraphicsDeviceType.Vulkan &&
+                QualitySettings.activeColorSpace == ColorSpace.Linear)
+            {
+                var tile = descriptor;
+                tile.msaaSamples = samples;
+                tile.bindMS = false;
+                tile.memoryless = RenderTextureMemoryless.Depth | RenderTextureMemoryless.MSAA;
+                texture = new RenderTexture(tile) { name = name + " UI", filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave };
+                if (!texture.Create()) { Destroy(texture); texture = null; }
+                else Debug.Log($"[ABPlayerCanvas] PICO in-pass resolve {width}x{height} MSAA={texture.antiAliasing}");
+            }
+#endif
+            if (!texture && samples > 1)
             {
                 descriptor.msaaSamples = samples;
+#if ABPLAYER_PICO
+                descriptor.memoryless = RenderTextureMemoryless.Depth;
+                descriptor.bindMS = true;
+#else
                 descriptor.bindMS = false;
+#endif
                 multisampledCapture = new RenderTexture(descriptor)
                 {
                     name = name + " UI multisample",
@@ -785,9 +883,12 @@ namespace ABPlayer
                 };
                 if (!multisampledCapture.Create()) { Destroy(multisampledCapture); multisampledCapture = null; }
             }
-            texture = new RenderTexture(width, height, multisampledCapture ? 0 : 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
-                { name = name + " UI", filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave };
-            if (!texture.Create()) { ReleaseResources(); return false; }
+            if (!texture)
+            {
+                texture = new RenderTexture(width, height, multisampledCapture ? 0 : 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
+                    { name = name + " UI", filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.DontSave };
+                if (!texture.Create()) { ReleaseResources(); return false; }
+            }
             capture = Child("UI capture").AddComponent<Camera>();
             capture.enabled = false;
             capture.stereoTargetEye = StereoTargetEyeMask.None;
@@ -795,7 +896,7 @@ namespace ABPlayer
             capture.clearFlags = CameraClearFlags.SolidColor;
             capture.backgroundColor = Color.clear;
             capture.allowHDR = false;
-            capture.allowMSAA = multisampledCapture != null;
+            capture.allowMSAA = multisampledCapture != null || texture.antiAliasing > 1;
             capture.useOcclusionCulling = false;
             capture.cullingMask = 1 << captureLayer;
             capture.targetTexture = multisampledCapture ? multisampledCapture : texture;
@@ -804,11 +905,13 @@ namespace ABPlayer
             overlay = layer.AddComponent<OVROverlay>();
             overlay.enabled = false;
             overlay.hidden = true;
-            overlay.isDynamic = true;
             overlay.isAlphaPremultiplied = true;
+#if !ABPLAYER_PICO
+            overlay.isDynamic = true;
             overlay.useAutomaticFiltering = filtering == LayerFiltering.Automatic || filtering == LayerFiltering.FourTap;
             overlay.useExpensiveSuperSample = false;
             overlay.currentOverlayShape = OVROverlay.OverlayShape.Quad;
+#endif
             overlay.textures[0] = texture;
             overlay.textures[1] = null;
             layer.SetActive(true);
@@ -818,8 +921,12 @@ namespace ABPlayer
 
         private void CreateHoleMask()
         {
+#if ABPLAYER_PICO
+            var shader = Resources.Load<Shader>("Shaders/ABPlayerVenueUI");
+#else
             var settings = OVROverlayCanvasSettings.Instance;
             var shader = settings != null ? settings.GetShader(OVROverlayCanvas.DrawMode.Transparent) : null;
+#endif
             if (shader == null || !shader.isSupported) return;
             var node = Child("UI alpha mask");
             node.layer = maskLayer;
@@ -829,6 +936,11 @@ namespace ABPlayer
             quad.triangles = new[] { 0, 1, 2, 0, 2, 3 };
             quad.RecalculateBounds();
             node.AddComponent<MeshFilter>().sharedMesh = quad;
+#if ABPLAYER_PICO
+            holeMaterial = new Material(shader) { mainTexture = texture, hideFlags = HideFlags.DontSave };
+            fallbackMaterial = new Material(holeMaterial) { hideFlags = HideFlags.DontSave };
+            fallbackMaterial.SetInt("_ShowTexture", (int)BlendMode.One);
+#else
             holeMaterial = new Material(shader) { mainTexture = texture, color = Color.black, hideFlags = HideFlags.DontSave };
 #if !UNITY_2020_1_OR_NEWER
             holeMaterial.EnableKeyword("ALPHA_SQUARED");
@@ -836,6 +948,7 @@ namespace ABPlayer
             holeMaterial.SetInt("_AlphaWrite", (int)BlendMode.Zero);
             fallbackMaterial = new Material(holeMaterial) { color = Color.white, hideFlags = HideFlags.DontSave };
             fallbackMaterial.SetInt("_AlphaWrite", (int)BlendMode.One);
+#endif
             if (isCursorLayer)
             {
                 // Draw cursor alpha-hole after eye-buffer card hover halo (Queue Transparent+5 = 3005)

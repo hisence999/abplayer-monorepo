@@ -1,7 +1,13 @@
 [CmdletBinding()]
-param([switch]$SkipExport, [switch]$SkipTests, [switch]$Release)
+param([switch]$SkipExport, [switch]$SkipTests, [switch]$Release, [switch]$PicoTest)
 $ErrorActionPreference = 'Stop'
+if ($PicoTest -and $Release) { throw 'PICO test builds cannot be released' }
+$name = if ($PicoTest) { 'ABPlayer-Desktop-PICO-Test.exe' } else { 'ABPlayer-Desktop.exe' }
 $pin = [string]$env:ABPLAYER_RELEASE_CERT_SHA256 -replace '[:\s]', ''
+$picoPin = [string]$env:ABPLAYER_PICO_CERT_SHA256 -replace '[:\s]', ''
+if ($PicoTest -and $picoPin -notmatch '^[a-fA-F0-9]{64}$') {
+    throw 'PICO test desktop requires ABPLAYER_PICO_CERT_SHA256 from the trusted development signer'
+}
 if (($Release -or $pin) -and $pin -notmatch '^[a-fA-F0-9]{64}$') {
     throw 'Release desktop requires ABPLAYER_RELEASE_CERT_SHA256'
 }
@@ -23,16 +29,19 @@ try {
     if ($package -cne 'com.abplayer.vr' -or $contract.pairing_scheme -cne 'abplayer-dist' -or $contract.protocol_version -ne 2) { throw 'Invalid distribution identity' }
     $env:CGO_ENABLED = '0'
     New-Item -ItemType Directory -Path $stage | Out-Null
-    $exe = Join-Path $stage 'ABPlayer-Desktop.exe'
+    $exe = Join-Path $stage $name
     $flags = "-H windowsgui -s -w -X github.com/egoist/mygo.production=1 -X ab-player-desktop/internal/config.DefaultAppID=$package -X ab-player-desktop/internal/config.PairingScheme=$($contract.pairing_scheme)"
     if ($pin) { $flags += " -X ab-player-desktop/internal/apk.ReleaseCertSHA256=$pin" }
+    if ($PicoTest) { $flags += ' -X main.picoTestBuild=1' }
+    if ($PicoTest) { $flags += " -X ab-player-desktop/internal/apk.PicoCertSHA256=$picoPin" }
     go build -trimpath -buildvcs=false -tags 'mygo_noinspector,embed_bundle' -ldflags $flags -o $exe .
     if ($LASTEXITCODE -ne 0) { throw "Go build failed ($LASTEXITCODE)" }
     # Always audit the actual executable, even when reusing existing embed inputs.
     py -3 -B "$PSScriptRoot/export_services.py" --verify-exe $exe
     if ($LASTEXITCODE -ne 0) { throw "Embedded bundle verification failed ($LASTEXITCODE)" }
-    [IO.File]::Move($exe, (Join-Path $root 'desktop/dist/ABPlayer-Desktop.exe'), $true)
-    Get-FileHash -LiteralPath dist/ABPlayer-Desktop.exe -Algorithm SHA256 | Format-List
+    $target = Join-Path $root "desktop/dist/$name"
+    [IO.File]::Move($exe, $target, $true)
+    Get-FileHash -LiteralPath $target -Algorithm SHA256 | Format-List
 } finally {
     $env:CGO_ENABLED = $oldCgo
     Pop-Location

@@ -124,7 +124,8 @@ public final class ScreenRecorder {
     public static long getStartedAtMs() { return startedAtMs; }
     public static long getStartedEpochMs() { return startedEpochMs; }
 
-    public static boolean startTelemetry(String sessionDir) { return VrApiLogcatCollector.start(sessionDir); }
+    public static boolean startTelemetry(String sessionDir) { return VrApiLogcatCollector.start(sessionDir, false); }
+    public static boolean startPicoTelemetry(String sessionDir) { return VrApiLogcatCollector.start(sessionDir, true); }
     public static void stopTelemetry() { VrApiLogcatCollector.stop(); }
     public static String getTelemetryStatus() { return VrApiLogcatCollector.getStatus(); }
     public static int getVrApiCount() { return VrApiLogcatCollector.getVrApiCount(); }

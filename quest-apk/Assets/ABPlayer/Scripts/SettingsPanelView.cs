@@ -32,6 +32,9 @@ namespace ABPlayer
         Button[] audioModeButtons, audioPresetButtons;
         Button followSceneReverbButton, spatialEnvironmentButton, cameraPermissionButton, showAvmLibraryButton, loginBilibiliButton, logoutBilibiliButton;
         Button bilibiliOverseasButton;
+#if ABPLAYER_PICO
+        Button inputPermissionButton;
+#endif
 
         public static SettingsPanelView Instance { get; private set; }
 
@@ -70,6 +73,10 @@ namespace ABPlayer
             VirtualEnvironmentManager.EnvironmentChanged += OnVirtualEnvironmentChanged;
             PassthroughCameraCaptureManager.PermissionChanged -= RefreshPermissionControl;
             PassthroughCameraCaptureManager.PermissionChanged += RefreshPermissionControl;
+#if ABPLAYER_PICO
+            PicoGazePinch.PermissionsUpdated -= RefreshPermissionControl;
+            PicoGazePinch.PermissionsUpdated += RefreshPermissionControl;
+#endif
             var repo = PlayerApp.GetNetworkManager()?.Catalog;
             if (repo != null)
             {
@@ -128,26 +135,37 @@ namespace ABPlayer
             root.anchorMax = Vector2.one;
             root.offsetMin = root.offsetMax = Vector2.zero;
 
+#if ABPLAYER_PICO
+            avm = Field("AvmOrigin", "AVM 片匣地址（可选）", 265f, false, "可选，留空不启用，如 http://主机:18770");
+            spatial = Field("SpatialOrigin", "PC 3D 转换地址（可选）", 177f, false, "可选，留空不启用，如 http://主机:18790");
+#else
             avm = Field("AvmOrigin", "AVM 片匣地址（可选）", 265f, false, "可选，留空不启用，如 http://主机:8770");
             spatial = Field("SpatialOrigin", "PC 3D 转换地址（可选）", 177f, false, "可选，留空不启用，如 http://主机:8790");
+#endif
             accessToken = Field("AvmToken", "AVM 片匣访问令牌", 89f, true, "输入访问令牌");
             avm.onValueChanged.AddListener(_ => UpdateTokenHint());
 
-            // Optional one-click passthrough blur permission trigger (Option A: hidden once granted or outside Quest).
+            // Camera access is optional. Hand and gaze permissions are independent.
             cameraPermissionButton = CatalogWidgets.PillButton(root, "开启实景毛玻璃权限",
                 PassthroughCameraCaptureManager.RequestCameraPermission, appearance, false, false, ControlFontSize);
             cameraPermissionButton.name = "EnablePassthroughGlassPermission";
-            Place((RectTransform)cameraPermissionButton.transform, -760f, -8f, 280f, 48f);
+            Place((RectTransform)cameraPermissionButton.transform, -778f, -8f, 244f, 48f);
+#if ABPLAYER_PICO
+            inputPermissionButton = CatalogWidgets.PillButton(root, "授权手势定位",
+                PicoGazePinch.RequestHandPermission, appearance, false, false, ControlFontSize);
+            inputPermissionButton.name = "EnablePicoInput";
+            Place((RectTransform)inputPermissionButton.transform, -548f, -8f, 176f, 48f);
+#endif
 
             showAvmLibraryButton = CatalogWidgets.PillButton(root, "显示 AVM 片匣：开",
                 ToggleAvmLibrary, appearance, Store == null || Store.AvmEnabled, false, ControlFontSize);
             showAvmLibraryButton.name = "ToggleAvmLibrary";
-            Place((RectTransform)showAvmLibraryButton.transform, -362f, -8f, 268f, 48f);
+            Place((RectTransform)showAvmLibraryButton.transform, -330f, -8f, 220f, 48f);
             RefreshAvmToggle();
 
-            ActionButton("SaveConnections", "保存连接设置", -130f, 152f, SaveConnections);
-            ActionButton("ClearToken", "清除令牌", 42f, 152f, ClearToken);
-            bilibiliOverseasButton = ActionButton("ToggleBilibiliOverseasCompatibility", "B站海外兼容模式", 278f, 280f, ToggleBilibiliOverseas);
+            ActionButton("SaveConnections", "保存连接设置", -124f, 152f, SaveConnections);
+            ActionButton("ClearToken", "清除令牌", 48f, 152f, ClearToken);
+            bilibiliOverseasButton = ActionButton("ToggleBilibiliOverseasCompatibility", "B站海外兼容模式", 281f, 274f, ToggleBilibiliOverseas);
             RefreshBilibiliOverseasToggle();
             loginBilibiliButton = ActionButton("LoginBilibili", "B站登录", 548f, 220f, StartLogin);
             logoutBilibiliButton = ActionButton("LogoutBilibili", "退出 B站", 752f, 150f, LogoutBilibili);
@@ -206,6 +224,9 @@ namespace ABPlayer
                 appearance, false, false, ControlFontSize);
             spatialEnvironmentButton.name = "SettingsSpatialEnvironment";
             Place((RectTransform)spatialEnvironmentButton.transform, 356f, -365f, 272f, 48f);
+#if ABPLAYER_PICO && ABPLAYER_FIELD_DEBUG && UNITY_ANDROID && !UNITY_EDITOR
+            FieldDebug.PicoColourProbe.Attach(root,appearance,status);
+#endif
 
             audioHint = CatalogWidgets.PanelText(root, "AudioHint", "", 18f, new Color(1f, 1f, 1f, 0.85f));
             Place(audioHint.rectTransform, 0f, -418f, 1780f, 36f);
@@ -328,11 +349,32 @@ namespace ABPlayer
         }
 
         const string CameraDeniedHint = "未获摄像头权限，可在系统设置中开启，当前使用深色磨砂回退";
+#if ABPLAYER_PICO
+        const string CameraUnavailableHint = "相机暂不可用，已回退到深色磨砂。";
+#endif
 
         void RefreshPermissionControl()
         {
+#if ABPLAYER_PICO
+            if (inputPermissionButton) inputPermissionButton.gameObject.SetActive(!PicoGazePinch.HandGranted);
+#endif
             if (cameraPermissionButton)
+#if ABPLAYER_PICO
+            {
+                cameraPermissionButton.gameObject.SetActive(PassthroughCameraCaptureManager.Offered);
+                cameraPermissionButton.interactable = !PassthroughCameraCaptureManager.RequestPending;
+                bool enabled = PassthroughCameraCaptureManager.CanUseCameras && !PassthroughCameraCaptureManager.CameraFailed;
+                CatalogWidgets.SetPillSelected(cameraPermissionButton, enabled);
+                var label = cameraPermissionButton.GetComponentInChildren<TMP_Text>(true);
+                if (label) label.text = PassthroughCameraCaptureManager.CameraFailed ? "重试相机（毛玻璃）" :
+                    enabled ? "关闭相机（毛玻璃）" : "开启相机（毛玻璃）";
+            }
+            if (status && status.text == CameraUnavailableHint) status.text = "";
+            if (status && PassthroughCameraCaptureManager.CameraFailed && string.IsNullOrEmpty(status.text))
+                status.text = CameraUnavailableHint;
+#else
                 cameraPermissionButton.gameObject.SetActive(PassthroughCameraCaptureManager.NeedsPermission);
+#endif
             if (!status) return;
             if (PassthroughCameraCaptureManager.LastRequestDenied)
             {
@@ -756,7 +798,7 @@ namespace ABPlayer
                 yield return new WaitForSecondsRealtime(0.06f);
             }
 #else
-            loginHint.text = "头显内置短信/密码网页登录仅在 Quest 真机运行（编辑器可切至二维码）";
+            loginHint.text = "内置网页登录需要 Android 头显，编辑器可切至二维码";
             yield break;
 #endif
         }
@@ -842,6 +884,13 @@ namespace ABPlayer
             {
                 if (pointer != e.pointerId) return;
                 pointer = null;
+#if ABPLAYER_PICO
+                if (PicoControllerRay.IsCancelling(e.pointerId))
+                {
+                    Touch?.Invoke(WebTouch.Cancel, e);
+                    return;
+                }
+#endif
                 Touch?.Invoke(WebTouch.Up, e);
             }
             public void OnPointerExit(PointerEventData e)
@@ -859,35 +908,6 @@ namespace ABPlayer
             }
             public void OnScroll(PointerEventData e) => Scroll?.Invoke(e.scrollDelta.y);
         }
-
-#if UNITY_EDITOR
-        public static void CheckWebLoginPointer()
-        {
-            var surface = new GameObject("Login pointer test").AddComponent<WebLoginPointerSurface>();
-            try
-            {
-                var first = new PointerEventData(null) { pointerId = 1 };
-                var second = new PointerEventData(null) { pointerId = 2 };
-                string events = "";
-                surface.Touch = (action, _) => events += (int)action;
-                surface.OnPointerDown(first);
-                surface.OnPointerDown(second);
-                surface.OnPointerExit(second);
-                surface.OnPointerUp(second);
-                surface.OnDrag(first);
-                surface.OnPointerExit(first);
-                surface.OnPointerUp(first);
-                surface.OnPointerDown(second);
-                surface.gameObject.SetActive(false);
-                surface.gameObject.SetActive(true);
-                surface.OnPointerUp(second);
-                surface.OnPointerDown(first);
-                surface.OnPointerUp(first);
-                if (events != "0130302") throw new InvalidOperationException("Login pointer sequence " + events);
-            }
-            finally { DestroyImmediate(surface.gameObject); }
-        }
-#endif
 
         void OnVirtualEnvironmentChanged(VirtualEnvironmentDescriptor _) => RefreshAudioControls();
 
@@ -940,6 +960,9 @@ namespace ABPlayer
             SpatialAudioBridge.Changed -= RefreshAudioControls;
             VirtualEnvironmentManager.EnvironmentChanged -= OnVirtualEnvironmentChanged;
             PassthroughCameraCaptureManager.PermissionChanged -= RefreshPermissionControl;
+#if ABPLAYER_PICO
+            PicoGazePinch.PermissionsUpdated -= RefreshPermissionControl;
+#endif
             var repo = PlayerApp.GetNetworkManager()?.Catalog;
             if (repo != null) repo.CapabilitiesChanged -= OnCapabilitiesChanged;
             if (settingsButton) settingsButton.onClick.RemoveListener(OpenSettings);

@@ -64,6 +64,18 @@ def test_redirect_and_verified_download(upstream):
     assert releases.check_update()["error"]
 
 
+def test_pico_local_only(monkeypatch):
+    monkeypatch.setenv("ABPLAYER_PICO_TEST", "1")
+    monkeypatch.setattr(releases, "_latest", lambda: pytest.fail("PICO queried the release channel"))
+    monkeypatch.setattr(main.app.state, "bind_port", 18770, raising=False)
+    client = TestClient(main.app, base_url="http://127.0.0.1:18770", client=("127.0.0.1", 8765))
+    info = client.get("/api/server/info").raise_for_status().json()
+    assert not info["update_feed"] and not info["update_repo"] and info["port"] == 18770
+    check = client.get("/api/server/check-update").raise_for_status().json()
+    assert not check["update_available"] and not check["download_url"] and "PICO" in check["error"]
+    assert client.get("/api/server/download-update/" + "0" * 64).status_code == 409
+
+
 def test_unreachable_release(monkeypatch):
     import socket
     with socket.socket() as bound:

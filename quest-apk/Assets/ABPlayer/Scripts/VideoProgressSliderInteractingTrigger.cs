@@ -40,6 +40,13 @@ namespace ABPlayer
 
         public void OnPointerUp(UnityEngine.EventSystems.PointerEventData eventData)
         {
+#if ABPLAYER_PICO
+            if (eventData != null && PicoControllerRay.IsCancelling(eventData.pointerId))
+            {
+                if (videoProgressController) videoProgressController.CancelSliderInteraction();
+                return;
+            }
+#endif
             if (videoProgressController != null) videoProgressController.OnSliderEndInteract();
         }
     }

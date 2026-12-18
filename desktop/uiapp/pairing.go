@@ -19,7 +19,6 @@ type syncSelection struct {
 	avm      bool
 	spatial  bool
 	bilibili bool
-	external bool
 }
 
 func (s syncSelection) count() int {
@@ -31,9 +30,6 @@ func (s syncSelection) count() int {
 		n++
 	}
 	if s.bilibili {
-		n++
-	}
-	if s.external {
 		n++
 	}
 	return n
@@ -50,9 +46,6 @@ func (s syncSelection) labels() []string {
 	if s.bilibili {
 		out = append(out, "B 站账号")
 	}
-	if s.external {
-		out = append(out, "第三方源")
-	}
 	return out
 }
 
@@ -61,15 +54,13 @@ type syncPickerState struct {
 	avm      bool
 	spatial  bool
 	bilibili bool
-	external bool
 }
 
 // Retain only a fingerprint of sensitive payload fields while a receipt
 // is displayed. A valid receipt belongs to the device and choices sent.
 type pairSelection struct {
 	target, avm, spatial, library string
-	extOrigin, extAuth, extName   string
-	token, cookie, extSecret      [sha256.Size]byte
+	token, cookie                 [sha256.Size]byte
 	account                       int64
 	pico                          bool
 	spatialBound                  bool
@@ -78,25 +69,18 @@ type pairSelection struct {
 	pushAvm                       bool
 	pushSpatial                   bool
 	pushBili                      bool
-	pushExternal                  bool
 }
 
 func (a *App) pairSelectionLocked() pairSelection {
-	pushExt := a.settings.PushExternal && a.externalSyncStatusLocked().ready
-	return a.pairSelectionForAllLocked(a.settings.PushAvm, a.settings.PushSpatial, a.settings.PushBilibili, pushExt, false)
+	return a.pairSelectionForLocked(a.settings.PushAvm, a.settings.PushSpatial, a.settings.PushBilibili, false)
 }
 
 func (a *App) pairSelectionForLocked(pushAvm, pushSpatial, pushBili, custom bool) pairSelection {
-	return a.pairSelectionForAllLocked(pushAvm, pushSpatial, pushBili, false, custom)
-}
-
-func (a *App) pairSelectionForAllLocked(pushAvm, pushSpatial, pushBili, pushExternal, custom bool) pairSelection {
 	s := pairSelection{
-		custom:       custom,
-		pushAvm:      pushAvm,
-		pushSpatial:  pushSpatial,
-		pushBili:     pushBili,
-		pushExternal: pushExternal,
+		custom:      custom,
+		pushAvm:     pushAvm,
+		pushSpatial: pushSpatial,
+		pushBili:    pushBili,
 	}
 	if d := a.primaryDeviceLocked(); d != nil {
 		s.target = d.Serial
@@ -117,20 +101,12 @@ func (a *App) pairSelectionForAllLocked(pushAvm, pushSpatial, pushBili, pushExte
 		s.account = a.biliSession.Mid
 		s.cookie = sha256.Sum256([]byte(a.biliSession.CookieHeader))
 	}
-	if pushExternal {
-		if origin, ok := syncpush.ValidateExternalOrigin(a.settings.ExternalSource.Origin); ok {
-			s.extOrigin = origin
-			s.extAuth = config.NormalizeExternalAuthMode(a.settings.ExternalSource.AuthMode)
-			s.extName = strings.TrimSpace(a.settings.ExternalSource.Name)
-			s.extSecret = sha256.Sum256([]byte(a.resolvedExternalSecretLocked(origin)))
-		}
-	}
 	return s
 }
 
 func (a *App) currentSelectionForLocked(want pairSelection) pairSelection {
 	if want.custom {
-		return a.pairSelectionForAllLocked(want.pushAvm, want.pushSpatial, want.pushBili, want.pushExternal, true)
+		return a.pairSelectionForLocked(want.pushAvm, want.pushSpatial, want.pushBili, true)
 	}
 	return a.pairSelectionLocked()
 }
@@ -160,9 +136,8 @@ func (a *App) unplugPreservedLocked() bool {
 	return cur == want
 }
 
-func pairedDeviceMatches(lp *config.PairedReceipt, d *adb.Device) bool {
-	return lp != nil && d != nil && lp.Serial == d.Serial &&
-		(adb.Device{Model: lp.Model}).IsPico() == d.IsPico()
+func pairedDeviceMatches(lp *config.PairedReceipt, d adb.Device) bool {
+	return lp != nil && lp.Serial == d.Serial && (lp.Model == "" || (adb.Device{Model: lp.Model}).IsPico() == d.IsPico())
 }
 
 func (a *App) persistedPairingValidLocked() *config.PairedReceipt {
@@ -173,15 +148,9 @@ func (a *App) persistedPairingValidLocked() *config.PairedReceipt {
 	if (a.settings.TargetDeviceSerial != "" && a.settings.TargetDeviceSerial != lp.Serial) || (!lp.PushAvm && !lp.PushSpatial) {
 		return nil
 	}
-	if d := a.primaryDeviceLocked(); d != nil {
-		if !pairedDeviceMatches(lp, d) {
+	for _, d := range a.devices {
+		if d.OnlineHeadset() && !pairedDeviceMatches(lp, d) {
 			return nil
-		}
-	} else {
-		for _, other := range a.devices {
-			if other.OnlineHeadset() {
-				return nil
-			}
 		}
 	}
 	if lp.PushAvm && a.settings.AvmEnabled != lp.AvmEnabled {
@@ -259,7 +228,7 @@ func (a *App) wirelessReadyLocked() bool {
 func (a *App) pairedModelLocked() string {
 	if lp := a.settings.LastPairing; lp != nil && strings.TrimSpace(lp.Model) != "" &&
 		(a.settings.TargetDeviceSerial == "" || a.settings.TargetDeviceSerial == lp.Serial) {
-		if d := a.primaryDeviceLocked(); d != nil && !pairedDeviceMatches(lp, d) {
+		if d := a.primaryDeviceLocked(); d != nil && !pairedDeviceMatches(lp, *d) {
 			return "头显"
 		}
 		return strings.TrimSpace(lp.Model)
@@ -356,74 +325,29 @@ func (a *App) biliSyncStatusLocked() syncItemStatus {
 	return syncItemStatus{ready: true, badge: "已登录", detail: name}
 }
 
-func (a *App) resolvedExternalSecretLocked(origin string) string {
-	if draft := strings.TrimSpace(a.extDraftSecret); draft != "" {
-		return draft
-	}
-	if origin != "" && strings.EqualFold(a.extSourceSecret.Origin, origin) {
-		return a.extSourceSecret.Secret
-	}
-	return ""
-}
-
-func (a *App) externalSourceConfiguredLocked() bool {
-	return !a.settings.Staging() && strings.TrimSpace(a.settings.ExternalSource.Origin) != ""
-}
-
-func (a *App) externalSyncStatusLocked() syncItemStatus {
-	raw := strings.TrimSpace(a.settings.ExternalSource.Origin)
-	if raw == "" {
-		return syncItemStatus{badge: "未配置", detail: "在「设置 → 高级选项」中填写外部媒体源地址"}
-	}
-	origin, ok := syncpush.ValidateExternalOrigin(raw)
-	if !ok {
-		return syncItemStatus{badge: "地址无效", detail: "外部源地址格式不正确（仅支持 http(s)://主机:端口）", warn: true}
-	}
-	mode := config.NormalizeExternalAuthMode(a.settings.ExternalSource.AuthMode)
-	sec := a.resolvedExternalSecretLocked(origin)
-	if (mode == "password" || mode == "bearer") && sec == "" {
-		return syncItemStatus{badge: "缺少凭据", detail: origin + " · 请填写口令或令牌，或切换为无鉴权", warn: true}
-	}
-	modeLbl := "无鉴权"
-	if mode == "password" {
-		modeLbl = "口令登录"
-	} else if mode == "bearer" {
-		modeLbl = "Bearer Token"
-	}
-	detail := origin + " · " + modeLbl
-	if syncpush.IsLoopbackOrigin(origin) {
-		detail += "（本机地址需 adb reverse）"
-	}
-	return syncItemStatus{ready: true, badge: "已就绪", detail: detail}
-}
-
 func (a *App) openSyncPicker() {
 	a.mu.Lock()
-	if a.pushBusy || a.apkBusy || a.extPluginBusy {
+	if a.pushBusy || a.apkBusy {
 		a.mu.Unlock()
 		return
 	}
 	avmSt := a.avmSyncStatusLocked()
 	spatialSt := a.spatialSyncStatusLocked()
 	biliSt := a.biliSyncStatusLocked()
-	extSt := a.externalSyncStatusLocked()
 	pick := syncPickerState{
 		open:     true,
 		avm:      avmSt.ready && a.settings.PushAvm,
 		spatial:  spatialSt.ready && (a.settings.PushSpatial || a.settings.SpatialSyncPending),
 		bilibili: biliSt.ready && a.settings.PushBilibili,
-		external: extSt.ready && a.settings.PushExternal,
 	}
 	// If saved switches don't select any currently-ready item, pre-select available ones so the modal is immediately actionable.
-	if !pick.avm && !pick.spatial && !pick.bilibili && !pick.external {
+	if !pick.avm && !pick.spatial && !pick.bilibili {
 		if avmSt.ready {
 			pick.avm = true
 		} else if spatialSt.ready {
 			pick.spatial = true
 		} else if biliSt.ready {
 			pick.bilibili = true
-		} else if extSt.ready {
-			pick.external = true
 		}
 	}
 	a.syncPicker = pick
@@ -496,7 +420,7 @@ func (a *App) checkedPayloadLocked(item string) (syncpush.ConfigPayload, error) 
 func (a *App) checkedPayloadWithSelectionLocked(item string, customSel *syncSelection) (syncpush.ConfigPayload, error) {
 	var p syncpush.ConfigPayload
 	if customSel != nil {
-		p = a.buildPushPayloadForAllLocked(customSel.avm, customSel.spatial, customSel.bilibili, customSel.external)
+		p = a.buildPushPayloadForLocked(customSel.avm, customSel.spatial, customSel.bilibili)
 	} else {
 		p = a.buildPushPayloadLocked()
 	}
@@ -504,26 +428,20 @@ func (a *App) checkedPayloadWithSelectionLocked(item string, customSel *syncSele
 	case "avm", "avm-sync":
 		p.SpatialOrigin = ""
 		p.BilibiliCookie = ""
-		p.ExtSourceOrigin, p.ExtSourceName, p.ExtSourceDial, p.ExtSourceAuth, p.ExtSourceSecret = "", "", "", "", ""
 	case "spatial":
 		p.AvmOrigin = ""
 		p.AvmToken = ""
 		p.AvmEnabled = nil
 		p.BilibiliCookie = ""
-		p.ExtSourceOrigin, p.ExtSourceName, p.ExtSourceDial, p.ExtSourceAuth, p.ExtSourceSecret = "", "", "", "", ""
 	case "bilibili":
 		p.AvmOrigin = ""
 		p.AvmToken = ""
 		p.AvmEnabled = nil
 		p.SpatialOrigin = ""
-		p.ExtSourceOrigin, p.ExtSourceName, p.ExtSourceDial, p.ExtSourceAuth, p.ExtSourceSecret = "", "", "", "", ""
-	case "external":
-		p = a.buildPushPayloadForAllLocked(false, false, false, true)
 	case "pending-spatial":
 		// A new headset or LAN scan cannot be assumed to have received the
 		// shared AVM token. Send both endpoints, never the user's cookies.
 		p.BilibiliCookie = ""
-		p.ExtSourceOrigin, p.ExtSourceName, p.ExtSourceDial, p.ExtSourceAuth, p.ExtSourceSecret = "", "", "", "", ""
 		if !a.settings.SpatialSyncPending || !a.sameLibraryLocked() || p.AvmOrigin != a.localAvmOriginLocked() ||
 			p.SpatialOrigin != fmt.Sprintf("http://%s:%d", a.activeLANIPLocked(), a.settings.SpatialPort) {
 			return p, errors.New("请先启动匹配的电脑播放和 PC 3D 转换服务，并使用自动地址")
@@ -532,7 +450,7 @@ func (a *App) checkedPayloadWithSelectionLocked(item string, customSel *syncSele
 	default:
 		return p, errors.New("同步项无效")
 	}
-	if p.AvmOrigin == "" && p.SpatialOrigin == "" && p.BilibiliCookie == "" && p.ExtSourceOrigin == "" {
+	if p.AvmOrigin == "" && p.SpatialOrigin == "" && p.BilibiliCookie == "" {
 		return p, errors.New("请勾选有效配置或先登录 B 站")
 	}
 	if p.AvmOrigin != "" || p.SpatialOrigin != "" {
@@ -574,12 +492,8 @@ func (a *App) beginPairingCore(item string, customSel *syncSelection) {
 		return
 	default:
 	}
-	if a.extPluginBusy {
-		a.mu.Unlock()
-		return
-	}
 	d := a.primaryDeviceLocked()
-	if a.onboardingActiveLocked() && a.onboard.step == obSync && !a.onboard.matchesHeadset(d) {
+	if a.onboardingActiveLocked() && a.onboard.step == obSync && (d == nil || d.Serial != a.onboard.serial) {
 		a.pushStatus = "头显已断开或变化，请重新插好数据线或返回上一步确认设备"
 		a.mu.Unlock()
 		a.invalidate()
@@ -590,7 +504,7 @@ func (a *App) beginPairingCore(item string, customSel *syncSelection) {
 		a.setNotice("warn", "请先通过数据线连接头显")
 		return
 	}
-	if item != "" && item != "pending-spatial" && item != "avm-sync" && item != "external" && a.lastPairSerial != d.Serial {
+	if item != "" && item != "pending-spatial" && item != "avm-sync" && a.lastPairSerial != d.Serial {
 		a.mu.Unlock()
 		a.setNotice("warn", "请先选中原来配对的头显")
 		return
@@ -610,28 +524,16 @@ func (a *App) beginPairingCore(item string, customSel *syncSelection) {
 			return
 		}
 		a.settings.PushAvm = true
-	} else if item == "external" {
-		if a.pushBusy || a.apkBusy {
-			a.mu.Unlock()
-			return
-		}
-		if a.externalSyncStatusLocked().ready {
-			a.settings.PushExternal = true
-		}
-		if customSel == nil {
-			s := syncSelection{external: true}
-			customSel = &s
-		}
 	} else if item != "" {
 		a.invalidateChangedPairingLocked()
 		r := a.lastAck.Results
-		if a.lastAck.Status != "partial" || !(item == "avm" && r.Avm.Failed() || item == "spatial" && r.Spatial.Failed() || item == "bilibili" && r.Bilibili.Failed() || item == "external" && r.ExternalFailed()) {
+		if a.lastAck.Status != "partial" || !(item == "avm" && r.Avm.Failed() || item == "spatial" && r.Spatial.Failed() || item == "bilibili" && r.Bilibili.Failed()) {
 			a.mu.Unlock()
 			return
 		}
 	}
 	var preservedReceipt *config.PairedReceipt
-	if customSel != nil && pairedDeviceMatches(a.settings.LastPairing, d) {
+	if customSel != nil && pairedDeviceMatches(a.settings.LastPairing, *d) {
 		cp := *a.settings.LastPairing
 		preservedReceipt = &cp
 	}
@@ -665,7 +567,7 @@ func (a *App) beginPairingCore(item string, customSel *syncSelection) {
 		if err == nil {
 			var selection pairSelection
 			if customSel != nil {
-				selection = a.pairSelectionForAllLocked(customSel.avm, customSel.spatial, customSel.bilibili, customSel.external, true)
+				selection = a.pairSelectionForLocked(customSel.avm, customSel.spatial, customSel.bilibili, true)
 			} else {
 				selection = a.pairSelectionLocked()
 			}
@@ -723,7 +625,10 @@ func (a *App) finishPairing(gen uint64, ack syncpush.AckResult, err error) {
 		model := ""
 		for _, d := range a.devices {
 			if d.Serial == sel.target {
-				model = strings.TrimSpace(d.DisplayModel())
+				model = strings.TrimSpace(d.Model)
+				if d.IsPico() {
+					model = "PICO Space Pro"
+				}
 				break
 			}
 		}
@@ -790,7 +695,6 @@ func (a *App) finishPairing(gen uint64, ack syncpush.AckResult, err error) {
 				avm:      a.pairSelection.pushAvm,
 				spatial:  a.pairSelection.pushSpatial,
 				bilibili: a.pairSelection.pushBili,
-				external: a.pairSelection.pushExternal,
 			}.labels()
 			if len(pushed) > 0 {
 				msg = "已覆盖同步：" + strings.Join(pushed, "、")
@@ -809,9 +713,6 @@ func (a *App) finishPairing(gen uint64, ack syncpush.AckResult, err error) {
 		}
 		if ack.Results.Bilibili.Failed() {
 			failed = append(failed, "B 站登录态")
-		}
-		if ack.Results.ExternalFailed() {
-			failed = append(failed, "第三方源")
 		}
 		kind, msg = "warn", "部分失败（partial）· "+strings.Join(failed, "、")+"未保存或未通过验证"
 	case ack.OK && ack.Status == "legacy":

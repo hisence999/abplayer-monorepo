@@ -49,6 +49,7 @@ Shader "Unlit/SpatialVideo"
             #pragma target 3.0
             #pragma vertex ABPlayerVideoVert
             #pragma multi_compile_instancing
+            #pragma multi_compile_local _ ABP_PICO_ROOM_MESH
             #pragma fragment frag
             #include "ABPlayerVideoSampling.cginc"
             #include "ABPlayerOnDevice3D.cginc"
@@ -70,9 +71,13 @@ Shader "Unlit/SpatialVideo"
                 if (_SourceIsGamma > 0.5)
                     c.rgb = GammaToLinearSpace(c.rgb);
                 c.rgb = saturate(c.rgb * _VideoToneGain.rgb + _VideoToneOffset.rgb);
+                #if defined(ABP_PICO_ROOM_MESH)
+                c.a = picoMeshAlpha(i.uv);
+                #else
                 float coverage = _FixedVenue > 0.5 ? ABPlayerFixedScreenCoverage(i.uv) :
                     (device3D || _PhotoFeather > 0.5 ? ABPlayerFlatMeshCornerAlpha(i.uv) : 1.0);
                 c.a *= _ResolutionPaywallAlpha * coverage;
+                #endif
                 if (_PremultiplyAlpha > 0.5)
                     c.rgb *= c.a;
                 return c;

@@ -111,7 +111,7 @@ final class VrApiLogcatCollector {
 
     private VrApiLogcatCollector() {}
 
-    static boolean start(String sessionDirPath) {
+    static boolean start(String sessionDirPath, boolean pico) {
         stop();
         Session session = new Session();
         if (sessionDirPath == null || sessionDirPath.isEmpty()) {
@@ -128,7 +128,7 @@ final class VrApiLogcatCollector {
             return false;
         }
 
-        final File vrapiFile = new File(dir, "vrapi.log");
+        final File vrapiFile = pico ? null : new File(dir, "vrapi.log");
         final File nativeFile = new File(dir, "native.log");
         final double startEpochSec = System.currentTimeMillis() / 1000.0;
         final int pid = Process.myPid();
@@ -142,7 +142,7 @@ final class VrApiLogcatCollector {
                     "-T", "1",
                     "--pid=" + pid,
                     "-s",
-                    "VrApi:I",
+                    pico ? "PicoVideo:I" : "VrApi:I",
                     "ABPlayerDepth:I",
                     "VideoOutput:I",
                     "PlayerAPI:I",
@@ -151,6 +151,10 @@ final class VrApiLogcatCollector {
                     "ABPlayerLighting:W",
                     "ABPlayerFieldDebugRec:I"
             );
+            if (pico) {
+                java.util.Collections.addAll(pb.command(), "APxrRuntime:E", "DMABUFHEAPS:E",
+                    "DefaultAudioSink:W", "MediaCodec:E", "OsSdkLoader:E", "MRPlugin:E");
+            }
             pb.redirectErrorStream(true);
             proc = pb.start();
             session.process = proc;
@@ -249,6 +253,33 @@ final class VrApiLogcatCollector {
         return value.replace("\\", "\\\\").replace("\"", "'").replace("\r", " ").replace("\n", " ");
     }
 
+    // Additional vendor tags can contain unrelated payloads. Keep only the
+    // diagnostic categories and numeric Media3 clock samples for this PID.
+    static String picoDiagnostic(String tag, String msg) {
+        switch (tag) {
+            case "DefaultAudioSink":
+                return msg.startsWith("Spurious audio timestamp") && msg.matches(
+                    "Spurious audio timestamp [(][a-zA-Z ]+[)]: [-0-9, ]+") ? msg : null;
+            case "DMABUFHEAPS":
+                return msg.contains("qcom,system") ? "qcom_system_heap" : null;
+            case "MediaCodec":
+                return msg.contains("Media Quality Service not found") ? "media_quality_unavailable" : null;
+            case "OsSdkLoader":
+                return msg.contains("createTelemetryHandler") ? "telemetry_handler_unavailable" : null;
+            case "APxrRuntime":
+                if (msg.contains("passthrough layer count is illegal")) return "passthrough_layer_count";
+                if (msg.contains("Passthrough feature is not started")) return "passthrough_not_started";
+                if (msg.contains("RGBCamera StartPreview")) return "camera_start";
+                if (msg.contains("RGBCamera StopPreview")) return "camera_stop";
+                return null;
+            case "MRPlugin":
+                if (msg.contains("mBInBackgroundSeethrough=1")) return "background_seethrough_on";
+                if (msg.contains("mBInBackgroundSeethrough=0")) return "background_seethrough_off";
+                return null;
+            default: return msg;
+        }
+    }
+
     private static void runLoop(Session session, java.lang.Process proc, File vrapiFile, File nativeFile, double startEpochSec) {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
@@ -257,7 +288,8 @@ final class VrApiLogcatCollector {
         BufferedWriter vrapiWriter = null;
         BufferedWriter nativeWriter = null;
         try {
-            vrapiWriter = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(vrapiFile, false), StandardCharsets.UTF_8), 8192);
+            if (vrapiFile != null)
+                vrapiWriter = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(vrapiFile, false), StandardCharsets.UTF_8), 8192);
             nativeWriter = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(nativeFile, false), StandardCharsets.UTF_8), 8192);
             BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8), 8192);
 
@@ -279,11 +311,16 @@ final class VrApiLogcatCollector {
                 } catch (NumberFormatException ignored) {
                     continue;
                 }
-                if (epoch < startEpochSec - 1.5) continue;
+                if (epoch < startEpochSec - (vrapiFile == null ? 0 : 1.5)) continue;
 
                 String tag = m.group(2).trim();
                 String msg = m.group(3);
-                if ("VrApi".equals(tag) && msg.contains("FPS=")) {
+                if (vrapiFile == null) {
+                    String diagnostic = picoDiagnostic(tag, msg);
+                    if (diagnostic == null) continue;
+                    if (diagnostic != msg) line = line.substring(0, m.start(3)) + diagnostic;
+                }
+                if (vrapiWriter != null && "VrApi".equals(tag) && msg.contains("FPS=")) {
                     vrapiWriter.write(line);
                     vrapiWriter.newLine();
                     session.accumulateVrApi(epoch, msg);
@@ -295,7 +332,7 @@ final class VrApiLogcatCollector {
 
                 long nowMs = System.currentTimeMillis();
                 if (nowMs - lastFlushMs >= 1500L) {
-                    vrapiWriter.flush();
+                    if (vrapiWriter != null) vrapiWriter.flush();
                     nativeWriter.flush();
                     lastFlushMs = nowMs;
                 }

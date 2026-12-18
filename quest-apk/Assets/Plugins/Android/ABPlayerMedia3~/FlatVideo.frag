@@ -19,6 +19,10 @@ uniform mat4 uTransform;
 uniform float uTransition;
 // 0 = flat compositor, 1 = VR180 compositor, 2 = source-packed Unity lighting, 3 = spherical equirect Unity lighting, 4 = full-frame mono RGB for Unity on-device 3D.
 uniform float uOutput;
+uniform float uSharedMono;
+uniform float uPicoPanoWrap;
+uniform float uRoomTransmission;
+uniform vec2 uLightFootprint;
 uniform float uImmersive;
 uniform float uSliderValue;
 uniform float uRelightBlend;
@@ -240,7 +244,7 @@ vec3 heldRgb(vec2 p) {
 vec3 tap(vec2 uv, vec2 eyeMin, vec2 eyeMax) {
     vec2 p = clamp(uv, eyeMin, eyeMax);
     if (uHeldFrame > 0.5) return heldRgb(p);
-    return texture2D(uTexture, (uTransform * vec4(p.x, 1.0-p.y, 0.0, 1.0)).xy).rgb;
+    return toSdr(texture2D(uTexture, (uTransform * vec4(p.x, 1.0-p.y, 0.0, 1.0)).xy).rgb);
 }
 
 vec3 blurred(vec3 centre, vec2 baseUV, vec2 eyeMin, vec2 eyeMax, vec2 scale) {
@@ -294,21 +298,21 @@ vec2 depthWave(vec2 eyeUV, out float depth, out float blend, out float aura, out
 }
 
 void main() {
-    // Both compositor layers always receive SBS, so a layout change never races
-    // a Unity eye-rect submission. Lighting retains the source's packing.
+    // PICO may share a full-width mono frame. Stereo compositor frames are SBS.
+    // Lighting and Unity mesh output retain the source's packing.
     vec2 eyeSize = uLayout < 0.5 ? vec2(1.0) :
                    uLayout < 1.5 ? vec2(0.5, 1.0) : vec2(1.0, 0.5);
     bool lighting = uOutput > 1.5;
     bool monoFullRgb = uOutput > 3.5;
-    bool monoHalf = uOutput < 0.5 && uMonoHalf > 0.5;
+    bool fullFrame = monoFullRgb || (!lighting && uSharedMono > 0.5) || (uOutput < 0.5 && uMonoHalf > 0.5);
     // EGL writes OpenGL bottom (vTexCoord.y = 1) to AHardwareBuffer row 0,
     // while Unity Vulkan CreateExternalTexture samples row 0 at uv.y = 1 (top).
     vec2 uv = lighting ? vec2(vTexCoord.x, 1.0-vTexCoord.y) : vTexCoord;
-    float eye = monoFullRgb || monoHalf ? 0.0 :
+    float eye = fullFrame ? 0.0 :
                 lighting ? (uLayout < 1.5 ? step(0.5, uv.x) : step(0.5, uv.y))
                          : step(0.5, vTexCoord.x);
     vec2 eyeMin = (1.0-eyeSize) * eye;
-    vec2 eyeUV = monoFullRgb || monoHalf ? uv :
+    vec2 eyeUV = fullFrame ? uv :
                  lighting ? (uv-eyeMin)/eyeSize : vec2(fract(vTexCoord.x*2.0), vTexCoord.y);
     bool singleEye = uFlatten >= 1.0 && uLayout > 0.5;
     if (singleEye) { eye = FX_MONO_EYE; eyeMin = (1.0-eyeSize) * eye; }
@@ -352,6 +356,8 @@ void main() {
     vec2 radialDir = vec2(0.0);
     if (wave) sampleUV -= depthWave(eyeUV, depth, blend, aura, crest, radialDir);
     if (uLayout > 0.5 && !monoFullRgb) sampleUV.x += (0.5-eye)*crop*depth;
+    // Wrap inside the selected 360 eye, before SBS/OU packing and the texel inset.
+    if (uPicoPanoWrap > 0.5) sampleUV.x = fract(sampleUV.x);
     bool hasEdgeSafeRgb = false;
     vec3 edgeSafeRgb = vec3(0.0);
     if (uOnDevice3D > 0.5 && uOutput < 0.5 && uLayout < 0.5) {
@@ -416,10 +422,25 @@ void main() {
     vec2 eyeMax = eyeMin + eyeSize;
     eyeMin += 0.5 * uTexel;
     eyeMax -= 0.5 * uTexel;
+    // PICO lighting-only thumbnail. Stagger the footprint along both axes
+    // to avoid missing a thin horizontal or vertical light on alternate
+    // frames. Quantise to texel centres before averaging bright/dark pixels.
+    if (uLightFootprint.x > 0.0) {
+        vec2 phase = fract(gl_FragCoord.yx * vec2(.40625, .59375));
+        vec2 p = baseUV + (phase-.5)*uLightFootprint;
+        vec2 q = baseUV + (fract(phase+.5)-.5)*uLightFootprint;
+        vec2 down = step(1.5*uTexel,uLightFootprint);
+        p = mix(baseUV,(floor(p/uTexel)+.5)*uTexel,down);
+        q = mix(baseUV,(floor(q/uTexel)+.5)*uTexel,down);
+        vec3 a = tap(p,eyeMin,eyeMax), b = tap(q,eyeMin,eyeMax);
+        vec3 m = .5*(a+b), d = .5*(a-b);
+        // Approximate the sRGB code for the mean radiance. Equal taps are exact.
+        gl_FragColor = vec4(sqrt(m*m+(1.0+.32*m)*d*d),1.0);
+        return;
+    }
     vec3 rgb = hasEdgeSafeRgb ? edgeSafeRgb : tap(baseUV, eyeMin, eyeMax);
+    if (lighting) { gl_FragColor = vec4(rgb, 1.0); return; }
     if (uOutput > 0.5) {
-        rgb = toSdr(rgb);
-        if (lighting) { gl_FragColor = vec4(rgb, 1.0); return; }
         gl_FragColor = vec4(panoEdgeAlpha > 0.001 ? rgb : vec3(0.0), panoEdgeAlpha);
         return;
     }
@@ -449,11 +470,6 @@ void main() {
             }
             rgb = mix(mono, rgb, blend);
         }
-    }
-    // Map once after the blur/eye taps and before adding display-space effects.
-    // Held Y/UV frames were already mapped when captured.
-    rgb = toSdr(rgb);
-    if (wave) {
         // Translucent screen-blended optical caustic: delicate glass filament + cool prism aura, never chalky white.
         vec3 auraCol = mix(FX_TINT, vec3(0.40, 0.56, 1.00), 0.38);
         vec3 crestCol = mix(FX_TINT, vec3(0.95, 0.99, 1.00), 0.42);
@@ -474,5 +490,8 @@ void main() {
     float outA = uFeatherWidth <= 0.0
         ? (uCornerRNorm > 0.001 ? cleanRoundedCornerAlpha(eyeUV, uLayout > 0.5 ? crop : 0.0) : 1.0)
         : (outwardMean ? outwardMeanVideoAlpha(eyeUV, crop) : videoAlpha(eyeUV, crop));
+    // The projection lets through V+(1-V)*T. Reserve exactly V of that
+    // for video, even when the ambient control extinguishes the room.
+    outA /= max(0.00001, outA + (1.0-outA)*uRoomTransmission);
     gl_FragColor = vec4(mix(rgb, vec3(1.0), 0.075 * band), outA);
 }

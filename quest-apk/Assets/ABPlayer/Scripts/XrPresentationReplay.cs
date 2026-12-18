@@ -75,10 +75,41 @@ namespace ABPlayer
         {
             var home = CatalogHomeView.Instance;
             float previous = home.State.Offset;
+#if ABPLAYER_PICO
+            if (player.IsPanoMode.Value)
+            {
+                Find<PanoModeController>().TryExitPanoMode();
+                yield return Until("exit-pano-before-" + expected, () => !player.IsPanoMode.Value &&
+                    !player.PanoSurfaceVisible && player.FlatVideoVisible, 15);
+            }
+#endif
             yield return Click(Find<TopBarPanelView>().TopBarBackButton, "back-before-" + expected);
             yield return Until("destroy-before-" + expected, () => string.IsNullOrEmpty(player.currentTrackedPlaySessionId) && !player.HasFrame);
             Require(Mathf.Abs(home.Offset-previous)<2, "list position after decoder shutdown");
+#if ABPLAYER_PICO
+            yield return Until("catalog-before-" + expected, () => home.Grid.isActiveAndEnabled &&
+                home.VisibleCards.Any(c => c.Media.Uri.Contains(expected)), 12);
+#endif
             var card = home.VisibleCards.First(c => c.Media.Uri.Contains(expected));
+#if ABPLAYER_PICO
+            if (expected == "pano")
+            {
+                var item = home.Repository.Find(card.Media);
+                Require(item?.Full == true, "missing VR180 fixture");
+                PlayerApp.GetVideoPlayerManager().PlayExternalLaunch(new ExternalLaunchRequest {
+                    DeliveryId = 151, Title = "Calibration VR180 SBS", VideoUrl = item.Hls
+                });
+                yield return Until("frame-pano", () => player.HasFrame && player.IsPanoMode.Value && player.PanoSurfaceVisible, 30);
+                yield break;
+            }
+            if (expected is "tb" or "ready")
+            {
+                var item = home.Repository.Find(card.Media);
+                Require(item?.Full == true, "missing " + expected + " fixture");
+                home.Play(card.Media, explicitCache: item, force3D: true);
+            }
+            else
+#endif
             yield return Click(card.OpenButton, "select-" + expected);
             yield return Until("frame-" + expected, () => player.HasFrame && player.currentTrackedContentId == card.Media.Key, 30);
         }
@@ -114,20 +145,51 @@ namespace ABPlayer
             yield return Measure("hidden-topbar-hover", () => bar.topbarCanvasGroup.alpha, 0, 1, .15f, AimAt(bar.TopBarBackButton));
             yield return Measure("hidden-topbar-leave", () => bar.topbarCanvasGroup.alpha, 1, 0, .15f, AimAway());
             yield return Measure("chrome-show", () => chrome.ChromeAlpha, 0, 1, .3f, BlankClick());
+            const float narrow = BrightnessController.BrightnessModeTopBarWidth;
+            float expanded = brightness.GetExpandedTopBarWidth();
+            IEnumerator CheckBar(bool adjusting, float width)
+            {
+                var shell = brightness.topBarBackGround;
+                // Measure stops at 99.5%. Compare the hit box after the last layout pass.
+                yield return Until("brightness-settled", () => Mathf.Approximately(shell.sizeDelta.x, width));
+                Require(brightness.brightnessMode == adjusting &&
+                    Mathf.Abs(brightness.topbarBoxCollider.size.x - width * shell.localScale.x) < .001f,
+                    adjusting ? "brightness ray extent" : "ordinary topbar ray extent");
+            }
             yield return Measure("brightness-narrow", () => brightness.topBarBackGround.sizeDelta.x,
-                brightness.GetExpandedTopBarWidth(), 500, .2f, Click(brightness.brightnessButton, "brightness-open"));
-            Require(Mathf.Abs(brightness.topbarBoxCollider.size.x - .8f) < .001f, "brightness ray extent");
+                expanded, narrow, .2f, Click(brightness.brightnessButton, "brightness-open"));
+            yield return CheckBar(true, narrow);
             yield return CheckRoomRelight(brightness);
             yield return Measure("brightness-expand", () => brightness.topBarBackGround.sizeDelta.x,
-                500, brightness.GetExpandedTopBarWidth(), .2f, Click(brightness.backButton, "brightness-back"));
-            Require(Mathf.Abs(brightness.topbarBoxCollider.size.x - 1.8f) < .001f, "ordinary topbar ray extent");
+                narrow, expanded, .2f, Click(brightness.backButton, "brightness-back"));
+            yield return CheckBar(false, expanded);
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+            yield return CheckPicoFeatherControl(Relighted.GetOVRPassthroughLayer());
+#endif
             var flat = placement.panel;
             var scale = flat.localScale;
             yield return NextClip(player, "pano");
             var pano = Find<PanoModeController>();
+#if ABPLAYER_PICO
+            // The external VR180 fixture opens on the sphere. Return to its flat
+            // preview first so the same entry button is actually exercised.
+            Require(pano.TryExitPanoMode(preferFlatPreview: true), "VR180 did not auto-enter");
+            yield return Until("pano-preview", () => !player.IsPanoMode.Value && FlatVisible(player) &&
+                pano.enterPanoModeButton.isActiveAndEnabled, 15);
+#endif
             yield return Click(pano.enterPanoModeButton, "pano-enter");
             yield return Until("pano-open", () => player.IsPanoMode.Value && pano.ControlsVisible &&
                 pano.panoModeParentUI.GetComponent<CanvasGroup>().alpha > .99f && player.PanoSurfaceVisible, 12);
+#if ABPLAYER_PICO
+            // An invisible graphic can still receive a ray click.
+            var eye = Camera.main;
+            foreach (var item in new Selectable[] { pano.playButton, pano.backButton, pano.videoProgressSlider })
+                Require(eye && item.isActiveAndEnabled && item.IsInteractable() &&
+                    (eye.cullingMask & (1 << item.gameObject.layer)) != 0 &&
+                    item.GetComponentsInChildren<Graphic>().Any(g => g.isActiveAndEnabled &&
+                        (eye.cullingMask & (1 << g.gameObject.layer)) != 0),
+                    "PICO panorama control outside eye pass: " + item.name);
+#endif
             Require(!pano.playButtonImage || pano.playButtonImage.sprite == pano.pause_fill, "pano play button icon should show pause while playing");
             yield return CaptureStep("pano-controls");
             yield return Click(pano.playButton, "pano-pause");
@@ -136,7 +198,7 @@ namespace ABPlayer
             yield return Until("pano-resumed", () => player.IsPlaying.Value && (!pano.playButtonImage || pano.playButtonImage.sprite == pano.pause_fill));
             pano.ExitPanoMode();
             yield return Until("flat-restored", () => !player.IsPanoMode.Value && flat.gameObject.activeInHierarchy &&
-                (Application.platform != RuntimePlatform.Android || player.FlatOverlayVisible), 12);
+                (Application.platform != RuntimePlatform.Android || FlatVisible(player)), 12);
             Require((flat.localScale - scale).sqrMagnitude < .0001f, "flat scale was lost after VR180");
         }
 
@@ -146,15 +208,25 @@ namespace ABPlayer
             bool immersive, bool active, string status)
         {
             if (string.IsNullOrEmpty(status) || status.StartsWith("fallback:exception", StringComparison.Ordinal)) return false;
+#if ABPLAYER_PICO
+            if (!immersive && editor) return !active;
+#else
             if (!immersive) return !active;
+#endif
             if (editor) return expected == RoomExpectation.Auto && !active && status == "fallback:editor";
 
             bool visibleMesh = permission && loadedRoom && active && status.StartsWith("active:", StringComparison.Ordinal);
+#if ABPLAYER_PICO
+            if (expected == RoomExpectation.Mesh) return visibleMesh;
+            if (expected == RoomExpectation.NoRoom) return permission && !loadedRoom && !active && status == "fallback:no_room";
+            return !permission && !loadedRoom && !active && status == "fallback:permission";
+#else
             bool noRoom = permission && !loadedRoom && !active && status == "fallback:NoRoomsFound";
             if (expected == RoomExpectation.Mesh) return visibleMesh;
             if (expected == RoomExpectation.NoRoom) return noRoom;
             if (permission && loadedRoom) return visibleMesh;
             return noRoom || (!permission && !active && (status == "fallback:permission_denied" || status == "fallback:NoScenePermission"));
+#endif
         }
 
         IEnumerator CheckRoomRelight(BrightnessController brightness)
@@ -180,8 +252,13 @@ namespace ABPlayer
                 {
                     string current = mesh.DiagnosticStatus;
                     Require(!current.StartsWith("fallback:exception", StringComparison.Ordinal), step + ": " + current);
+                    bool receivers = immersive;
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+                    receivers = true;
+                    if (!mesh.RoomLookupPending && mesh.DiagnosticStatus == "dormant") mesh.RequestWindowRoom();
+#endif
                     return Relighted.GetImmersiveRelightMode() == immersive && Mathf.Abs(Relighted.GetExternalIntensity() - slider) < .01f &&
-                        (immersive ? !mesh.RoomLookupPending && (mesh.HasActiveRoomMesh || current.StartsWith("fallback:", StringComparison.Ordinal))
+                        (receivers ? !mesh.RoomLookupPending && (mesh.HasActiveRoomMesh || current.StartsWith("fallback:", StringComparison.Ordinal))
                                    : !mesh.HasActiveRoomMesh);
                 }, 30);
                 yield return new WaitForSecondsRealtime(.9f);
@@ -191,12 +268,21 @@ namespace ABPlayer
                 float intensity = Relighted.GetExternalIntensity();
                 bool scenePermissionGranted = false;
                 bool loadedRoom = false;
-#if UNITY_ANDROID && !UNITY_EDITOR
+#if UNITY_ANDROID && !UNITY_EDITOR && !ABPLAYER_PICO
                 scenePermissionGranted = UnityEngine.Android.Permission.HasUserAuthorizedPermission(OVRPermissionsRequester.ScenePermission);
                 var mruk = Meta.XR.MRUtilityKit.MRUK.Instance;
                 loadedRoom = mruk && mruk.Rooms.Any(r => r);
+#elif ABPLAYER_PICO && DEVELOPMENT_BUILD && UNITY_ANDROID && !UNITY_EDITOR
+                scenePermissionGranted = expectedRoom != RoomExpectation.Auto;
+                loadedRoom = mesh.FixturePlaneCount == 3;
+                Require(!mesh.ScreenSpillActive && layer.UsesScreenMask && layer.HasLightSample &&
+                    !Relighted.HasActiveRoomRelightMesh && layer.Light.Triangles == 0 && layer.Light.Tops == 0,
+                    step + ": PICO global tint unexpectedly used spatial receivers");
 #endif
                 Record(step, new { immersive = mode, slider = intensity, colorScale = layer.colorScale.ToString("F3"),
+#if ABPLAYER_PICO
+                    screenSpill = mesh.ScreenSpillActive,
+#endif
                     lutWeight = room.CurrentLutWeight, usingLut = room.UsingDarkAlbedoLut, mruk3d = active, roomStatus = status,
                     roomExpectation = expectedRoom.ToString(), scenePermissionGranted, loadedRoom });
                 Require(mode == immersive && Mathf.Abs(intensity - slider) < .01f, step + ": relight controls");
@@ -225,6 +311,36 @@ namespace ABPlayer
                 brightness.brightnessSlider.value = savedBrightness;
             }
         }
+
+#if ABPLAYER_PICO && UNITY_ANDROID && !UNITY_EDITOR
+        IEnumerator CheckPicoFeatherControl(OVRPassthroughLayer layer)
+        {
+            var icon = GameObject.Find("ImmersiveToggle");
+            var toggle = icon ? icon.GetComponentInChildren<Toggle>(true) : null;
+            var sync = Relighted.GetSyncShaderVariable();
+            Require(toggle && toggle.isActiveAndEnabled && sync,"missing toolbar immersion toggle");
+            bool saved = toggle.isOn;
+            bool relight = Relighted.GetImmersiveRelightMode();
+            float expected = Relighted.GetSptialVideoGlowingMaterial().GetFloat("_SliderValue");
+            try
+            {
+                foreach (bool selected in new[] { true,false })
+                {
+                    toggle.isOn = selected;
+                    yield return Until("feather-focus",() => Mathf.Abs(sync.CurrentImmersive-(selected?1:0))<.008f, 8);
+                    yield return Frames(2);
+                    var focus = Shader.GetGlobalVector("_ABPFocus");
+                    Require(layer.MeanReady && layer.RoomGain==(Color)layer.colorScale && Mathf.Abs(focus.x-(selected?1:0))<.01f &&
+                        Mathf.Abs(focus.y-expected)<.002f && Relighted.GetImmersiveRelightMode()==relight &&
+                        Mathf.Abs(sync.CurrentRelightBlend-(relight?1:0))<.002f,
+                        "toolbar focus, native exposure and relight controls coupled");
+                    Record(selected ? "feather-focus-on" : "feather-focus-off", new { focus=focus.x,slider=focus.y,
+                        shade=layer.RoomMask.a,relight=sync.CurrentRelightBlend });
+                }
+            }
+            finally { if (toggle) toggle.isOn=saved; }
+        }
+#endif
 
         public void CheckGlassShaders()
         {
@@ -420,9 +536,15 @@ namespace ABPlayer
             long monoPosition = 0;
             foreach (var name in new[] { "mono", "tb" })
             {
+#if ABPLAYER_PICO
+                if (name == "mono") PlayerPrefs.SetInt(VideoPlayerManager.FlatPreferenceKey, 0);
+#endif
                 yield return NextClip(player, name);
+#if ABPLAYER_PICO
+                Require(player.StereoLayout == (name == "mono" ? 0 : 2), "wrong stereo layout " + name);
+#endif
                 yield return Until("source-format-" + name, () => Mathf.Abs(player.AspectRatio.Value - 16f/9f) < .025f &&
-                    (Application.platform != RuntimePlatform.Android || player.FlatOverlayVisible), 12);
+                    (Application.platform != RuntimePlatform.Android || FlatVisible(player)), 12);
                 yield return Until("clock-" + name, () => player.PositionMs > 450 && player.IsPlaying.Value, 10);
                 yield return CaptureStep("flat-" + name);
                 if (name == "mono")
@@ -431,11 +553,19 @@ namespace ABPlayer
                     monoPosition = player.PositionMs;
                 }
             }
+#if ABPLAYER_PICO && UNITY_ANDROID && DEVELOPMENT_BUILD
+            PlayerPrefs.SetInt(VideoPlayerManager.FlatPreferenceKey, 0);
+            yield return NextClip(player, "mono", -1);
+            yield return Until("direct-clip-resumed", () => player.FirstPresentedMs >= 0 && player.IsPlaying.Value, 13);
+            Require(Math.Abs(player.FirstPresentedMs-monoPosition)<1200, "first frame missed clip bookmark: " + player.FirstPresentedMs);
+            Record("direct-clip-resumed", new { beforeMs = monoPosition, player.FirstPresentedMs, player.PositionMs });
+#else
             yield return NextClip(player, "mono", -1);
             yield return Until("direct-clip-resumed", () => player.LastResumeOutcome == "rendered" &&
                 player.PositionMs >= monoPosition - 250 && player.IsPlaying.Value, 13);
             Require(player.PositionMs < monoPosition + 2800, "resume target drifted");
             Record("direct-clip-resumed", new { beforeMs = monoPosition, restoredMs = player.PositionMs, outcome = player.LastResumeOutcome });
+#endif
         }
     }
 }

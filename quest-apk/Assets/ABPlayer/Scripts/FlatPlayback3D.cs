@@ -6,7 +6,13 @@ namespace ABPlayer
 {
     public partial class VideoPlayerManager
     {
+#if ABPLAYER_PICO && DEVELOPMENT_BUILD
+        // Replay builds share the package identity with release builds. Keep the
+        // cold-start preference test separate from the viewer's saved choice.
+        internal const string FlatPreferenceKey = "abplayer.pico.replay.flat3d";
+#else
         internal const string FlatPreferenceKey = "abp.pref.3d_enabled";
+#endif
         public static bool Flat3DEnabled => PlayerPrefs.GetInt(FlatPreferenceKey, 0) == 1;
         [SerializeField, Min(0)] float flatRestoreDelay = .4f;
         [SerializeField, Min(0)] float decoderRestoreDelay = .15f;
