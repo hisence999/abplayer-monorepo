@@ -480,19 +480,7 @@ namespace ABPlayer
                     RenderCount++;
                     if (isCursorLayer || alwaysRedraw) CursorRenderCount++;
 #endif
-                    if (multisampledCapture)
-                    {
-                        var prevActive = RenderTexture.active;
-                        try
-                        {
-                            Graphics.Blit(multisampledCapture, texture);
-                        }
-                        finally
-                        {
-                            RenderTexture.active = prevActive;
-                        }
-                        multisampledCapture.DiscardContents(true, true);
-                    }
+                    if (multisampledCapture) multisampledCapture.ResolveAntiAliasedSurface(texture);
                     changes.Consume();
                     lastRenderFrame = Time.frameCount;
                 }
@@ -766,16 +754,13 @@ namespace ABPlayer
             helpers.transform.SetParent(transform, false);
             var descriptor = new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 24)
                 { sRGB = true, msaaSamples = requested };
-#if UNITY_ANDROID && !UNITY_EDITOR
-            // Keep both depth/stencil and MSAA attachments memoryless in Adreno GMEM so capture.Render()
-            // resolves in-tile instead of flushing 56MB raw MSAA samples to DRAM via bindMS=true.
-            descriptor.memoryless = RenderTextureMemoryless.Depth | RenderTextureMemoryless.MSAA;
-#endif
             int samples = SystemInfo.GetRenderTextureSupportedMSAASampleCount(descriptor);
             if (samples > 1)
             {
                 descriptor.msaaSamples = samples;
-                descriptor.bindMS = false;
+                // Quest 2 (Adreno 650) lost TMP text with v1.2.4's memoryless MSAA + Graphics.Blit path.
+                // Restore the non-memoryless resolve path that v1.2.2 verified on the same headset.
+                descriptor.bindMS = true;
                 multisampledCapture = new RenderTexture(descriptor)
                 {
                     name = name + " UI multisample",
