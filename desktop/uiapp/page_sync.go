@@ -7,10 +7,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// renderSyncPage unifies all Quest 3 device actions:
-// 1) PC <-> Quest connection beam + one-click zero-plaintext push (Bilibili + AVM + 3D)
-// 2) Payload cards (Bilibili DPAPI QR login, AVM origin/token, Spatial 3D origin)
-// 3) Quest APK GitHub Release updater & local APK installer (clean secondary section)
+// USB device selection drives both APK installation and pairing.
 func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 	a.mu.Lock()
 	a.invalidateChangedPairingLocked()
@@ -24,7 +21,7 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 	adbRepairStatus := a.adbRepairStatus
 	hasUnauthOrOffline := false
 	var devices []string
-	selected := "请选择 Quest"
+	selected := "请选择头显"
 	for _, d := range a.devices {
 		if d.IsWireless() {
 			continue
@@ -32,10 +29,10 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 		if d.State == "unauthorized" || d.State == "offline" {
 			hasUnauthOrOffline = true
 		}
-		if !d.OnlineQuest() {
+		if !d.OnlineHeadset() {
 			continue
 		}
-		label := d.Model + " · " + d.Serial
+		label := d.DisplayModel() + " · " + d.Serial
 		devices = append(devices, label)
 		if dev != nil && dev.Serial == d.Serial {
 			selected = label
@@ -74,13 +71,13 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 	questOn := dev != nil
 	pairedDone := done || wirelessReady
 	questShort := pairedModel
-	if questOn && strings.TrimSpace(dev.Model) != "" {
-		questShort = dev.Model
+	if questOn && strings.TrimSpace(dev.DisplayModel()) != "" {
+		questShort = dev.DisplayModel()
 	}
 
 	ui.Scroll(c.Key("sync-page-scroll")).Fill().Scrollbars(false).Children(func() {
 		ui.Column(c.Key("page-sync")).FillWidth().Gap(14).Padding(0, 0, 20, 0).Children(func() {
-			renderPageHeader(c, pal, "sync-head", "头显", "用数据线连接 Quest，安装应用并同步连接信息；配对后即可拔线无线看片", nil)
+			renderPageHeader(c, pal, "sync-head", "头显", "用数据线连接 Quest 或 PICO Space Pro，安装应用并同步后即可拔线看片", nil)
 
 			// Card 1: Headset Connection Card
 			surfaceCard(c.Key("sync-device-card"), pal, 12, 14, 18).FillWidth().Gap(10).Children(func() {
@@ -92,14 +89,17 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 					ui.Image(c, hsSVG).Size(48, 32)
 
 					ui.Column(c).Grow(1).Gap(2).Children(func() {
-						devTitle := "未检测到 Quest 头显"
-						devSub := "请通过数据线连接 Quest 头显并保持亮屏解锁"
+						devTitle := "未检测到头显"
+						devSub := "请通过数据线连接头显并保持亮屏解锁"
 						subCol := pal.StatusWarn
 						switch {
 						case questOn:
 							devTitle = questShort
 							devSub = fmt.Sprintf("已识别 · 已授权 USB 调试 · %s", dev.Serial)
 							subCol = pal.TextSecondary
+						case len(devices) > 0:
+							devTitle = "请选择头显"
+							devSub = "在下方选择安装与同步使用的 USB 设备"
 						case ws.live:
 							devTitle = pairedModel + " · 局域网无线连接"
 							if ws.active {
@@ -109,13 +109,13 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 							subCol = pal.TextSecondary
 						case wirelessReady:
 							devTitle = "已配对 · 局域网无线连接"
-							if pairedModel != "" && pairedModel != "Quest 头显" {
+							if pairedModel != "" && pairedModel != "头显" {
 								devTitle = pairedModel + " · 已配对 · 局域网无线连接"
 							}
 							devSub = "如需更新配置、重登 B 站或安装 APK，再插上数据线即可"
 							subCol = pal.TextSecondary
 						case !toolsChecked && !adbRepairBusy && adbRepairStatus == "":
-							devTitle = "正在检测 Quest 头显"
+							devTitle = "正在检测头显"
 							devSub = "正在检测 ADB 与头显连接…"
 							subCol = pal.TextMuted
 						case !adbAvailable || adbRepairBusy || adbRepairStatus != "":
@@ -127,7 +127,7 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 						case staging:
 							devSub = "请通过数据线连接头显，并在头显内允许 USB 调试"
 						case questLabel == "未授权":
-							devTitle = "Quest 头显待授权"
+							devTitle = "头显待授权"
 							devSub = "请在头显内允许 USB 调试（不要先点文件传输）"
 						}
 						ui.Text(c, devTitle).FontSize(14.5).FontWeight(600).TextColor(pal.TextPrimary).SingleLine()
@@ -191,7 +191,7 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 				a.renderHeadsetAuthHelpCard(c, pal, "sync-hs-auth-help", adbAuthBusy, adbAuthStatus)
 			}
 
-			// Card 2: Quest APK install / update
+			// Card 2: Headset APK install / update
 			a.renderApkSection(c, pal)
 
 			// Card 3: One-click sync action
@@ -227,6 +227,7 @@ func (a *App) renderSyncPage(c *ui.Context, pal Palette) {
 							{"avm", "重试电脑连接", ack.Results.Avm.Failed()},
 							{"spatial", "重试 PC 3D 转换", ack.Results.Spatial.Failed()},
 							{"bilibili", "重试 B 站", ack.Results.Bilibili.Failed()},
+							{"external", "重试第三方源", ack.Results.ExternalFailed()},
 						} {
 							if item.failed && pillButton(c, "retry-"+item.id, pal, iconRefresh, item.label, false, apkBusy || busy) {
 								a.retryPairing(item.id)

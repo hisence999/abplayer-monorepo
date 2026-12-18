@@ -27,9 +27,9 @@ namespace ABPlayer
         bool InPcRecent => InPcFolders && State.Tab == AvmFolderBrowser.Recent;
         bool UsesAvm => Source == "local" || Source == AvmFolderBrowser.Tab;
         public bool HasPopupOpen => popover != null;
-        public int ActiveColumns => IsAvmGrid ? 4 : Style.columns;
-        public float ActiveGutter => IsAvmGrid ? 30f : Style.gutter;
-        public float ActiveCoverAspect => IsAvmGrid ? 1.488f : Style.coverAspect;
+        public int ActiveColumns => IsExternalPortraitGrid ? 5 : IsAvmGrid ? 4 : Style.columns;
+        public float ActiveGutter => IsExternalPortraitGrid ? 24f : IsAvmGrid ? 30f : Style.gutter;
+        public float ActiveCoverAspect => IsExternalPortraitGrid ? 0.72f : IsAvmGrid ? 1.488f : Style.coverAspect;
         public float ActiveCellWidth => (Style.panel.x - 2*(Style.gridInset+Style.cellInset) - (ActiveColumns-1)*ActiveGutter) / ActiveColumns;
         public float ActiveCoverHeight => ActiveCellWidth / ActiveCoverAspect;
         public float FramePadding => Mathf.Max(18,Style.halo+6);
@@ -44,7 +44,7 @@ namespace ABPlayer
         public CatalogDetailDrawer Drawer { get; private set; }
         public static CatalogHomeView Instance { get; private set; }
         readonly Dictionary<string,CatalogBrowseState> states = new();
-        readonly Dictionary<string,string> tabs = new() { {"bilibili","recommend"},{"local","movies"},{AvmFolderBrowser.Tab,AvmFolderBrowser.Tab} };
+        readonly Dictionary<string,string> tabs = new() { {"bilibili","recommend"},{"local","movies"},{AvmFolderBrowser.Tab,AvmFolderBrowser.Tab},{ExternalSourceRules.SourceId,ExternalSourceRules.SourceId} };
         readonly Material[] frames=new Material[4];
         readonly Material[] avmFrames=new Material[4];
         readonly Material[] taskFrames=new Material[4];
@@ -58,7 +58,7 @@ namespace ABPlayer
         TMP_Text info, toast;
         Button retryButton, serviceRetry;
         bool avmWasOffline;
-        float toastUntil, nextAppendRetryAt;
+        float toastUntil;
         int autoChainCount;
         int lastBiliAuthVersion = -1;
         bool lastBiliLoggedIn;
@@ -89,6 +89,8 @@ namespace ABPlayer
             if(Source=="local" && !Repository.Capabilities.CanShowAvmLibrary)
                 Source=Repository.Capabilities.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
             else if(Source==AvmFolderBrowser.Tab && !Repository.Capabilities.CanBrowsePcFolders)
+                Source="bilibili";
+            else if(Source==ExternalSourceRules.SourceId && !Network.ExternalSources.HasAnyEndpoint)
                 Source="bilibili";
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
             if (!string.IsNullOrEmpty(XrReplay.FixtureOrigin) || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ABPLAYER_PREVIEW_ORIGIN"))) Source="bilibili";
@@ -131,6 +133,7 @@ namespace ABPlayer
             lastBiliLoggedIn = Repository.Bilibili.LoggedIn;
             lastBiliMid = Repository.Bilibili.Mid;
             Network.ServiceConnectionsChanged+=OnServiceConnectionsChanged;
+            Network.ExternalSources.Changed+=OnExternalSourcesChanged;
             Repository.Changed+=JobsChanged;
             Repository.CapabilitiesChanged+=OnCapabilitiesChanged;
             Repository.Bilibili.AuthChanged+=OnBilibiliAuthChanged;
@@ -143,8 +146,9 @@ namespace ABPlayer
             CloseSearchSuggestions();
             ClosePhoto(false);
             DisposePhotoResources();
+            CleanupExternalPopupState();
             viewSubscription?.Dispose();
-            if(Network){Network.ServiceConnectionsChanged-=OnServiceConnectionsChanged; Repository.Changed-=JobsChanged; Repository.CapabilitiesChanged-=OnCapabilitiesChanged; Repository.Bilibili.AuthChanged-=OnBilibiliAuthChanged;}
+            if(Network){Network.ServiceConnectionsChanged-=OnServiceConnectionsChanged; Network.ExternalSources.Changed-=OnExternalSourcesChanged; Repository.Changed-=JobsChanged; Repository.CapabilitiesChanged-=OnCapabilitiesChanged; Repository.Bilibili.AuthChanged-=OnBilibiliAuthChanged;}
             foreach(var m in frames) if(m) Destroy(m);
             foreach(var m in avmFrames) if(m) Destroy(m);
             foreach(var m in taskFrames) if(m) Destroy(m);
@@ -195,6 +199,7 @@ namespace ABPlayer
             visible=next;
             if(visible)
             {
+                Network?.ExternalSources?.RefreshLocalProviders(notify: true);
                 if(header.childCount==0 || rebuildOnReturn) Show();
                 else if(InTasks) RefreshTasks();
                 else
@@ -224,6 +229,7 @@ namespace ABPlayer
             if(route=="local" && !caps.CanShowAvmLibrary)
                 route=caps.CanBrowsePcFolders ? AvmFolderBrowser.Tab : "bilibili";
             if(route==AvmFolderBrowser.Tab && !caps.CanBrowsePcFolders) route="bilibili";
+            if(route==ExternalSourceRules.SourceId && !Network.ExternalSources.HasAnyEndpoint) route="bilibili";
             InTasks=route=="tasks";
             if(!InTasks)
             {
@@ -243,7 +249,7 @@ namespace ABPlayer
         }
         public void SelectTab(string tab)
         {
-            if (InPcFolders) return;
+            if (InPcFolders || InExternalSource) return;
             pendingAutoStartShortRandom = false;
             var caps = Repository.Capabilities;
             if (!caps.CanShowTasks && ((Source == "bilibili" && tab == "cache") || (Source == "local" && tab == "converted")))
@@ -407,8 +413,8 @@ namespace ABPlayer
             layout.padding=new RectOffset(Style.cellInset,Style.cellInset,15,20);
             var fitter=content.gameObject.AddComponent<ContentSizeFitter>(); fitter.verticalFit=ContentSizeFitter.FitMode.PreferredSize;
             Grid.content=content; Grid.viewport=area; cells=new Cells(this); Grid.prefabSource=cells; Grid.dataSource=cells;
-            Grid.m_OnValueChanged.AddListener(p=>{ if(visible && !InTasks && p.y<.14f && State.Next!="" && !State.Loading && Time.unscaledTime>=nextAppendRetryAt) { autoChainCount=0; Fetch(true); } });
-            Grid.onScrollPastEnd=()=>{ if(visible && !InTasks && State.Next!="" && !State.Loading && Time.unscaledTime>=nextAppendRetryAt) { autoChainCount=0; Fetch(true); } };
+            Grid.m_OnValueChanged.AddListener(p=>{ if(p.y<.14f) RequestMoreFromGrid(); });
+            Grid.onScrollPastEnd=RequestMoreFromGrid;
             HoverHalo = CardHoverHaloOverlay.Create(() =>
                 visible && !InTasks && !IsPhotoOpen && !HasPopupOpen && !suggestBar && (Drawer == null || !Drawer.IsOpen));
         }
@@ -490,7 +496,7 @@ namespace ABPlayer
             CloseSearchSuggestions();
             ClosePhoto(false);
             ClosePopup(); Clear(header);
-            bool twoRowHeader = !InTasks && (UsesAvm || (Source == "bilibili" && State.Tab == "short"));
+            bool twoRowHeader = !InTasks && (UsesAvm || InExternalSource || (Source == "bilibili" && State.Tab == "short"));
             Presentation.SetHeaderHeight(twoRowHeader ? Style.localHeader : Style.onlineHeader);
             Stretch(body);
             Box((RectTransform)Grid.transform,Style.gridInset,12,Style.panel.x-2*Style.gridInset,Style.panel.y-24);
@@ -597,14 +603,22 @@ namespace ABPlayer
             }
             Reload();
         }
+        void RequestMoreFromGrid()
+        {
+            if (!visible || InTasks || State.Loading || string.IsNullOrEmpty(State.Next) ||
+                Time.unscaledTime < State.NextAppendRetryAt) return;
+            autoChainCount = 0;
+            Fetch(true);
+        }
+
         internal void RequestMoreShorts(CatalogBrowseState state)
         {
             if (!InTasks && Source == "bilibili" && state == State && state.Tab == "short" &&
-                !state.Loading && !string.IsNullOrEmpty(state.Next) && Time.unscaledTime >= nextAppendRetryAt)
+                !state.Loading && !string.IsNullOrEmpty(state.Next) && Time.unscaledTime >= state.NextAppendRetryAt)
                 Fetch(true);
         }
 
-        void Fetch(bool append)
+        void Fetch(bool append, int skippedPages = 0)
         {
             var state=State; if(state.Loading) return;
             if(!append) autoChainCount=0;
@@ -616,6 +630,7 @@ namespace ABPlayer
                 CatalogPage page=null;
                 string category=state.Tab;
                 if(source=="local" || source == AvmFolderBrowser.Tab) yield return Repository.Avm.Browse(state,cursor,p=>page=p);
+                else if(source == ExternalSourceRules.SourceId) yield return BrowseExternal(state,cursor,p=>page=p);
                 else yield return Repository.Bilibili.Browse(state,cursor,p=>page=p);
                 if(state.Version!=version) yield break;
                 if(page==null) page=new CatalogPage { Message="加载失败，点此重试" };
@@ -626,7 +641,9 @@ namespace ABPlayer
                     if (state == State && category == "short") pendingAutoStartShortRandom = false;
                     // Preserve already-loaded items and pagination cursor on transient page 2+ errors.
                     state.Loaded=true;
-                    nextAppendRetryAt=Time.unscaledTime+2.5f;
+                    state.NextAppendRetryAt=Time.unscaledTime+2.5f;
+                    if (source == ExternalSourceRules.SourceId)
+                        PlayerApp.GetVideoPlayerManager()?.OnExternalPageAppended(state, 0);
                     if(visible && !InTasks && state==State)
                     {
                         DrawGrid(false);
@@ -638,7 +655,25 @@ namespace ABPlayer
                 if(!append) state.Items.Clear();
                 var keys=new HashSet<string>(state.Items.Select(m=>m.CanonicalKey));
                 int added=0; foreach(var item in page.Items) if(keys.Add(item.CanonicalKey)){state.Items.Add(item); added++;}
-                state.Next=(append && added==0 && page.Items.Count>0) ? "" : page.Next;
+                bool externalAppend = append && source == ExternalSourceRules.SourceId;
+                state.Next=(!externalAppend && append && added==0 && page.Items.Count>0) ? "" : page.Next;
+                if (externalAppend)
+                {
+                    // A filtered or overlapping page need not be the end. Bound automatic retries
+                    // and keep the cursor for the next gesture if the provider makes no progress.
+                    if (added == 0 && !string.IsNullOrEmpty(state.Next))
+                    {
+                        if (state.Next != cursor && skippedPages < 2 && InExternalSource && state == State)
+                        {
+                            Fetch(true, skippedPages + 1);
+                            yield break;
+                        }
+                        state.NextAppendRetryAt = Time.unscaledTime + 2.5f;
+                        if (visible && InExternalSource && state == State)
+                            Feedback("暂未找到新视频，请稍后重试");
+                    }
+                    PlayerApp.GetVideoPlayerManager()?.OnExternalPageAppended(state, added);
+                }
                 if (append && source == "bilibili" && category == "short")
                     PlayerApp.GetVideoPlayerManager()?.OnShortPageAppended(state, added);
                 if(visible && !InTasks && state==State)
@@ -661,7 +696,13 @@ namespace ABPlayer
                         Clear(header);
                         BuildToolbar();
                     }
-                    DrawGrid(InPcFolders && state.Offset > 0);
+                    bool extLayoutChanged = false;
+                    if (source == ExternalSourceRules.SourceId && !append && layout && layout.constraintCount != ActiveColumns)
+                    {
+                        ConfigureBrowserCells();
+                        extLayoutChanged = true;
+                    }
+                    DrawGrid((InPcFolders && state.Offset > 0) || extLayoutChanged);
                     if(failed && (state.Items.Count>0 || page.Message!=CatalogTransport.Error(-1)))
                         Feedback(page.Message);
                     if(pendingAutoStartShortRandom && source=="bilibili" && category=="short")
@@ -675,7 +716,8 @@ namespace ABPlayer
                             pendingAutoStartShortRandom = false;
                     }
                     // Prevent client-side filter pagination deadlock when fewer than one viewport of matches fit page 1.
-                    if(!failed && !string.IsNullOrEmpty(state.Next) && state.Items.Count<ActiveColumns*2 && autoChainCount<3)
+                    if(!failed && !string.IsNullOrEmpty(state.Next) && state.Items.Count<ActiveColumns*2 && autoChainCount<3 &&
+                        Time.unscaledTime >= state.NextAppendRetryAt)
                     {
                         autoChainCount++;
                         Fetch(true);
@@ -859,6 +901,7 @@ namespace ABPlayer
                 Play(media, part: media.FileId);
                 return;
             }
+            if(media.Source==ExternalSourceRules.SourceId){OpenExternalMedia(media); return;}
             if(media.Source=="local" && media.MovieId>0){Drawer.Open(media); return;}
             Play(media);
         }
@@ -953,6 +996,12 @@ namespace ABPlayer
                 Reload();
                 return true;
             }
+            if (visible && InExternalSource && !string.IsNullOrEmpty(State.Search))
+            {
+                State.Search = "";
+                Reload();
+                return true;
+            }
             if (visible && InUploaderSpace)
             {
                 ExitUploaderSpace();
@@ -967,6 +1016,7 @@ namespace ABPlayer
         }
         public void ClosePopup()
         {
+            CleanupExternalPopupState();
             popoverFade.Stop(this);
             if(popoverBackdrop){ popoverBackdrop.gameObject.SetActive(false); Destroy(popoverBackdrop.gameObject); popoverBackdrop=null; }
             if(!popover)return;

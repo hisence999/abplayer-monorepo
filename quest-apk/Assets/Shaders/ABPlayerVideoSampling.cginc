@@ -23,6 +23,14 @@ ABPlayerVideoVaryings ABPlayerVideoVert(ABPlayerVideoVertex v) {
     return o;
 }
 
+// A fixed screen and its underlay aperture must agree at the silhouette.
+// Keep the one-pixel ramp inside the quad so it cannot expose the layer
+// outside the image. Use screen UVs before stereo packing or depth warp.
+float ABPlayerFixedScreenCoverage(float2 uv) {
+    float2 pixels = min(uv, 1.0 - uv) / max(fwidth(uv), 1e-6);
+    return saturate(min(pixels.x, pixels.y));
+}
+
 float4 _MainTex_TexelSize;
 float2 ABPlayerVideoEyeUV(float2 uv, float eye, float layout) {
     float2 inset = min(0.25, abs(_MainTex_TexelSize.xy) * 0.5);

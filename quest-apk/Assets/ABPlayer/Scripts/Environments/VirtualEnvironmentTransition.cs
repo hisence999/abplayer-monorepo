@@ -1,7 +1,6 @@
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
-
 namespace ABPlayer
 {
     /// <summary>
@@ -28,6 +27,78 @@ namespace ABPlayer
         int capturedFaces;
         bool captureFailed;
         float elapsed, duration;
+        float releaseAfter;
+        bool loadingCapture;
+        float firstFaceAt;
+        readonly HashSet<string> drawn = new();
+        readonly List<MeshRenderer> deferred = new();
+        string staging;
+
+        // Spread first draws across frames while the outgoing view still
+        // covers the destination. Sectors sharing one material draw together.
+        internal void StageMaterials(GameObject root)
+        {
+            if (!Destination || staging != null || drawn.Contains(Destination.id)) return;
+            staging = Destination.id;
+            root.GetComponentsInChildren(false, deferred);
+            for (int i = deferred.Count - 1; i >= 0; --i)
+            {
+                var r = deferred[i];
+                if (!r.enabled || r.forceRenderingOff) deferred.RemoveAt(i);
+                else r.forceRenderingOff = true;
+            }
+            DrawNextMaterial();
+        }
+
+        bool DrawNextMaterial()
+        {
+            if (staging == null) return false;
+            Material next = null;
+            bool selected = false;
+            for (int i = deferred.Count - 1; i >= 0; --i)
+            {
+                var r = deferred[i];
+                if (r)
+                {
+                    if (!selected) { next = r.sharedMaterial; selected = true; }
+                    if (r.sharedMaterial != next) continue;
+                    r.forceRenderingOff = false;
+                }
+                deferred.RemoveAt(i);
+            }
+            if (selected) return true;
+            drawn.Add(staging);
+            staging = null;
+            return false;
+        }
+
+        void CancelStaging()
+        {
+            foreach (var r in deferred)
+                if (r) r.forceRenderingOff = false;
+            deferred.Clear();
+            staging = null;
+        }
+
+        // A cold resource can take much longer than a six-frame capture. Do
+        // not reveal from a stale viewpoint after a delay or a large head move.
+        internal static bool StaleCapture(float age, Vector3 movement) =>
+            age > .25f || movement.sqrMagnitude > .10f * .10f;
+
+        // Allocate on hover and reuse the storage, never the contents. A tour
+        // through the picker should not allocate a new six-face target per click.
+        public void WarmStorage()
+        {
+            if (!domeRenderer || IsTransitioning || capturedFaces != 0) return;
+            if (!EnsureSnapshot()) DiscardSource();
+            releaseAfter = Time.unscaledTime + 6f;
+        }
+
+        void Update()
+        {
+            if (snapshot && !IsTransitioning && capturedFaces == 0 && Time.unscaledTime >= releaseAfter)
+                DiscardSource();
+        }
 
         public VirtualEnvironmentDescriptor Destination { get; private set; }
         public bool IsTransitioning => Destination != null;
@@ -59,14 +130,10 @@ namespace ABPlayer
             domeRenderer.enabled = false;
         }
 
-        // Do not hide or freeze the source while a resource is loading.
-        // Keep one origin for all six faces, even when the viewer moves.
-        public bool PrepareSource(VirtualEnvironmentGlassCapture glass, Vector3 eye)
+        bool EnsureSnapshot()
         {
-            if (capturedFaces == 6 || captureFailed || !domeRenderer) return true;
             if (!snapshot)
             {
-                captureOrigin = eye;
                 snapshot = new RenderTexture(CubeSize, CubeSize, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
                 {
                     name = "ABPlayer outgoing environment",
@@ -75,7 +142,28 @@ namespace ABPlayer
                     filterMode = FilterMode.Bilinear,
                     hideFlags = HideFlags.DontSave
                 };
-                captureFailed = !snapshot.Create();
+            }
+            return snapshot.IsCreated() || snapshot.Create();
+        }
+
+        // Do not hide or freeze the source while a resource is loading.
+        // Keep one origin for all six faces, even when the viewer moves.
+        public bool PrepareSource(VirtualEnvironmentGlassCapture glass, Vector3 eye, bool loading = false)
+        {
+            // An Android surface loss invalidates even a complete snapshot.
+            if (capturedFaces > 0 && (!snapshot || !snapshot.IsCreated())) capturedFaces = 0;
+            if (loadingCapture && !loading)
+            {
+                loadingCapture = false;
+                if (StaleCapture(Time.unscaledTime - firstFaceAt, eye - captureOrigin)) capturedFaces = 0;
+            }
+            if (capturedFaces == 6 || captureFailed || !domeRenderer) return true;
+            if (capturedFaces == 0)
+            {
+                loadingCapture = loading;
+                firstFaceAt = Time.unscaledTime;
+                captureOrigin = eye;
+                captureFailed = !EnsureSnapshot();
             }
             if (!captureFailed && glass && glass.CaptureFace(snapshot, captureOrigin, capturedFaces))
                 capturedFaces++;
@@ -87,6 +175,7 @@ namespace ABPlayer
 
         public void DiscardSource()
         {
+            loadingCapture = false;
             capturedFaces = 0;
             captureFailed = false;
             if (domeMaterial) domeMaterial.SetTexture(SourceId, null);
@@ -152,6 +241,12 @@ namespace ABPlayer
 
         public bool Advance(bool superseded)
         {
+            if (superseded) CancelStaging();
+            else if (DrawNextMaterial())
+            {
+                UpdateDome();
+                return false;
+            }
             // Finish the existing motion faster on retarget. Never restart at zero
             // over a partially revealed world. Only the latest request will follow.
             float dt = Mathf.Min(Time.unscaledDeltaTime, 0.05f);
@@ -178,9 +273,18 @@ namespace ABPlayer
 
         public void Stop()
         {
+            CancelStaging();
+            bool reuse = Destination && !Destination.isPassthrough && snapshot && capturedFaces == 6;
             Destination = null;
             NeedsPassthrough = false;
             if (domeRenderer) domeRenderer.enabled = false;
+            if (reuse)
+            {
+                capturedFaces = 0;
+                domeMaterial.SetTexture(SourceId, null);
+                releaseAfter = Time.unscaledTime + 6f;
+                return;
+            }
             DiscardSource();
         }
 
@@ -236,6 +340,7 @@ namespace ABPlayer
 
         void OnDestroy()
         {
+            CancelStaging();
             DiscardSource();
             if (domeMaterial)
             {

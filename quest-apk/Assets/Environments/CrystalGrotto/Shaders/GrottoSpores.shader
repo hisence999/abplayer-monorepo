@@ -54,7 +54,7 @@ Shader "Crystal Grotto/Spores"
                 viewPos.xy += v.uv.xy * shown;
                 o.pos = mul(UNITY_MATRIX_P, float4(viewPos, 1));
                 half blink = 0.65h + 0.35h * sin(t * (1.3 + phase * 4.0) + phase * 90.0);
-                o.color = GrottoTint(v.color.rgb * _Color.rgb) * (_Brightness * fade * blink * GrottoGlowLevel(phase, world) * (size * size / (shown * shown)));
+                o.color = GrottoTint(v.color.rgb * _Color.rgb, world) * (_Brightness * fade * blink * GrottoGlowLevel(phase, GrottoWave(world)) * (size * size / (shown * shown)));
                 o.corner = v.uv.xy;
                 return o;
             }

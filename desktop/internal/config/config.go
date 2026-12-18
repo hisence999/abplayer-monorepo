@@ -49,6 +49,30 @@ func portFromEnv(key string, fallback int) int {
 	return fallback
 }
 
+type ExternalSourceConfig struct {
+	Name     string `json:"name,omitempty"`
+	Origin   string `json:"origin,omitempty"`
+	Dialect  string `json:"dialect,omitempty"`
+	AuthMode string `json:"auth_mode,omitempty"` // none | password | bearer
+}
+
+func NormalizeExternalAuthMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "password", "bearer", "none":
+		return strings.ToLower(strings.TrimSpace(mode))
+	default:
+		return "password"
+	}
+}
+
+func NormalizeExternalDialect(dialect string) string {
+	d := strings.ToLower(strings.TrimSpace(dialect))
+	if d == "" {
+		return "tvcore-1"
+	}
+	return d
+}
+
 // PairedReceipt records strictly non-sensitive metadata from the last verified
 // Quest pairing so the desktop UI preserves wireless-ready state across restarts.
 // Credentials (Bilibili cookies, AVM tokens) are NEVER stored here.
@@ -96,8 +120,10 @@ type Settings struct {
 	PhotoModel         string `json:"photo_model,omitempty"`
 	PreferredLAN       string `json:"preferred_lan,omitempty"`
 	PushBilibili       bool   `json:"push_bilibili"`
-	PushAvm            bool   `json:"push_avm"`
-	PushSpatial        bool   `json:"push_spatial"`
+	PushAvm            bool                 `json:"push_avm"`
+	PushSpatial        bool                 `json:"push_spatial"`
+	PushExternal       bool                 `json:"push_external,omitempty"`
+	ExternalSource     ExternalSourceConfig `json:"external_source,omitempty"`
 	AdbPath            string `json:"adb_path,omitempty"`
 	LastLocalAPK       string `json:"last_local_apk,omitempty"`
 	LastUpdateCheck    int64  `json:"last_update_check,omitempty"`
@@ -325,6 +351,15 @@ func LoadDesktop(bundled bool) (Settings, error) {
 	s.PushBilibili = disk.PushBilibili
 	s.PushAvm = disk.PushAvm
 	s.PushSpatial = disk.PushSpatial
+	s.PushExternal = disk.PushExternal
+	ext := disk.ExternalSource
+	ext.Name = strings.TrimSpace(ext.Name)
+	ext.Origin = strings.TrimRight(strings.TrimSpace(ext.Origin), "/")
+	if ext.Origin != "" || ext.Name != "" || ext.Dialect != "" || ext.AuthMode != "" {
+		ext.Dialect = NormalizeExternalDialect(ext.Dialect)
+		ext.AuthMode = NormalizeExternalAuthMode(ext.AuthMode)
+		s.ExternalSource = ext
+	}
 	s.AdbPath = strings.TrimSpace(disk.AdbPath)
 	s.LastLocalAPK = strings.TrimSpace(disk.LastLocalAPK)
 	if disk.LastUpdateCheck > 0 {

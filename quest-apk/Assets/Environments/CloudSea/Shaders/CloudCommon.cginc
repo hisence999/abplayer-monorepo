@@ -1,6 +1,7 @@
 #ifndef CLOUD_SEA_COMMON_INCLUDED
 #define CLOUD_SEA_COMMON_INCLUDED
 #include "UnityCG.cginc"
+#include "../../EnvironmentFilmLight.cginc"
 
 // Globals published by CloudSky.
 float _CloudTime;
@@ -85,7 +86,7 @@ half3 CloudFilmAverage()
 // to distance so compact floating screens never project a narrow vertical seam onto far clouds.
 half3 CloudFilmLight(float3 p, float3 n, float reach, float lod)
 {
-    if (_CloudScreenCenter.w < 0.5) return 0;
+    if (_CloudScreenCenter.w < 0.5 || (ABPFilmActive() && _ABPFilmFront.w == 0)) return 0;
     float3 right = _CloudScreenRight.xyz, up = _CloudScreenUp.xyz, c = _CloudScreenCenter.xyz;
     float rLen = max(length(right), 0.1);
     float uLen = max(length(up), 0.1);
@@ -97,9 +98,20 @@ half3 CloudFilmLight(float3 p, float3 n, float reach, float lod)
     float qDist = length(q);
     float spread = max(qDist * 0.65, 1.5);
     float2 local = clamp(float2(dot(q, rDir), dot(q, uDir)) / float2(max(rLen, spread), max(uLen, spread)), -1, 1);
-    float effectiveLod = max(lod, _CloudScreenParams.y - 1.5);
-    half3 localCol = tex2Dlod(_CloudScreenTex, float4(local * 0.5 + 0.5, 0, effectiveLod)).rgb * _CloudScreenParams.x;
-    half3 col = lerp(localCol, CloudFilmAverage(), saturate(qDist / max(reach * 0.85, 1.0)) * 0.72);
+    half3 col;
+    UNITY_BRANCH if (ABPFilmActive())
+    {
+        // Distance attenuation is already applied below, so widen the colour
+        // footprint here without multiplying the falloff a second time.
+        float lodFilm = 1.5 + 1.5*saturate(qDist/max(reach,1.0));
+        col = ABPFilmSample(local*float2(_ABPFilmRight.w,1),lodFilm)*(.32h*_CloudScreenParams.x);
+    }
+    else
+    {
+        float effectiveLod = max(lod, _CloudScreenParams.y - 1.5);
+        half3 localCol = tex2Dlod(_CloudScreenTex, float4(local * 0.5 + 0.5, 0, effectiveLod)).rgb * _CloudScreenParams.x;
+        col = lerp(localCol, CloudFilmAverage(), saturate(qDist / max(reach * 0.85, 1.0)) * 0.72);
+    }
     // Distance to the nearest point of the frame, so the light spreads under its whole width.
     float2 frameLocal = clamp(float2(dot(q, rDir) / rLen, dot(q, uDir) / uLen), -1, 1);
     float3 toFrame = c + right * frameLocal.x + up * frameLocal.y - p;
@@ -114,7 +126,8 @@ half3 CloudFilmLight(float3 p, float3 n, float reach, float lod)
 // The screen treated as one area light at its centre.
 half3 CloudFilmIrradiance(float3 p, float3 n)
 {
-    if (_CloudScreenCenter.w < 0.5) return 0;
+    if (_CloudScreenCenter.w < 0.5 || (ABPFilmActive() && _ABPFilmFront.w == 0)) return 0;
+    if (ABPFilmActive()) return ABPFilmDiffuse(p,n) * _CloudScreenParams.x;
     float3 toScreen = _CloudScreenCenter.xyz - p;
     float d2 = dot(toScreen, toScreen);
     float3 l = toScreen * rsqrt(d2);

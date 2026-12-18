@@ -49,9 +49,9 @@ def make_media(root, run=None, preset=None, cover_pattern="lines"):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise SystemExit("ffmpeg is required to generate the moving stereo test clips")
-    formats = [("a", "red", "blue"), ("b", "green", "yellow"), ("tb", "red", "blue")]
+    formats = [("a", "red", "blue"), ("b", "green", "yellow"), ("tb", "red", "blue"), ("mono", "red", "blue")]
     if run:
-        formats.extend([("mono", "red", "blue"), ("pano", "red", "blue")])
+        formats.append(("pano", "red", "blue"))
     for letter, left, right in formats:
         size = "1920:540" if run and letter == "b" else "3840:1080"
         marker = (f"drawbox=x={int(run[:6], 16) % 145}:y=8:w=10:h=18:color=0x{run[6:12]}:t=fill," if run else "")
@@ -251,6 +251,10 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if self.path == "/api/v1/play":
+                clip = json.loads(body)["id"]
+                counts["externalPlay:" + clip] += 1
+                return self.json(dict(streamUrl="/media/a.mp4?clip=" + clip, streamType="mp4", durationSec=28))
             if self.path.startswith("/x/"):
                 if len(self.headers.get_all("Cookie") or []) > 1:
                     counts["bili_dup_cookie"] += 1
@@ -449,6 +453,23 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                 if parsed.path == "/api/health":
                     return self.json(dict(ok=True, library_id=library_id))
             query = parse_qs(parsed.query)
+            if parsed.path == "/api/v1/modes":
+                return self.json({"modes": [dict(id="clips", name="Clips", isVertical=True)]})
+            if parsed.path == "/api/v1/auth/status":
+                return self.json({"modes": {}})
+            if parsed.path == "/api/v1/modes/clips/channels":
+                return self.json({"channels": [dict(id="latest", title="Latest", kind="grid")]})
+            if parsed.path == "/api/v1/modes/clips/feed":
+                cursor = query.get("cursor", [""])[0]
+                counts["externalPage:" + cursor] += 1
+                if cursor == "retry" and counts["externalPage:retry"] == 1:
+                    return self.send_error(503)
+                start, stop, after = {"": (0, 20, "overlap"), "overlap": (18, 20, "more"),
+                                      "more": (19, 26, "retry"), "retry": (26, 32, "tail"),
+                                      "tail": (32, 38, "")}[cursor]
+                cards = [dict(id=str(i), title=f"Clip {i}", author="Fixture", avatar="/media/a.jpg",
+                              cover="/api/cover/17") for i in range(start, stop)]
+                return self.json(dict(items=cards, hasMore=bool(after), nextCursor=after))
             if re.match(r"/api/(movies|cover)/107374182[56]\b", parsed.path):
                 counts["pcFolderLeak"] += 1
                 return self.send_error(404)
@@ -830,6 +851,7 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                     "timelength": dur * 1000,
                     "support_formats": [
                         {"quality": 120, "new_description": "4K 超清"},
+                        {"quality": 127, "new_description": "8K 超高清"},
                         {"quality": 116, "new_description": "1080P60 高帧率"},
                         {"quality": 80, "new_description": "1080P 高清"},
                         {"quality": 64, "new_description": "720P 高清"},
@@ -840,12 +862,17 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                             {"id": 126, "width": 3840, "height": 2160, "frameRate": "30", "bandwidth": 22000000, "codecid": 12, "codecs": "dvh1.05.06", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/126.mp4"},
                             {"id": 125, "width": 3840, "height": 2160, "frameRate": "30", "bandwidth": 20000000, "codecid": 12, "codecs": "hev1.2.4.L153.B0", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/125.mp4"},
                             {"id": 120, "width": 3840, "height": 2160, "frameRate": "30", "bandwidth": 16000000, "codecid": 12, "codecs": "hev1.1.6.L150.90", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/120.mp4"},
+                            {"id": 127, "width": 7680, "height": 4320, "codecid": 12, "codecs": "dvh1.05.06", "baseUrl": f"{origin}/bili-media/{name}/invalid-8k.mp4"},
                             {"id": 116, "width": 1920, "height": 1080, "frameRate": "60000/1001", "bandwidth": 9000000, "codecid": 7, "codecs": "avc1.64002a", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/116.mp4"},
                             {"id": 80, "width": 1920, "height": 1080, "frameRate": "30", "bandwidth": 5000000, "codecid": 7, "codecs": "avc1.640028", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/80.mp4"},
                             {"id": 64, "width": 1280, "height": 720, "frameRate": "30", "bandwidth": 2500000, "codecid": 7, "codecs": "avc1.64001f", "mimeType": "video/mp4", "baseUrl": f"{origin}/bili-media/{name}/64.mp4"},
                         ],
                         "audio": [
-                            {"id": 30280, "bandwidth": 192000, "codecid": 0, "codecs": "mp4a.40.2", "mimeType": "audio/mp4", "baseUrl": f"{origin}/media/a.mp4"},
+                            # Surround and an unspecified AAC both have higher bitrates.
+                            # Prefer the explicit stereo stream for the headset spatial mix.
+                            {"id": 30281, "bandwidth": 512000, "channel_count": 6, "codecs": "mp4a.40.2", "baseUrl": f"{origin}/media/surround.mp4"},
+                            {"id": 30282, "bandwidth": 256000, "codecs": "mp4a.40.2", "baseUrl": f"{origin}/media/unspecified.mp4"},
+                            {"id": 30280, "bandwidth": 192000, "channelCount": 2, "codecid": 0, "codecs": "mp4a.40.2", "mimeType": "audio/mp4", "baseUrl": f"{origin}/media/a.mp4"},
                         ],
                     },
                 }})
@@ -1305,6 +1332,8 @@ def serve(root, counts, replay_id=None, preset=None, role=None):
                         path = root / {"sbs": "a.mp4", "tb": "tb.mp4", "vr180": "pano.mp4", "vr360": "pano.mp4"}[name]
                         if perf and name == "vr360" and (root / "pano360.mp4").is_file():
                             path = root / "pano360.mp4"
+                    elif name == "squeezed":
+                        path = root / "mono.mp4"  # 3840x2160 with different left/right test patterns
             elif chart and 0 <= int(chart[1])-movie_id < 12 and parse_qs(parsed.query).get("w") == ["480"]:
                 path = root / f"chart-{int(chart[1])-movie_id}.png"
             elif parsed.path in ("/api/cover/17", f"/api/cover/{movie_id}") or re.fullmatch(r"/api/cover/10[0-7][0-9]", parsed.path):

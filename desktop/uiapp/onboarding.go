@@ -43,11 +43,16 @@ type onboardState struct {
 	skip3D          bool
 	syncBili        bool
 	serial          string
+	pico            bool
 	manualAPK       bool
 	installTried    bool
 	synced          *pairSelection
 	welcomeStart    time.Time
 	welcomeHover    int
+}
+
+func (s onboardState) matchesHeadset(d *adb.Device) bool {
+	return d != nil && d.Serial == s.serial && d.IsPico() == s.pico
 }
 
 func initialOnboarding(cfg config.Settings) onboardState {
@@ -149,7 +154,7 @@ func (a *App) goOnboard(to onboardStep) {
 }
 
 func apkCurrent(dev *adb.Device, rel *apk.ReleaseInfo) bool {
-	return dev != nil && dev.Installed && rel != nil && rel.APKAsset != nil && !rel.NewerThan(dev.AppCode)
+	return dev != nil && !dev.IsPico() && dev.Installed && rel != nil && rel.APKAsset != nil && !rel.NewerThan(dev.AppCode)
 }
 
 // Only the verified release is eligible for unattended installation. An
@@ -161,7 +166,7 @@ func (a *App) autoInstallAPK() {
 	dev := a.primaryDeviceLocked()
 	rel := a.releaseInfo
 	adjacentAPK := a.localAPK != nil && a.localAPK.Adjacent
-	if !a.onboardingActiveLocked() || a.onboard.step != obInstall || a.onboard.manualAPK || adjacentAPK || dev == nil || dev.Serial != a.onboard.serial ||
+	if !a.onboardingActiveLocked() || a.onboard.step != obInstall || a.onboard.manualAPK || adjacentAPK || a.onboard.pico || !a.onboard.matchesHeadset(dev) ||
 		a.onboard.installTried || a.apkBusy || a.pushBusy || apkCurrent(dev, rel) || rel == nil || rel.APKAsset == nil {
 		a.mu.Unlock()
 		return
@@ -459,33 +464,29 @@ type onboardPage struct {
 }
 
 type onboardView struct {
-	st             onboardState
-	dev            *adb.Device
-	onlineQuests   []adb.Device
-	found          bool
-	unauthorized   bool
-	offline        bool
+	st              onboardState
+	dev             *adb.Device
+	onlineHeadsets  []adb.Device
+	found           bool
+	unauthorized    bool
+	offline         bool
 	adbAuthBusy     bool
 	adbAuthStatus   string
 	adbRepairBusy   bool
 	adbRepairStatus string
-	tools          toolChecks
-	avmPower       powerView
-	avmPrepStage   string
-	avmPrepFrac    float64
-	mirrorCfg      config.Settings
-	spatialPower   powerView
-	avmOnline      bool
-	avmReady       bool
-	folderSaving   bool
-	rel            *apk.ReleaseInfo
-	relLoading     bool
-	localAPK       *apk.LocalAPK
+	tools           toolChecks
+	avmPower        powerView
+	avmPrepStage    string
+	avmPrepFrac     float64
+	mirrorCfg       config.Settings
+	spatialPower    powerView
+	avmOnline       bool
+	avmReady        bool
+	folderSaving    bool
+	headsetAPKView
 	apkBusy        bool
 	apkCanCancel   bool
 	apkStage       string
-	apkProgress    float64
-	apkResult      string
 	bili           string
 	loggedIn       bool
 	qrMat          *qrcode.Matrix
@@ -506,41 +507,38 @@ func (a *App) onboardSnapshot() onboardView {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.invalidateChangedPairingLocked()
+	dev := a.primaryDeviceLocked()
 	v := onboardView{
-		st:             a.onboard,
-		dev:            a.primaryDeviceLocked(),
+		st:              a.onboard,
+		dev:             dev,
 		adbAuthBusy:     a.adbAuthBusy,
 		adbAuthStatus:   a.adbAuthStatus,
 		adbRepairBusy:   a.adbRepairBusy,
 		adbRepairStatus: a.adbRepairStatus,
-		tools:          a.tools,
-		avmPower:       a.powerLocked(TabAvm),
-		mirrorCfg:      a.settings,
-		spatialPower:   a.powerLocked(TabSpatial),
-		avmOnline:      a.avmOnline,
-		avmReady:       a.avmOnline && matchesLibrary(a.settings, a.avmHealth),
-		folderSaving:   a.folders.shares.saving || a.folders.photos.saving,
-		rel:            a.releaseInfo,
-		relLoading:     a.releaseLoading,
-		localAPK:       a.localAPK,
-		apkBusy:        a.apkBusy,
-		apkCanCancel:   a.apkCancel != nil,
-		apkStage:       a.apkStage,
-		apkProgress:    a.apkProgress,
-		apkResult:      a.apkLastResult,
-		bili:           a.biliSession.Username,
-		loggedIn:       a.biliSession.LoggedIn,
-		qrMat:          a.qrMatrix,
-		qrStatus:       a.qrStatus,
-		pushBusy:       a.pushBusy,
-		pushDone:       a.pushDone,
-		pushStatus:     a.pushStatus,
-		pushAvm:        a.settings.PushAvm,
-		pushSpatial:    a.settings.PushSpatial,
-		spatialPending: a.settings.SpatialSyncPending,
-		spatialReady:   a.sameLibraryLocked(),
-		pushBili:       a.settings.PushBilibili,
-		ack:            a.lastAck,
+		tools:           a.tools,
+		avmPower:        a.powerLocked(TabAvm),
+		mirrorCfg:       a.settings,
+		spatialPower:    a.powerLocked(TabSpatial),
+		avmOnline:       a.avmOnline,
+		avmReady:        a.avmOnline && matchesLibrary(a.settings, a.avmHealth),
+		folderSaving:    a.folders.shares.saving || a.folders.photos.saving,
+		headsetAPKView:  a.headsetAPKLocked(dev),
+		apkBusy:         a.apkBusy,
+		apkCanCancel:    a.apkCancel != nil,
+		apkStage:        a.apkStage,
+		bili:            a.biliSession.Username,
+		loggedIn:        a.biliSession.LoggedIn,
+		qrMat:           a.qrMatrix,
+		qrStatus:        a.qrStatus,
+		pushBusy:        a.pushBusy,
+		pushDone:        a.pushDone,
+		pushStatus:      a.pushStatus,
+		pushAvm:         a.settings.PushAvm,
+		pushSpatial:     a.settings.PushSpatial,
+		spatialPending:  a.settings.SpatialSyncPending,
+		spatialReady:    a.sameLibraryLocked(),
+		pushBili:        a.settings.PushBilibili,
+		ack:             a.lastAck,
 	}
 	for _, d := range a.devices {
 		if d.IsWireless() {
@@ -552,14 +550,12 @@ func (a *App) onboardSnapshot() onboardView {
 		if d.State == "offline" {
 			v.offline = true
 		}
-		if d.OnlineQuest() {
-			v.onlineQuests = append(v.onlineQuests, d)
-		}
-		if d.OnlineQuest() || d.State == "unauthorized" || d.State == "offline" {
+		if d.OnlineHeadset() {
+			v.onlineHeadsets = append(v.onlineHeadsets, d)
 			v.found = true
 		}
 	}
-	v.found = v.found || v.dev != nil
+	v.found = v.found || v.unauthorized || v.offline
 	if rt := a.runtimeManager.ServiceStatus("avm"); rt.Active {
 		v.avmPrepStage, v.avmPrepFrac = rt.Stage, rt.Fraction
 		if g := a.runtimeManager.Status(); g.Active && g.Stage != "" {
@@ -581,7 +577,7 @@ func (a *App) renderOnboarding(c *ui.Context, pal Palette) {
 			ui.Text(c, "ABPlayer").FontSize(12.5).FontWeight(600).TextColor(pal.TextPrimary)
 			if v.st.step == obWelcome {
 				ui.Box(c).Padding(2, 7).Radius(99).Background(pal.SubtleBg).Children(func() {
-					ui.Text(c, "Quest 桌面伴侣").FontSize(10.5).FontWeight(500).TextColor(pal.TextSecondary).SingleLine()
+					ui.Text(c, "头显桌面伴侣").FontSize(10.5).FontWeight(500).TextColor(pal.TextSecondary).SingleLine()
 				})
 			}
 		})
@@ -650,7 +646,7 @@ func (a *App) onboardPageFor(c *ui.Context, pal Palette, v onboardView) onboardP
 	switch step {
 	case obWelcome:
 		p.icon, p.title = iconQuest, "欢迎使用 ABPlayer"
-		p.desc = "连接 Quest 后，可以通过局域网播放电脑上的视频，也可以登录 B 站。"
+		p.desc = "连接头显后，可以通过局域网播放电脑上的视频，也可以登录 B 站。"
 		p.primary, p.onPrimary = "开始", next(obPrepare)
 		p.content = func() {
 			for i, f := range [...]struct {
@@ -729,11 +725,12 @@ func (a *App) onboardPageFor(c *ui.Context, pal Palette, v onboardView) onboardP
 
 	case obHeadset:
 		p.icon, p.title = iconQuest, "连接头显"
-		p.desc = "用数据线将 Quest 连接到电脑，再戴上头显，在弹出的提示中选择「允许」。"
+		p.desc = "用数据线连接 Quest 或 PICO Space Pro，戴上头显允许 USB 调试。"
 		p.primaryOK = v.dev != nil && !v.apkBusy
 		openInstaller := func(manual bool) {
 			a.mu.Lock()
 			a.onboard.serial = v.dev.Serial
+			a.onboard.pico = v.dev.IsPico()
 			a.onboard.manualAPK = manual
 			a.mu.Unlock()
 			a.goOnboard(obInstall)
@@ -748,8 +745,8 @@ func (a *App) onboardPageFor(c *ui.Context, pal Palette, v onboardView) onboardP
 			auth, authText := checkIdle, "连接后在头显中确认"
 			switch {
 			case v.dev != nil:
-				auth, authText = checkDone, v.dev.Model+" 已授权"
-			case len(v.onlineQuests) > 0:
+				auth, authText = checkDone, v.dev.DisplayModel()+" 已授权"
+			case len(v.onlineHeadsets) > 0:
 				auth, authText = checkWarn, "检测到已授权头显，请在下方选择要使用的设备"
 			case v.unauthorized:
 				auth, authText = checkBusy, "请戴上头显，在弹窗中选择「允许 USB 调试」（不要先点文件传输）"
@@ -761,11 +758,11 @@ func (a *App) onboardPageFor(c *ui.Context, pal Palette, v onboardView) onboardP
 					openInstaller(true)
 				}
 			})
-			if len(v.onlineQuests) > 0 && (v.dev == nil || len(v.onlineQuests) > 1) {
-				options := make([]string, 0, len(v.onlineQuests))
-				selected := "请选择 Quest"
-				for _, d := range v.onlineQuests {
-					label := d.Model + " · " + d.Serial
+			if len(v.onlineHeadsets) > 0 && (v.dev == nil || len(v.onlineHeadsets) > 1) {
+				options := make([]string, 0, len(v.onlineHeadsets))
+				selected := "请选择头显"
+				for _, d := range v.onlineHeadsets {
+					label := d.DisplayModel() + " · " + d.Serial
 					options = append(options, label)
 					if v.dev != nil && v.dev.Serial == d.Serial {
 						selected = label
@@ -807,26 +804,34 @@ func (a *App) onboardPageFor(c *ui.Context, pal Palette, v onboardView) onboardP
 	case obInstall:
 		p.icon, p.title = iconApk, "安装 ABPlayer"
 		p.desc = "正在将 ABPlayer 自动安装到头显，完成前请保持数据线连接。"
-		connected := v.dev != nil && v.dev.Serial == v.st.serial
+		connected := v.st.matchesHeadset(v.dev)
 		adjacentAPK := v.localAPK != nil && v.localAPK.Adjacent
-		if v.st.manualAPK {
+		localOnly := v.st.manualAPK || v.pico
+		if v.pico {
+			p.desc = "请选择 PICO Space Pro 专用 APK，安装时请保持数据线连接。"
+			if connected && v.dev.Installed {
+				p.desc = "头显上已有 ABPlayer，请确认是 PICO 版。签名一致时可覆盖安装相同版本。"
+			}
+		} else if v.st.manualAPK {
 			p.desc = "请选择与桌面端配套的 APK，安装时请保持数据线连接。"
 		} else if adjacentAPK {
 			p.desc = "已检测到同目录配套安装包，可直接一键安装到头显，无需联网。"
 		}
-		p.primaryOK = connected && v.dev.Installed && !v.apkBusy &&
-			(v.apkProgress == 1 || !v.st.manualAPK && !v.relLoading)
+		canReuse := !v.st.manualAPK && !v.relLoading && (!v.pico || v.apkResult == "")
+		p.primaryOK = connected && v.dev.Installed && !v.apkBusy && (v.apkProgress == 1 || canReuse)
 		p.onPrimary = next(obLibrary)
 		p.content = func() {
 			if !connected {
 				checkRow(c, "ob-inst-nodev", pal, checkWarn, "头显已断开", "请重新连接数据线，或返回上一步", nil)
 				return
 			}
-			current := !v.st.manualAPK && apkCurrent(v.dev, v.rel)
+			current := !localOnly && apkCurrent(v.dev, v.rel)
 			src, srcText := checkWarn, "未能查询最新版本，可重试或手动选择安装包"
 			switch {
-			case v.st.manualAPK && adjacentAPK:
+			case localOnly && adjacentAPK:
 				src, srcText = checkDone, fmt.Sprintf("已发现同目录安装包：%s (%s)", v.localAPK.Name, humanBytes(v.localAPK.Size))
+			case v.pico:
+				src, srcText = checkIdle, "请选择 ABPlayer-PICO.apk"
 			case v.st.manualAPK:
 				src, srcText = checkIdle, "手动选择本地 APK"
 			case current:
@@ -844,15 +849,15 @@ func (a *App) onboardPageFor(c *ui.Context, pal Palette, v onboardView) onboardP
 			}
 			checkRow(c, "ob-inst-src", pal, src, "获取安装包", srcText, func() {
 				if adjacentAPK && !current && pillButton(c, "ob-inst-adjacent", pal, iconApk, "安装同目录包", true, v.apkBusy) {
-					a.InstallLocalAPK(v.localAPK.Path)
+					a.installLocalAPK(v.localAPK.Path, v.dev, false)
 				}
-				if adjacentAPK && !v.st.manualAPK && !current && v.rel != nil && v.rel.APKAsset != nil && pillButton(c, "ob-inst-online", pal, iconCloud, "在线下载", false, v.apkBusy) {
+				if adjacentAPK && !localOnly && !current && v.rel != nil && v.rel.APKAsset != nil && pillButton(c, "ob-inst-online", pal, iconCloud, "在线下载", false, v.apkBusy) {
 					a.downloadAndInstallReleaseAPK(v.dev.Serial)
 				}
-				if !v.st.manualAPK && (v.rel == nil || v.rel.APKAsset == nil) && !v.relLoading && pillButton(c, "ob-inst-lookup", pal, iconRefresh, "重试", false, v.apkBusy) {
+				if !localOnly && (v.rel == nil || v.rel.APKAsset == nil) && !v.relLoading && pillButton(c, "ob-inst-lookup", pal, iconRefresh, "重试", false, v.apkBusy) {
 					a.retryOnboardInstall()
 				}
-				if (v.st.manualAPK || adjacentAPK || v.rel == nil || v.rel.APKAsset == nil || v.apkResult != "" && !current) && pillButton(c, "ob-inst-pick", pal, iconFolder, "选择安装包", false, v.apkBusy) {
+				if (localOnly || adjacentAPK || v.rel == nil || v.rel.APKAsset == nil || v.apkResult != "" && !current) && pillButton(c, "ob-inst-pick", pal, iconFolder, "选择安装包", false, v.apkBusy) {
 					a.PickLocalAPKAndInstall()
 				}
 			})
@@ -866,9 +871,11 @@ func (a *App) onboardPageFor(c *ui.Context, pal Palette, v onboardView) onboardP
 				inst, instText = checkWarn, v.apkResult
 			case v.apkProgress == 1 && v.dev.Installed:
 				inst, instText = checkDone, fmt.Sprintf("已安装 %s", v.dev.AppVer)
-			case v.st.manualAPK && adjacentAPK && v.apkProgress < 1:
+			case v.pico && !v.st.manualAPK && v.dev.Installed:
+				inst, instText = checkDone, fmt.Sprintf("已安装 %s，可直接继续", v.dev.AppVer)
+			case localOnly && adjacentAPK && v.apkProgress < 1:
 				instText = "点击上方「安装同目录包」或「选择安装包」开始安装"
-			case v.st.manualAPK && v.apkProgress < 1:
+			case localOnly && v.apkProgress < 1:
 				instText = "等待选择安装包"
 			case v.dev.Installed:
 				inst, instText = checkDone, fmt.Sprintf("已安装 %s", v.dev.AppVer)
@@ -879,7 +886,7 @@ func (a *App) onboardPageFor(c *ui.Context, pal Palette, v onboardView) onboardP
 				if v.apkBusy && v.apkCanCancel && pillButton(c, "ob-inst-cancel", pal, iconStop, "取消", false, false) {
 					a.CancelAPKDownload()
 				}
-				if !v.st.manualAPK && !adjacentAPK && inst == checkWarn && src != checkWarn && pillButton(c, "ob-inst-retry", pal, iconRefresh, "重试", false, false) {
+				if !localOnly && !adjacentAPK && inst == checkWarn && src != checkWarn && pillButton(c, "ob-inst-retry", pal, iconRefresh, "重试", false, false) {
 					a.retryOnboardInstall()
 				}
 			})
@@ -1194,7 +1201,7 @@ func (a *App) renderHeadsetAuthHelpCard(c *ui.Context, pal Palette, key string, 
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
 			ui.Text(c, "1. 「允许管理文件传输」不是调试弹窗，点了会断连重连——可先忽略，等 2–3 秒看主界面中央弹窗或底部通知铃铛。").FontSize(11.5).TextColor(pal.TextSecondary)
 			ui.Text(c, "2. 请戴上头显保持亮屏解锁，并确认当前是主管理员账号（副账号不会弹出调试确认框）。").FontSize(11.5).TextColor(pal.TextSecondary)
-			ui.Text(c, "3. 若仍不弹框，请先点击下方「重置密钥重连」；如头显系统弹窗卡死，请拔线重启一次 Quest 3（或在手机 Meta Horizon App 关开一次开发者模式）后再插线。").FontSize(11.5).TextColor(pal.TextSecondary)
+			ui.Text(c, "3. 若仍不弹框，请确认开发者模式已开启，拔线重启一次头显后再插线。也可点击下方「重置密钥重连」。").FontSize(11.5).TextColor(pal.TextSecondary)
 		})
 		if status != "" {
 			ui.Text(c, status).FontSize(11.5).TextColor(pal.StatusWarn)

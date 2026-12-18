@@ -23,6 +23,7 @@ Shader "ABPlayer/RegisteredVenue"
             #pragma fragment frag
             #pragma multi_compile_instancing
             #include "UnityCG.cginc"
+            #include "../EnvironmentFilmLight.cginc"
             sampler2D _MainTex, _SeatLight, _SeatDepth, _Walls;
             half _UseWalls, _Street;
             float4 _SeatDepth_TexelSize, _Projection;
@@ -44,6 +45,10 @@ Shader "ABPlayer/RegisteredVenue"
                 float3 ray:TEXCOORD1;
                 half4 base:TEXCOORD2;
                 half3 shine:TEXCOORD3;
+                float3 world:TEXCOORD4;
+                half3 normal:TEXCOORD5;
+                float3 eye:TEXCOORD6;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
@@ -51,9 +56,15 @@ Shader "ABPlayer/RegisteredVenue"
             {
                 Output o;
                 UNITY_SETUP_INSTANCE_ID(v);
+                UNITY_TRANSFER_INSTANCE_ID(v,o);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
                 o.p = UnityObjectToClipPos(v.p);
                 o.uv = v.uv;
+                o.world = mul(unity_ObjectToWorld,v.p).xyz;
+                o.normal = UnityObjectToWorldNormal(v.n);
+                // Avoid dynamic eye-array indexing inside divergent material
+                // branches in the Android multiview fragment shader.
+                o.eye = _WorldSpaceCameraPos;
                 o.ray = float3((v.p.xy-float2(0,1.25))*_Projection.xy,v.p.z);
                 o.base = half4(4.0h*v.color.rgb*v.color.rgb,v.color.a);
                 half3 view = normalize(ObjSpaceViewDir(v.p));
@@ -92,16 +103,37 @@ Shader "ABPlayer/RegisteredVenue"
 
             half4 frag(Output i):SV_Target
             {
+                UNITY_SETUP_INSTANCE_ID(i);
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 // The fixed screen aperture is always opaque black behind the film.
                 half tag = i.uv.z;
                 if (tag < -.5h && tag > -1.5h) return half4(0,0,0,1);
-                half exposure = _VenueLighting.a;
-                half3 lighting = _VenueLighting.rgb*i.base.a;
+                // Keep indicator faces and window highlights visible at night.
+                half practical = tag < -1.5h && tag > -3.5h ? .16h : .036h;
+                half exposure = _VenueLighting.a*ABPHouseLight(practical);
+                // The studio's baked mask was calibrated for a uniform colour wash.
+                // Let the desk and wall finishes receive directional light too,
+                // keeping the luminous signs and meter faces on their own circuit.
+                half receive = i.base.a;
+                if (ABPFilmActive() && _Street < .5h && (tag >= -.5h || tag < -4.5h))
+                    receive = .52h + 1.3h*receive;
+                if (tag >= -.5h || tag < -4.5h)
+                    receive += _ABPFilmImmersion * (_Street > .5h ? .58h : .30h);
+                half3 lighting = ABPVenueLight(i.world,i.normal,i.uv.w,_VenueLighting.rgb,i.eye)*receive;
                 UNITY_BRANCH if (tag < -3.5h)
                 {
                     if (tag > -4.5h)
-                        return half4(street(float2(i.ray.x/_Projection.x,i.ray.z))*exposure +
-                            .027h*_VenueLighting.rgb,1);
+                    {
+                        float2 road = float2(i.ray.x/_Projection.x,i.ray.z);
+                        half3 spill = _VenueLighting.rgb;
+                        if (ABPFilmActive())
+                        {
+                            float2 ripples = float2(sin(road.y*46+road.x*9+_Time.y), cos(road.x*33-road.y*17-_Time.y));
+                            float3 wet = UnityObjectToWorldNormal(normalize(float3(.045*ripples.x,1,.075*ripples.y)));
+                            spill = ABPFilmDiffuse(i.world,wet) + 3.2h*ABPFilmSheen(i.world,wet,.20,i.eye);
+                        }
+                        return half4(street(road)*exposure + (.027h+.052h*_ABPFilmImmersion)*spill,1);
+                    }
                     half3 local = i.base.rgb;
                     if (tag < -8.5h)
                         local *= tex2D(_SeatLight,i.uv.xy).rgb*3.1h;

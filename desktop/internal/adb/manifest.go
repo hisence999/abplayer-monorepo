@@ -5,7 +5,21 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"strings"
 	"unicode/utf16"
+)
+
+const (
+	MediaProviderAction         = "com.abplayer.action.MEDIA_PROVIDER"
+	MediaProviderAuthAction     = "com.abplayer.action.MEDIA_PROVIDER_AUTH"
+	ProviderAuthAutoRelayExtra  = "com.abplayer.extra.AUTO_RELAY"
+	ProviderAuthRelayNonceExtra = "com.abplayer.extra.RELAY_NONCE"
+	ProviderRelayLogTag         = "ABPProviderRelay"
+	ProviderRelayHeader         = "X-ABP-Relay"
+	ProviderRelayDefaultPort    = 38412
+	ProviderMetaLabel           = "com.abplayer.provider.label"
+	ProviderMetaDialect         = "com.abplayer.provider.dialect"
+	androidManifestNS           = "http://schemas.android.com/apk/res/android"
 )
 
 type packageVersion struct {
@@ -13,36 +27,123 @@ type packageVersion struct {
 	code      int
 }
 
-var badManifest = errors.New("无法核实 APK 包名和版本，请选择有效的分发包")
+// ProviderAPKInfo describes a validated standalone media-source provider APK.
+type ProviderAPKInfo struct {
+	Package     string
+	VersionName string
+	VersionCode int
+	ServiceName string
+	Label       string
+	Dialect     string
+}
 
-func inspectAPK(path string) (packageVersion, error) {
+var (
+	badManifest     = errors.New("无法核实 APK 包名和版本，请选择有效的分发包")
+	missingProvider = errors.New("该 APK 未声明导出的 ABPlayer 媒体源服务（com.abplayer.action.MEDIA_PROVIDER）")
+)
+
+type apkInfo struct {
+	packageVersion
+	pxr, ovr int
+}
+
+// Quest and PICO share a package ID and can have matching versions. Only the
+// ARM64 XR libraries identify the target, regardless of the download name.
+func (a apkInfo) checkPlatform(pico bool) error {
+	if pico && (a.pxr != 1 || a.ovr != 0) {
+		return errors.New("请选择 PICO Space Pro 专用 APK，当前安装包与头显不匹配")
+	}
+	if !pico && (a.ovr != 1 || a.pxr != 0) {
+		return errors.New("请选择 Quest 专用 APK，当前安装包与头显不匹配")
+	}
+	return nil
+}
+
+// CheckAPKPlatform allows the UI to check a local package without contacting a headset.
+func CheckAPKPlatform(path string, pico bool) error {
+	info, err := inspectAPK(path)
+	if err != nil {
+		return err
+	}
+	return info.checkPlatform(pico)
+}
+
+func readManifestEntry(manifest *zip.File) ([]byte, error) {
+	if manifest == nil || manifest.UncompressedSize64 > 4<<20 {
+		return nil, badManifest
+	}
+	r, err := manifest.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	data, err := io.ReadAll(io.LimitReader(r, (4<<20)+1))
+	if err != nil || len(data) > 4<<20 {
+		return nil, badManifest
+	}
+	return data, nil
+}
+
+func inspectAPK(path string) (apkInfo, error) {
 	z, err := zip.OpenReader(path)
 	if err != nil {
-		return packageVersion{}, err
+		return apkInfo{}, err
+	}
+	defer z.Close()
+	var info apkInfo
+	var manifest *zip.File
+	for _, file := range z.File {
+		switch file.Name {
+		case "AndroidManifest.xml":
+			if manifest != nil || file.UncompressedSize64 > 4<<20 {
+				return apkInfo{}, badManifest
+			}
+			manifest = file
+		case "lib/arm64-v8a/libPxrPlatform.so", "lib/arm64-v8a/libOVRPlugin.so":
+			if file.UncompressedSize64 == 0 {
+				return apkInfo{}, badManifest
+			}
+			if file.Name == "lib/arm64-v8a/libPxrPlatform.so" {
+				info.pxr++
+			} else {
+				info.ovr++
+			}
+		}
+	}
+	data, err := readManifestEntry(manifest)
+	if err != nil {
+		return apkInfo{}, err
+	}
+	info.packageVersion, err = readManifest(data)
+	return info, err
+}
+
+func readAPKManifestBytes(path string) ([]byte, error) {
+	z, err := zip.OpenReader(path)
+	if err != nil {
+		return nil, err
 	}
 	defer z.Close()
 	var manifest *zip.File
 	for _, file := range z.File {
 		if file.Name == "AndroidManifest.xml" {
-			if manifest != nil || file.UncompressedSize64 > 4<<20 {
-				return packageVersion{}, badManifest
+			if manifest != nil {
+				return nil, badManifest
 			}
 			manifest = file
 		}
 	}
-	if manifest == nil {
-		return packageVersion{}, badManifest
-	}
-	r, err := manifest.Open()
+	return readManifestEntry(manifest)
+}
+
+// InspectProviderAPK reads AndroidManifest.xml from an APK and ensures it declares
+// at least one exported, enabled <service> handling com.abplayer.action.MEDIA_PROVIDER.
+func InspectProviderAPK(path string) (ProviderAPKInfo, error) {
+	data, err := readAPKManifestBytes(path)
 	if err != nil {
-		return packageVersion{}, err
+		return ProviderAPKInfo{}, err
 	}
-	defer r.Close()
-	data, err := io.ReadAll(io.LimitReader(r, (4<<20)+1))
-	if err != nil || len(data) > 4<<20 {
-		return packageVersion{}, badManifest
-	}
-	return readManifest(data)
+	return readProviderManifest(data)
 }
 
 func u16(b []byte) int { return int(binary.LittleEndian.Uint16(b)) }
@@ -158,4 +259,171 @@ func poolString(pool []byte, index int) string {
 		chars[i] = uint16(u16(p[2+i*2:]))
 	}
 	return string(utf16.Decode(chars))
+}
+
+func readProviderManifest(data []byte) (ProviderAPKInfo, error) {
+	v, err := readManifest(data)
+	if err != nil {
+		return ProviderAPKInfo{}, err
+	}
+	type serviceState struct {
+		name         string
+		exported     bool
+		enabled      bool
+		hasAction    bool
+		serviceLabel string
+		metaLabel    string
+		metaDialect  string
+	}
+	var pool []byte
+	var stack []string
+	var cur *serviceState
+	inApp := false
+	inFilter := false
+	var appLabel string
+
+	for rem := data[8:]; len(rem) >= 8; {
+		header, size := u16(rem[2:]), u32(rem[4:])
+		if header < 8 || size < header || size > len(rem) {
+			break
+		}
+		chunk := rem[:size]
+		rem = rem[size:]
+		switch u16(chunk) {
+		case 1:
+			if pool == nil && header >= 28 {
+				pool = chunk
+			}
+		case 0x102: // START_ELEMENT
+			if header != 16 || size < 36 || pool == nil {
+				return ProviderAPKInfo{}, badManifest
+			}
+			tag := poolString(pool, u32(chunk[20:]))
+			if tag == "" || len(stack) > 64 {
+				return ProviderAPKInfo{}, badManifest
+			}
+			off, stride, count := 16+u16(chunk[24:]), u16(chunk[26:]), u16(chunk[28:])
+			if off < 36 || stride < 20 || count > 256 || off+stride*count > size {
+				return ProviderAPKInfo{}, badManifest
+			}
+			depth := len(stack)
+			stack = append(stack, tag)
+			if depth == 1 && stack[0] == "manifest" && tag == "application" {
+				inApp = true
+				for i := 0; i < count; i++ {
+					a := chunk[off+i*stride:]
+					if poolString(pool, u32(a)) == androidManifestNS && poolString(pool, u32(a[4:])) == "label" && a[15] == 3 {
+						appLabel = strings.TrimSpace(poolString(pool, u32(a[16:])))
+					}
+				}
+			} else if inApp && depth == 2 && tag == "service" {
+				st := &serviceState{enabled: true}
+				for i := 0; i < count; i++ {
+					a := chunk[off+i*stride:]
+					if poolString(pool, u32(a)) != androidManifestNS {
+						continue
+					}
+					key, kind, val := poolString(pool, u32(a[4:])), a[15], u32(a[16:])
+					switch key {
+					case "name":
+						if kind == 3 {
+							st.name = strings.TrimSpace(poolString(pool, val))
+						}
+					case "label":
+						if kind == 3 {
+							st.serviceLabel = strings.TrimSpace(poolString(pool, val))
+						}
+					case "exported":
+						if kind == 0x12 {
+							st.exported = val != 0
+						}
+					case "enabled":
+						if kind == 0x12 {
+							st.enabled = val != 0
+						}
+					}
+				}
+				cur = st
+				inFilter = false
+			} else if cur != nil && depth == 3 && tag == "intent-filter" {
+				inFilter = true
+			} else if cur != nil && inFilter && depth == 4 && tag == "action" {
+				for i := 0; i < count; i++ {
+					a := chunk[off+i*stride:]
+					if poolString(pool, u32(a)) == androidManifestNS && poolString(pool, u32(a[4:])) == "name" && a[15] == 3 {
+						if strings.TrimSpace(poolString(pool, u32(a[16:]))) == MediaProviderAction {
+							cur.hasAction = true
+						}
+					}
+				}
+			} else if cur != nil && depth == 3 && tag == "meta-data" {
+				var mName, mVal string
+				for i := 0; i < count; i++ {
+					a := chunk[off+i*stride:]
+					if poolString(pool, u32(a)) != androidManifestNS || a[15] != 3 {
+						continue
+					}
+					switch poolString(pool, u32(a[4:])) {
+					case "name":
+						mName = strings.TrimSpace(poolString(pool, u32(a[16:])))
+					case "value":
+						mVal = strings.TrimSpace(poolString(pool, u32(a[16:])))
+					}
+				}
+				if mName == ProviderMetaLabel && mVal != "" {
+					cur.metaLabel = mVal
+				} else if mName == ProviderMetaDialect && mVal != "" {
+					cur.metaDialect = strings.ToLower(mVal)
+				}
+			}
+		case 0x103: // END_ELEMENT
+			if len(stack) == 0 {
+				return ProviderAPKInfo{}, badManifest
+			}
+			tag := stack[len(stack)-1]
+			depth := len(stack) - 1
+			stack = stack[:depth]
+			if depth == 3 && tag == "intent-filter" {
+				inFilter = false
+			} else if depth == 2 && tag == "service" {
+				if cur != nil && cur.hasAction && cur.exported && cur.enabled && cur.name != "" {
+					svcName := cur.name
+					if strings.HasPrefix(svcName, ".") {
+						svcName = v.pkg + svcName
+					} else if !strings.Contains(svcName, ".") {
+						svcName = v.pkg + "." + svcName
+					}
+					label := cur.metaLabel
+					if label == "" {
+						label = cur.serviceLabel
+					}
+					if label == "" {
+						label = appLabel
+					}
+					if label == "" {
+						label = v.pkg
+					}
+					dialect := cur.metaDialect
+					if dialect == "" {
+						dialect = "tvcore-1"
+					}
+					return ProviderAPKInfo{
+						Package:     v.pkg,
+						VersionName: v.name,
+						VersionCode: v.code,
+						ServiceName: svcName,
+						Label:       label,
+						Dialect:     dialect,
+					}, nil
+				}
+				cur = nil
+				inFilter = false
+			} else if depth == 1 && tag == "application" {
+				inApp = false
+				cur = nil
+				inFilter = false
+			}
+		}
+	}
+	return ProviderAPKInfo{}, missingProvider
 }

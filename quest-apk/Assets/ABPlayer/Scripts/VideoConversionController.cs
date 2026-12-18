@@ -448,6 +448,9 @@ namespace ABPlayer
         }
         readonly List<CatalogMedia> activePlaylist = new();
         int activePlaylistIndex = -1;
+        CatalogBrowseState sequentialSource;
+        int sequentialGeneration;
+        bool pendingNext;
         bool randomStreamActive;
         readonly List<CatalogMedia> randomHistory = new();
         int randomHistoryCursor = -1;
@@ -473,7 +476,27 @@ namespace ABPlayer
         public string PreloadedAdjacentMediaKey => preloadMediaKey;
         public bool HasPreloadedAdjacentDescriptor => preloadedDescriptor != null && string.IsNullOrEmpty(preloadedDescriptor.Error) && preloadedDescriptor.HasVideo;
         bool IsPanoramicPlayback => plugin && (plugin.IsPanoMode.Value || plugin.Projection != MyVulkanSurfacePlugin.VideoProjection.Flat);
-        public bool CanSwitchAdjacentMedia => inFeed && !IsPanoramicPlayback && activePlaylist.Count > 1 && (randomStreamActive || activePlaylistIndex >= 0);
+        public bool CanSwitchAdjacentMedia => inFeed && !IsPanoramicPlayback &&
+            ((activePlaylist.Count > 1 && (randomStreamActive || activePlaylistIndex >= 0)) || CanLoadNextPage);
+
+        bool HasSequentialSource => sequentialSource != null && sequentialSource.Generation == sequentialGeneration &&
+            inFeed && !randomStreamActive && activePlaylistIndex >= 0 &&
+            CurrentPlayingFeed?.catalogMedia?.Source == ExternalSourceRules.SourceId;
+        bool CanLoadNextPage => HasSequentialSource && activePlaylistIndex == activePlaylist.Count - 1 &&
+            !string.IsNullOrEmpty(sequentialSource.Next);
+
+        internal void OnExternalPageAppended(CatalogBrowseState state, int added)
+        {
+            if (state != sequentialSource || !HasSequentialSource) return;
+            // The catalog already deduplicated these cards. Never pre-resolve a playback session.
+            for (int i = state.Items.Count - added; i < state.Items.Count; i++)
+                activePlaylist.Add(state.Items[i]);
+            if (!pendingNext) return;
+            pendingNext = false;
+            if (added > 0) SwitchAdjacentMedia(1);
+            else topBar?.ShowFeedback(string.IsNullOrEmpty(state.Next) ? TaskPlaylistRules.LastItemBoundaryHint :
+                "暂未加载到新视频，请稍后再滑动重试", 2.5f);
+        }
 
         void ResetRandomStreamState()
         {
@@ -575,6 +598,11 @@ namespace ABPlayer
             target = null;
             boundaryHint = null;
             if (!inFeed || direction == 0 || IsPanoramicPlayback) return false;
+            if (direction > 0 && CanLoadNextPage)
+            {
+                boundaryHint = sequentialSource.Loading ? "正在加载下一条…" : "松手加载下一条";
+                return false;
+            }
             if (activePlaylist.Count <= 1 || (!randomStreamActive && activePlaylistIndex < 0))
             {
                 boundaryHint = TaskPlaylistRules.SingleItemBoundaryHint;
@@ -623,7 +651,7 @@ namespace ABPlayer
         public void PreloadAdjacentMedia(int direction)
         {
             if (!TryPeekAdjacentTarget(direction, out var target, out _) || target == null) return;
-            if (target.MovieId > 0 || PlaybackSourceResolverRegistry.Current is not IPlaybackSourceResolver resolver)
+            if (target.MovieId > 0 || target.Source == ExternalSourceRules.SourceId || PlaybackSourceResolverRegistry.Current is not IPlaybackSourceResolver resolver)
                 return;
             string key = MediaIdentityKey(target);
             string qKey = plugin?.CurrentQualityKey ?? "auto";
@@ -688,9 +716,17 @@ namespace ABPlayer
             done?.Invoke(null);
         }
 
-        public void SetActivePlaylist(IReadOnlyList<CatalogMedia> items, CatalogMedia current = null)
+        void ClearActivePlaylist()
         {
             activePlaylist.Clear();
+            activePlaylistIndex = -1;
+            sequentialSource = null;
+            pendingNext = false;
+        }
+
+        public void SetActivePlaylist(IReadOnlyList<CatalogMedia> items, CatalogMedia current = null)
+        {
+            ClearActivePlaylist();
             if (items != null)
             {
                 var seen = new HashSet<string>();
@@ -716,6 +752,14 @@ namespace ABPlayer
         public bool SwitchAdjacentMedia(int direction)
         {
             if (!inFeed || direction == 0 || IsPanoramicPlayback) return false;
+            pendingNext = false;
+            if (direction > 0 && CanLoadNextPage)
+            {
+                // Multiple forward swipes join the same request and advance exactly once.
+                pendingNext = CatalogHomeView.Instance?.RequestMoreExternal(sequentialSource) == true;
+                topBar?.ShowFeedback(pendingNext ? "正在加载下一条…" : "请稍后再滑动重试", 1.8f);
+                return pendingNext;
+            }
             // The first frame can arrive between Update and a swipe in the same frame.
             if (randomStreamActive) RememberDisplayedShort();
             int step = direction > 0 ? 1 : -1;
@@ -926,8 +970,7 @@ namespace ABPlayer
             };
             ResetRandomStreamState();
             ClearAdjacentPreload();
-            activePlaylist.Clear();
-            activePlaylistIndex = -1;
+            ClearActivePlaylist();
             PlayerApp.GetViewModel()?.SwitchToFeedStreamView();
             PlayFeed(feed, 0);
             PlayerApp.GetAppModel()?.SetCurrentFeed(feed);
@@ -941,7 +984,8 @@ namespace ABPlayer
             IReadOnlyList<CatalogMedia> playlist = null,
             bool randomMode = false,
             CatalogBrowseState randomBrowseState = null,
-            bool preserveRandomHistory = false, bool force3D = false)
+            bool preserveRandomHistory = false, bool force3D = false,
+            CatalogBrowseState browseState = null)
         {
             if(media==null)return;
             // Adjacent navigation has no explicit part argument. Preserve the
@@ -949,7 +993,12 @@ namespace ABPlayer
             if (part <= 0 && media.IsPcFile)
                 part = media.FileId;
             PreferFlatPreviewForCurrentFeed = false;
-            if(playlist!=null) SetActivePlaylist(playlist,media);
+            if (playlist != null)
+            {
+                SetActivePlaylist(playlist, media);
+                sequentialSource = browseState;
+                sequentialGeneration = browseState?.Generation ?? 0;
+            }
             else if(activePlaylist.Count==0) SetActivePlaylist(new[] { media },media);
             else
             {
@@ -998,6 +1047,8 @@ namespace ABPlayer
             PlayerApp.GetAppModel()?.SetCurrentFeed(feed);
             PlayerApp.GetViewModel()?.SwitchToFeedStreamView();
             PlayFeed(feed,activePlaylistIndex >= 0 ? activePlaylistIndex : 0);
+            if (HasSequentialSource && activePlaylistIndex >= activePlaylist.Count - 4)
+                CatalogHomeView.Instance?.RequestMoreExternal(sequentialSource);
         }
         bool stereoFromConvertedTrack;
         bool autoFallback2DUsed;
@@ -1013,7 +1064,8 @@ namespace ABPlayer
             autoFallback2DUsed=false;
             ClearJumpStartHint();
             stereoFromConvertedTrack=stereo && feed?.catalogMedia?.Native!=true;
-            var sync=Relighted.GetSyncShaderVariable();if(sync)sync._Immersive=0;
+            var sync = Relighted.GetSyncShaderVariable();
+            if (sync) sync._Immersive = feed != null && Relighted.GetImmersiveHaloMode() ? 1f : 0f;
             PlayerApp.GetUIController()?.ExitImmersiveUIMode();
         }
         public static bool Covered(double duration,double now,double buffered,double rate)

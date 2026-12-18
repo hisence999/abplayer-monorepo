@@ -106,6 +106,9 @@ def cases(apk):
               "StopSession", "BeginSelection", "ResetSelection")
     empty = lambda _: b""
     result = {
+        "missing-provider-query": ({"AndroidManifest.xml": lambda data: data.replace(
+            "com.abplayer.action.MEDIA_PROVIDER".encode("utf-16le"), "com.abplayer.action.MEDIA_DISABLED".encode("utf-16le")
+        ).replace(b"com.abplayer.action.MEDIA_PROVIDER", b"com.abplayer.action.MEDIA_DISABLED")}, "missing media provider query"),
         "empty-level": ({level: empty}, "level0: Unity data too small"),
         "empty-managers": ({managers: empty}, "globalgamemanagers: Unity data too small"),
         "empty-both": ({level: empty, managers: empty}, "Unity data too small"),
@@ -118,9 +121,17 @@ def cases(apk):
         "truncated-bridge": ({verifier.ABI + "libvulkansurface.so": lambda data: data[:-1]}, "truncated ELF"),
         "truncated-depth-engine": ({verifier.ABI + "libabplayer_depth.so": lambda data: data[:-1]}, "truncated ELF"),
         "missing-opencl-manifest": ({"AndroidManifest.xml": lambda data: data.replace("libOpenCL.so".encode("utf-16le"), "libNoOpenCL_".encode("utf-16le")).replace(b"libOpenCL.so", b"libNoOpenCL_")}, "libOpenCL.so"),
+        "missing-tone-map": ({verifier.SHADER: lambda data: hide(data, "// END_HDR_TO_SDR")}, "missing shared HDR conversion"),
         "six-methods": ({metadata: lambda data: hide(data, *switch)}, "missing managed player methods: " + str(sorted(switch))),
         "detached-method-name-present": ({metadata: detach_method}, "missing managed player methods: ['PrepareSecondaryTrack']"),
     }
+    with ZipFile(apk) as archive:
+        provider = next(name for name in archive.namelist() if name.endswith(".dex")
+                        and b"Lcom/abplayer/xr/ExternalProviderBridge;" in archive.read(name))
+    result["missing-provider-bridge"] = (
+        {provider: lambda data: hide(data, "Lcom/abplayer/xr/ExternalProviderBridge;")}, "missing DEX class definitions")
+    result["missing-provider-discovery"] = (
+        {provider: lambda data: hide(data, "discoverProvidersJson")}, "missing media provider methods")
     for change, reason in (
         ("empty-both", "sourceCanvases: expected 10 references, got 0"),
         ("empty-canvases", "sourceCanvases: expected 10 references, got 0"),

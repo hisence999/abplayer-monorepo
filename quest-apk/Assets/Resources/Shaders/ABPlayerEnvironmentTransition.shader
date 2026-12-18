@@ -198,6 +198,13 @@ Shader "Hidden/ABPlayer/EnvironmentTransition"
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float3 eye = _WorldSpaceCameraPos;
                 float3 ray = normalize(i.world - eye);
+                // The first draw (and any staged warm-up frames) has no reveal
+                // or code rain yet. Only the outgoing world contributes.
+                UNITY_BRANCH if (_Progress <= 0.0)
+                {
+                    if (_Mode > 0.5) return half4(texCUBE(_SourceCube, outgoingRay(ray,eye)).rgb,1);
+                    return half4(0,0,0,_Mode < -0.5 ? 0 : 1);
+                }
                 half3 glint;
                 float amount = reveal(ray, _Progress, glint);
                 half mask = _Mode < -0.5 ? amount : 1.0 - amount;
@@ -205,7 +212,7 @@ Shader "Hidden/ABPlayer/EnvironmentTransition"
                 if (_Mode > 0.5)
                     rgb += texCUBE(_SourceCube, outgoingRay(ray, eye)).rgb * mask;
                 #if defined(ABP_CODE_RAIN)
-                if (_Mode >= 0.0)
+                if (_Mode >= 0.0 && _Progress < .94)
                     rgb += codeRain(normalize(ray + (eye - unity_ObjectToWorld._m03_m13_m23) / 9.0), _Progress, amount);
                 #endif
                 return half4(rgb,mask);

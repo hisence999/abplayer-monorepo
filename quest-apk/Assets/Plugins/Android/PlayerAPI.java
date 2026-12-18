@@ -326,6 +326,7 @@ public final class PlayerAPI implements VideoOutput.Events {
         boolean seekable = true;
         boolean bypassCache = true;
         boolean isExternalLaunch;
+        boolean bilibiliRangeCompat;
         int deliveryId;
         int authVersion;
         String activeQuality = "";
@@ -367,6 +368,7 @@ public final class PlayerAPI implements VideoOutput.Events {
             for (SubtitleSpec sub : subtitles) {
                 sb.append(sub.uri).append(';');
             }
+            if (bilibiliRangeCompat) sb.append("|bili-bounded-range");
             return shortHash(sb.toString());
         }
 
@@ -420,6 +422,9 @@ public final class PlayerAPI implements VideoOutput.Events {
                     if (!seg.urls.isEmpty()) d.durlSegments.add(seg);
                 }
             }
+            d.bilibiliRangeCompat = root.optBoolean("bilibiliRangeCompat", false)
+                && !d.isExternalLaunch && "bilibili".equals(d.source) && d.contentKey.startsWith("bili:")
+                && d.videoTrack != null && d.durlSegments.isEmpty();
             JSONArray subArr = root.optJSONArray("subtitles");
             if (subArr != null) {
                 for (int i = 0; i < subArr.length(); i++) {
@@ -915,6 +920,10 @@ public final class PlayerAPI implements VideoOutput.Events {
                     throw ioEx;
                 }
             });
+        }
+        if (s.descriptor.bilibiliRangeCompat && ("video".equals(trackRole) || "audio".equals(trackRole))) {
+            // Inside the failure tracker: a rejected probe alone is not a failed playback.
+            clientBuilder.addInterceptor(new BilibiliRangeInterceptor(activeUrl));
         }
         OkHttpClient trackClient = clientBuilder.build();
         s.clients.add(trackClient);
@@ -1452,7 +1461,12 @@ public final class PlayerAPI implements VideoOutput.Events {
                     if (format.width > 0 && format.height > 0) {
                         input.width = format.width; input.height = format.height; input.pixelRatio = format.pixelWidthHeightRatio;
                     }
-                    input.metadata(release, s.toWindowPtsUs(pts));
+                    int transfer = format.colorInfo == null ? -1 : format.colorInfo.colorTransfer;
+                    if (codec != null && codec.containsKey(android.media.MediaFormat.KEY_COLOR_TRANSFER)) {
+                        int output = codec.getInteger(android.media.MediaFormat.KEY_COLOR_TRANSFER);
+                        if (output > 0) transfer = output;
+                    }
+                    input.metadata(release, s.toWindowPtsUs(pts), transfer);
                 });
                 s.player.addListener(new Player.Listener() {
                     @Override public void onPlayerError(PlaybackException e) {

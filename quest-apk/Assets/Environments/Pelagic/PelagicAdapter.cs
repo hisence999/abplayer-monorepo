@@ -67,17 +67,28 @@ namespace ABPlayer
             windows?.Tick();
             bool movie = frame.HasVideo || CatalogHomeView.Instance?.HasPhotoDisplayed == true;
             float dt = Mathf.Min(.075f, Time.unscaledDeltaTime);
-            dim = !started ? (movie ? 1f : 0f) :
-                Mathf.MoveTowards(dim, movie ? 1f : 0f, dt * .55f);
+            // Follow the player's first-frame fade and hold it through seeks.
+            if (frame.UsePlaybackLighting) dim = frame.PlaybackBlend;
+            else
+                dim = !started ? (movie ? 1f : 0f) :
+                    Mathf.MoveTowards(dim, movie ? 1f : 0f, dt * .55f);
             started = true;
             seconds += dt * (1f - .48f * dim);
             float exposure = frame.EnvironmentBrightness / BrightnessController.DEFAULT_BRIGHTNESS;
             exposure = Mathf.Min(exposure, 1f + .32f * (exposure - 1f));
+            float cinema = dim;
+            if (frame.UsePlaybackLighting)
+            {
+                // The common playback fade already lowers the house lights. Keep
+                // only a gentle falloff near the screen and retain deep-blue detail.
+                cinema *= .30f;
+                exposure += .18f * Mathf.Clamp01(1f - exposure);
+            }
             Color tint = frame.HasVideo && frame.FilmLinkEnabled ?
                 frame.AmbientColor * Mathf.Clamp01(frame.Luminance) : Color.black;
             var eye = transform.position + Vector3.up * 1.45f;
             var direction = frame.ScreenTransform ? (frame.ScreenCenter - eye).normalized : transform.forward;
-            PoseAt(seconds, exposure, tint, direction, dim);
+            PoseAt(seconds, exposure, tint, direction, cinema);
         }
 
         public void PoseAt(float t, float exposure, Color tint, Vector3 heading, float cinema)

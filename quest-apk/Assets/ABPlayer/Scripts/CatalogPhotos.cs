@@ -63,6 +63,8 @@ namespace ABPlayer
         public Transform PhotoScreenTransform => photo != null && photo.Screen ? photo.Screen.transform : null;
         internal bool IsPhotoFeedbackPeeking => photoToolbar != null && photoToolbar.IsFeedbackPeeking;
         internal Material PhotoMaterial => photo?.Material;
+        // Use the original in all viewing modes, never a packed stereo image or a depth-warped eye.
+        internal Texture2D PhotoLightSource => HasPhotoDisplayed && photo.Screen.activeSelf ? photo.Mono : null;
         public GameObject PhotoBackdropObject => photo?.Backdrop;
         public GameObject PhotoEnvSkirtObject => photo?.EnvSkirt;
         public Material PhotoEnvSkirtMaterial => photo?.EnvSkirtMaterial;
@@ -578,25 +580,8 @@ namespace ABPlayer
                 : Mathf.Max(0.1f, photo.Screen.transform.lossyScale.y);
             float aspect = Mathf.Max(0.005f, photo.Aspect);
             float extIntensity = Relighted.GetExternalIntensity();
-            float targetCornerNorm;
-            float targetFeatherNorm;
-            if (virtualEnv)
-            {
-                // Share the exact same virtual-environment feather metrics as video's EnvironmentScreenHole.
-                EnvironmentScreenHole.ComputeHoleFeatherMetrics(
-                    heightRef, aspect, relight, extIntensity, featherEnabled, Relighted.GetOutwardFeatherMode(),
-                    out targetCornerNorm, out targetFeatherNorm, out _);
-            }
-            else if (featherEnabled)
-            {
-                targetCornerNorm = Mathf.Min(.08f / heightRef, .4f * Mathf.Min(1f, aspect));
-                targetFeatherNorm = .084f / heightRef;
-            }
-            else
-            {
-                targetCornerNorm = Mathf.Min(Relighted.CleanCornerMetres / heightRef, .45f * Mathf.Min(1f, aspect));
-                targetFeatherNorm = 0f;
-            }
+            EnvironmentScreenHole.ComputeFlatFeatherMetrics(heightRef, aspect, featherEnabled, virtualEnv,
+                Relighted.GetOutwardFeatherMode(), relight, extIntensity, out float targetCornerNorm, out float targetFeatherNorm);
             if (featherChanged || virtualEnvChanged || Mathf.Abs(heightRef - photo.LastLossyHeight) > 0.001f ||
                 Mathf.Abs(targetCornerNorm - photo.LastCornerNorm) > eps || Mathf.Abs(targetFeatherNorm - photo.LastFeatherNorm) > eps)
             {
@@ -1218,8 +1203,12 @@ namespace ABPlayer
             cachedPhotoIndex = -1;
             ClearPhotoPreloadCache();
             old.Cancel(changingImage: true);
-            old.Screen.SetActive(false);
-            Destroy(old.Screen);
+            // Scene shutdown can destroy the screen before the catalog.
+            if (old.Screen)
+            {
+                old.Screen.SetActive(false);
+                Destroy(old.Screen);
+            }
             if (old.Backdrop)
             {
                 old.Backdrop.SetActive(false);

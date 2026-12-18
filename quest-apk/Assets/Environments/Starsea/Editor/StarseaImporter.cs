@@ -10,6 +10,7 @@ using UnityEngine.Rendering;
 namespace ABPlayer.Editor
 {
     // Tools/Starsea/export.py writes SEA1. Tools/Emberlake/camp.py adds a detail map in SEA2.
+    // SEA3 appends authored normals after each index buffer for view-dependent highlights.
     [ScriptedImporter(1, "abshow")]
     public sealed class StarseaImporter : ScriptedImporter
     {
@@ -19,7 +20,8 @@ namespace ABPlayer.Editor
             using var gzip = new GZipStream(file, CompressionMode.Decompress);
             using var input = new BinaryReader(gzip);
             uint magic = input.ReadUInt32();
-            bool detailMaps = magic == 0x32414553;
+            bool normals = magic == 0x33414553;
+            bool detailMaps = normals || magic == 0x32414553;
             if (!detailMaps && magic != 0x31414553) throw new InvalidDataException(ctx.assetPath);
             int groups = input.ReadInt32();
             if (groups <= 0 || groups > 32) throw new InvalidDataException("Invalid batch count");
@@ -27,6 +29,7 @@ namespace ABPlayer.Editor
             var colors = new List<Color32>();
             var uv = new List<Vector2>();
             var cues = new List<Vector4>();
+            var directions = normals ? new List<Vector3>() : null;
             var indices = new int[groups][];
             string folder = Path.GetDirectoryName(ctx.assetPath).Replace('\\','/') + "/";
             string venue = Path.GetFileNameWithoutExtension(ctx.assetPath);
@@ -82,10 +85,14 @@ namespace ABPlayer.Editor
                     if ((uint)i>=(uint)n) throw new InvalidDataException("Bad vertex index");
                     indices[s][j]=start+i;
                 }
+                if (normals)
+                    for (int j=0;j<n;j++)
+                        directions.Add(new Vector3(input.ReadSingle(),input.ReadSingle(),input.ReadSingle()));
             }
             var mesh=new Mesh { name=venue, indexFormat=pos.Count < 65536 ? IndexFormat.UInt16 : IndexFormat.UInt32 };
             mesh.SetVertices(pos);
             mesh.SetColors(colors);
+            if (normals) mesh.SetNormals(directions);
             mesh.SetUVs(0,uv);
             mesh.SetUVs(1,cues);
             mesh.subMeshCount=groups;

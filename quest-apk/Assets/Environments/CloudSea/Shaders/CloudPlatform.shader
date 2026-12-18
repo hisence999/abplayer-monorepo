@@ -58,12 +58,13 @@ Shader "Cloud Sea/Platform"
                 float3 n = normalize(i.normal);
                 float3 v = normalize(_WorldSpaceCameraPos - i.world);
                 float3 L = _CloudSunDir.xyz;
-                half3 film = CloudFilmAverage();
+                half house = ABPHouseLight(.035h);
                 half linked = _CloudScreenCenter.w > 0.5 ? 1 : 0;
 
                 if (i.tag > 0.25 && i.tag < 0.75)
                 {
-                    half3 rim = lerp(_RimColor.rgb, film * 2.2 + _RimColor.rgb * 0.15, _RimFilm * linked);
+                    half3 film = ABPFilmActive() ? ABPFilmSpill(i.world) * _CloudScreenParams.x : CloudFilmAverage();
+                    half3 rim = lerp(_RimColor.rgb*house, film * 2.2 + _RimColor.rgb*house * 0.15, _RimFilm * linked);
                     return half4(rim, 1);
                 }
 
@@ -72,9 +73,9 @@ Shader "Cloud Sea/Platform"
                     float wrap = saturate((dot(n, L) + 0.3) / 1.3);
                     float below = saturate(-n.y);
                     half3 light = _CloudSunColor.rgb * (wrap * 0.8) + _CloudShade.rgb * (0.35 + 0.65 * below) + _CloudSunColor.rgb * (0.12 * below);
-                    half3 rock = _RockColor.rgb * light + CloudFilmIrradiance(i.world, n) * _RockColor.rgb;
+                    half3 rock = _RockColor.rgb * light * house + CloudFilmIrradiance(i.world, n) * _RockColor.rgb;
                     float depth = saturate(-i.local.y / 2.4);
-                    return half4(lerp(rock, _CloudShade.rgb * 0.7, depth * depth * 0.5), 1);
+                    return half4(lerp(rock, _CloudShade.rgb * 0.7 * house, depth * depth * 0.5), 1);
                 }
 
                 float r = length(i.local.xz);
@@ -84,11 +85,15 @@ Shader "Cloud Sea/Platform"
                 float groove = max(1 - smoothstep(0.0, 0.012, abs(r - 0.95)), 1 - smoothstep(0.0, 0.012, abs(r - (_PlatformRadius - 0.22))));
                 albedo *= 1 - groove * _Inlay * 0.55;
                 half3 ambient = _CloudZenith.rgb * 0.7 + _CloudHorizonAway.rgb * 0.45 + _CloudHorizonSun.rgb * 0.25;
-                half3 light = _CloudSunColor.rgb * saturate(dot(n, L) + 0.05) + ambient + CloudFilmIrradiance(i.world, n);
+                half3 light = (_CloudSunColor.rgb * saturate(dot(n, L) + 0.05) + ambient) * house + CloudFilmIrradiance(i.world, n);
                 float3 rd = reflect(-v, n);
                 half fresnel = 0.04 + 0.96 * pow(1 - saturate(dot(n, v)), 5);
-                half3 col = albedo * light + CloudSkyGradient(rd) * (fresnel * _Polish);
-                col += film * (groove * _Inlay * 0.6 * linked);
+                half3 col = albedo * light + CloudSkyGradient(rd) * (fresnel * _Polish * house);
+                UNITY_BRANCH if (groove > 0 && linked > 0)
+                {
+                    half3 film = ABPFilmActive() ? ABPFilmSpill(i.world) * _CloudScreenParams.x : CloudFilmAverage();
+                    col += film * (groove * _Inlay * 0.6 * linked);
+                }
                 return half4(col, 1);
             }
             ENDCG

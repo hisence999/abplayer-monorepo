@@ -29,6 +29,8 @@ namespace ABPlayer
 
         static readonly string[] ProjectionLabels = { "平面", "VR 180°", "VR 360°" };
         static readonly string[] StereoLabels = { "2D", "左右 3D", "上下 3D" };
+        static readonly string[] SbsPackingLabels = { "自动（按标记）", "半宽（压缩）", "全宽（全解）" };
+        static readonly string[] OuPackingLabels = { "自动（按标记）", "半高（压缩）", "全高（全解）" };
         static readonly float[] SpeedChoices = { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f };
         static readonly string[] SpeedLabels = { "0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x" };
         static readonly (string key, string label)[] DefaultQualities =
@@ -51,6 +53,9 @@ namespace ABPlayer
         TMP_Text headingText;
         readonly Button[] projectionButtons = new Button[3];
         readonly Button[] stereoButtons = new Button[3];
+        readonly Button[] packingButtons = new Button[3];
+        readonly TMP_Text[] packingLabels = new TMP_Text[3];
+        RectTransform packingRow;
         readonly Button[] speedButtons = new Button[6];
         RectTransform qualityPillsHost;
         readonly List<Button> qualityButtons = new();
@@ -178,6 +183,22 @@ namespace ABPlayer
             var divider2 = Rect(front, "Mid divider");
             Box(divider2, PadX, 188f, w - PadX * 2f, 1.5f);
             Surface(divider2, new Color(1f, 1f, 1f, .20f), false, null);
+
+            packingRow = CreateRowContainer("画面比例行", 42f);
+            RowLabel(packingRow, "画面比例", PadX, 5f);
+            for (int i = 0; i < packingButtons.Length; i++)
+            {
+                var packing = (StereoPacking)i;
+                var btn = PillButton(packingRow, SbsPackingLabels[i], () =>
+                {
+                    Haptics.Click();
+                    manager?.SetStereoPacking(packing);
+                }, style, false, false, 17f);
+                btn.name = "Packing_" + packing;
+                Box((RectTransform)btn.transform, ControlX + i * 182f, 1f, 168f, 40f);
+                packingButtons[i] = btn;
+                packingLabels[i] = btn.GetComponentInChildren<TMP_Text>(true);
+            }
 
             // Dynamic Row A: VR 视角 (shown when Projection != Flat || IsPanoMode)
             vrViewRow = CreateRowContainer("VR视角行", 42f);
@@ -723,12 +744,14 @@ namespace ABPlayer
             }
         }
 
-        void UpdateDynamicLayout(bool showVr, bool showAi3D, bool showDisparity, bool showParts)
+        void UpdateDynamicLayout(bool showVr, bool showAi3D, bool showDisparity, bool showPacking)
         {
             float y = 202f;
             const float rowStep = 50f;
             bool anyExtra = false;
 
+            packingRow.gameObject.SetActive(showPacking);
+            if (showPacking) { Box(packingRow, 0f, y, PanelWidth, 42f); y += rowStep; anyExtra = true; }
             if (vrViewRow)
             {
                 vrViewRow.gameObject.SetActive(showVr);
@@ -792,6 +815,7 @@ namespace ABPlayer
             bool onDeviceActive = manager && manager.IsOnDevice3DActive;
             bool showAi3D = manager && manager.OrdinaryFlat;
             bool showDisparity = displayStereo != 0 || onDeviceActive;
+            bool showPacking = manager && manager.CanAdjustStereoPacking;
             int partCount = manager ? manager.PartCount : 0;
             bool showParts = partCount > 1;
 
@@ -803,6 +827,15 @@ namespace ABPlayer
                 if (projectionButtons[i]) SetPillSelected(projectionButtons[i], i == proj);
             for (int i = 0; i < stereoButtons.Length; i++)
                 if (stereoButtons[i]) SetPillSelected(stereoButtons[i], !onDeviceActive && i == sourceStereo);
+            if (showPacking)
+            {
+                var captions = sourceStereo == 2 ? OuPackingLabels : SbsPackingLabels;
+                for (int i = 0; i < packingButtons.Length; i++)
+                {
+                    packingLabels[i].text = captions[i];
+                    SetPillSelected(packingButtons[i], i == (int)manager.PackingOverride);
+                }
+            }
             bool rtxOnline = manager && manager.CanUsePcRtx3DForCurrentFeed;
             bool rtxActive = manager && manager.CurrentDisplayMode == PlaybackDisplayMode.PcRtx3D;
             bool showRtxButton = rtxOnline || rtxActive;
@@ -905,6 +938,8 @@ namespace ABPlayer
                     ? "VR 模式：拖底部细条或按住握把旋转视角 · 扳机+摇杆缩放 · 长按 B/Y 回正 · 纯黑无透视"
                     : player.Projection != Projection.Flat
                         ? "平面预览模式：点击画面下方「进入 3D 世界」即可进入沉浸球幕"
+                        : showPacking
+                            ? (sourceStereo == 2 ? "画面偏扁时选半高，偏高时选全高" : "画面偏窄时选半宽，偏宽时选全宽")
                         : showAi3D
                             ? (onDeviceActive ? "当前：端侧 3D（头显本地推理，离线可用）"
                                 : rtxActive ? (manager.IsPcRealtimePlayback
@@ -915,7 +950,7 @@ namespace ABPlayer
                             : "原生 3D 立体模式：可微调视差或校准片源左右/上下分屏";
             }
 
-            UpdateDynamicLayout(inPano, showAi3D, showDisparity, showParts);
+            UpdateDynamicLayout(inPano, showAi3D, showDisparity, showPacking);
         }
 
         void OnDestroy()

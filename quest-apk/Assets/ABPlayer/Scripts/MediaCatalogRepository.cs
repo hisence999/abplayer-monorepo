@@ -362,6 +362,11 @@ namespace ABPlayer
 
         public IEnumerator ResolveOnlineSource(CatalogMedia media, int partPage, string preferredQuality, Action<PlaybackSourceDescriptor> done, bool forceRefresh = false)
         {
+            if (media?.Source == ExternalSourceRules.SourceId)
+            {
+                yield return network.ExternalClient.ResolveOnlineSource(media, partPage, preferredQuality, done, forceRefresh);
+                yield break;
+            }
             if (media?.Source == "local")
             {
                 string url = media.MovieId == 0 ? Spatial.Stream2DUrl("local", media.Uri) : "";
@@ -881,6 +886,11 @@ namespace ABPlayer
         public void EnqueueWithPreset(CatalogMedia media, string qualityPreset, Action<string> done, bool focus = false)
         {
             if (media == null) return;
+            if (media.Source == ExternalSourceRules.SourceId)
+            {
+                done?.Invoke("第三方源不支持 PC 3D 转换，请在播放页开启端侧实时 3D");
+                return;
+            }
             if (string.IsNullOrWhiteSpace(network.spatialOrigin))
             {
                 done?.Invoke("请在连接设置中填写 PC 3D 转换地址");

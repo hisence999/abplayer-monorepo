@@ -23,6 +23,7 @@ namespace ABPlayer
             new("bilibili", "B站", 0),
             new(AvmFolderBrowser.Tab, "PC 文件夹", -1),
             new("local", "AVM 片匣", 2),
+            new(ExternalSourceRules.SourceId, ExternalSourceRules.DefaultDisplayName, -1),
             new("tasks", "任务", 3),
             new("settings", "设置", 4),
         };
@@ -85,6 +86,8 @@ namespace ABPlayer
                 icon.enabled = false;
                 if (entry.Route == AvmFolderBrowser.Tab)
                     FolderGlyph(icon.transform, 22f, Color.white);
+                else if (entry.Route == ExternalSourceRules.SourceId)
+                    PluginGlyph(icon.transform, 22f, Color.white);
                 else
                 {
                     var graphic = Rect(icon.transform, "Source").gameObject.AddComponent<RawImage>();
@@ -117,13 +120,14 @@ namespace ABPlayer
 
         float CenterForSlot(int visibleIndex, int visibleCount)
         {
-            if (visibleCount <= 1) return home.Style.railHeight * 0.5f;
-            if (visibleCount == entries.Count)
+            float height = rail ? rail.sizeDelta.y : home.Style.railHeight;
+            if (visibleCount <= 1) return height * 0.5f;
+            if (visibleCount >= 5)
             {
-                return 28f + visibleIndex * (home.Style.railHeight - 56f) / (visibleCount - 1);
+                return 28f + visibleIndex * (height - 56f) / (visibleCount - 1);
             }
             float pad = visibleCount == 2 ? 56f : 36f;
-            float span = Mathf.Max(1f, home.Style.railHeight - pad * 2f);
+            float span = Mathf.Max(1f, height - pad * 2f);
             return pad + visibleIndex * (span / Mathf.Max(1, visibleCount - 1));
         }
 
@@ -152,6 +156,7 @@ namespace ABPlayer
             var caps = home.Repository?.Capabilities;
             bool showPcFolders = caps != null && caps.CanBrowsePcFolders;
             bool showAvmLibrary = caps != null && caps.CanShowAvmLibrary;
+            bool showExternal = home.Network?.ExternalSources?.HasAnyEndpoint == true;
             bool showTasks = caps != null && caps.IsSpatialConfigured;
 
             int visibleCount = 0;
@@ -160,9 +165,24 @@ namespace ABPlayer
                 string route = entries[i].Route;
                 bool vis = route == "local" ? showAvmLibrary
                     : route == AvmFolderBrowser.Tab ? showPcFolders
+                    : route == ExternalSourceRules.SourceId ? showExternal
                     : route == "tasks" ? showTasks : true;
                 entryVisible[i] = vis;
                 if (vis) visibleCount++;
+            }
+
+            if (rail)
+            {
+                float targetH = visibleCount > 5 ? Mathf.Max(home.Style.railHeight, 56f + (visibleCount - 1) * 46f) : home.Style.railHeight;
+                if (!Mathf.Approximately(rail.sizeDelta.y, targetH))
+                {
+                    rail.sizeDelta = new Vector2(home.Style.railWidth, targetH);
+                    var canvasRect = (RectTransform)canvas.transform;
+                    var size = Vector2.Max(canvasRect.sizeDelta, Vector2.Scale(rail.sizeDelta, rail.localScale));
+                    canvasRect.sizeDelta = size;
+                    var collider = canvas.transform.parent.GetComponentInChildren<BoxCollider>(true);
+                    if (collider) collider.size = new Vector3(size.x, size.y, collider.size.z);
+                }
             }
 
             var type = PlayerApp.GetViewModel()?.CurrentView.Value?.ViewType;

@@ -53,55 +53,33 @@ Shader "ABPlayer/SpatialVideoDepthTransition"
         {
             CGPROGRAM
             #pragma target 3.0
-            #pragma vertex vert
+            #pragma vertex ABPlayerVideoVert
             #pragma multi_compile_instancing
             #pragma fragment frag
-            #include "UnityCG.cginc"
+            #include "ABPlayerVideoSampling.cginc"
             #include "ABPlayerDepthTransition.cginc"
             #include "ABPlayerOnDevice3D.cginc"
 
-            struct appdata
-            {
-                float4 vertex : POSITION;
-                float2 uv : TEXCOORD0;
-                UNITY_VERTEX_INPUT_INSTANCE_ID
-            };
-            struct v2f
-            {
-                float4 pos : SV_POSITION;
-                float2 uv : TEXCOORD0;
-                UNITY_VERTEX_OUTPUT_STEREO
-            };
-
             sampler2D _MainTex;
-            float4 _MainTex_TexelSize;
             float4 _VideoToneGain;
             float4 _VideoToneOffset;
             float _ResolutionPaywallAlpha, _StereoLayout, _FxAspect, _FixedVenue, _PhotoFeather;
 
-            v2f vert(appdata v)
-            {
-                v2f o;
-                UNITY_SETUP_INSTANCE_ID(v);
-                UNITY_INITIALIZE_OUTPUT(v2f, o);
-                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
-                o.pos = UnityObjectToClipPos(v.vertex);
-                o.uv = v.uv;
-                return o;
-            }
-
-            fixed4 frag(v2f i) : SV_Target
+            fixed4 frag(ABPlayerVideoVaryings i) : SV_Target
             {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float eye = ABPlayerResolveEye(unity_StereoEyeIndex);
-                if (_OnDevice3D > 0.5 && _StereoLayout < 0.5)
+                bool device3D = _OnDevice3D > 0.5 && _StereoLayout < 0.5;
+                float coverage = _FixedVenue > 0.5 ? ABPlayerFixedScreenCoverage(i.uv) :
+                    (device3D || _PhotoFeather > 0.5 ? ABPlayerFlatMeshCornerAlpha(i.uv) : 1.0);
+                if (device3D)
                 {
                     float2 warpedUV = ABPlayerOnDevice3DWarpUV(i.uv, eye);
                     fixed4 dCol = tex2D(_MainTex, warpedUV);
                     if (_SourceIsGamma > 0.5)
                         dCol.rgb = GammaToLinearSpace(dCol.rgb);
                     dCol.rgb = saturate(dCol.rgb * _VideoToneGain.rgb + _VideoToneOffset.rgb);
-                    dCol.a *= _ResolutionPaywallAlpha * (_FixedVenue > 0.5 ? 1.0 : ABPlayerFlatMeshCornerAlpha(i.uv));
+                    dCol.a *= _ResolutionPaywallAlpha * coverage;
                     return dCol;
                 }
                 float2 uv = i.uv;
@@ -152,8 +130,7 @@ Shader "ABPlayer/SpatialVideoDepthTransition"
                 if (_SourceIsGamma > 0.5)
                     c.rgb = GammaToLinearSpace(c.rgb);
                 c.rgb = saturate(c.rgb * _VideoToneGain.rgb + _VideoToneOffset.rgb);
-                float cornerAlpha = (_PhotoFeather > 0.5 && _FixedVenue < 0.5) ? ABPlayerFlatMeshCornerAlpha(i.uv) : 1.0;
-                c.a *= _ResolutionPaywallAlpha * cornerAlpha;
+                c.a *= _ResolutionPaywallAlpha * coverage;
                 return c;
             }
             ENDCG

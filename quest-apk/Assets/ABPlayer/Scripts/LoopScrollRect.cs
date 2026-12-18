@@ -55,6 +55,8 @@ namespace ABPlayer
         protected int itemTypeEnd;
         protected Vector2 m_Velocity;
         protected bool m_Dragging;
+        int lastScrollFrame = -10;
+        internal bool PaceCovers => isActiveAndEnabled && Time.frameCount - lastScrollFrame <= 2;
         protected Vector2 m_PrevDragLocalPos;
 
         public Vector2 velocity
@@ -231,6 +233,9 @@ namespace ABPlayer
                 if (!Mathf.Approximately(clampedX, pos.x)) m_Velocity.x = 0f;
                 pos.x = clampedX;
             }
+            // Thumbstick, drag and inertia all pass through this clamp. Ignore
+            // a held stick at the boundary and subpixel tails of a fling.
+            if (Mathf.Abs(m_Content.anchoredPosition.y - pos.y) >= .5f) lastScrollFrame = Time.frameCount;
             m_Content.anchoredPosition = pos;
             m_OnValueChanged?.Invoke(new Vector2(0f, verticalNormalizedPosition));
             if (pastVerticalEnd) onScrollPastEnd?.Invoke();

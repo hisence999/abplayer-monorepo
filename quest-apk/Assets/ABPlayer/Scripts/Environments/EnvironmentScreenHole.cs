@@ -33,6 +33,10 @@ namespace ABPlayer
         Material holeMaterial, hardMaterial;
         MeshRenderer holeRenderer;
         MyVulkanSurfacePlugin player;
+        Material screenDepth;
+        Shader videoShader;
+        MaterialPropertyBlock depthMask;
+        static readonly int VideoAlphaId = Shader.PropertyToID("_ResolutionPaywallAlpha");
 
         public bool IsPunchingActive => holeRenderer && holeRenderer.enabled;
         public float CurrentFeatherNorm => !FixedVenueAdapter.IsSeated && holeMaterial ? holeMaterial.GetFloat(FeatherId) : 0f;
@@ -74,6 +78,34 @@ namespace ABPlayer
                     : (featherMetres / localH);
         }
 
+        // The frozen return frame uses the same screen-local mask as live content.
+        internal static void ComputeFlatFeatherMetrics(Vector3 localScale, bool featherEnabled,
+            bool virtualEnv, bool outward, float relight, float intensity,
+            out float aspect, out float corner, out float feather)
+        {
+            float height = Mathf.Max(0.002f, Mathf.Abs(localScale.y));
+            aspect = Mathf.Max(0.005f, Mathf.Abs(localScale.x) / height);
+            ComputeFlatFeatherMetrics(height, aspect, featherEnabled, virtualEnv, outward,
+                relight, intensity, out corner, out feather);
+        }
+
+        // A photo outside video space uses its displayed height and source
+        // aspect, which may differ from the local dimensions of the quad.
+        internal static void ComputeFlatFeatherMetrics(float height, float aspect, bool featherEnabled,
+            bool virtualEnv, bool outward, float relight, float intensity, out float corner, out float feather)
+        {
+            if (virtualEnv)
+            {
+                ComputeHoleFeatherMetrics(height, aspect, relight, intensity, featherEnabled, outward,
+                    out corner, out feather, out _);
+                return;
+            }
+            corner = featherEnabled
+                ? Mathf.Min(0.08f / height, 0.4f * Mathf.Min(1f, aspect))
+                : Mathf.Min(Relighted.CleanCornerMetres / height, 0.45f * Mathf.Min(1f, aspect));
+            feather = featherEnabled ? 0.084f / height : 0f;
+        }
+
         internal void Initialize()
         {
             gameObject.layer = 0; // Default layer: visible to main eye camera, invisible to env glass capture (layer 20)
@@ -106,6 +138,10 @@ namespace ABPlayer
             filter.sharedMesh = quadMesh;
 
             holeMaterial = new Material(shader) { hideFlags = HideFlags.DontSave };
+            var depthShader = Resources.Load<Shader>("Shaders/ABPlayerScreenDepth");
+            if (depthShader && depthShader.isSupported)
+                screenDepth = new Material(depthShader) { hideFlags = HideFlags.DontSave };
+            videoShader = Shader.Find("Unlit/SpatialVideo");
             holeRenderer = gameObject.AddComponent<MeshRenderer>();
             holeRenderer.sharedMaterial = holeMaterial;
             holeRenderer.shadowCastingMode = ShadowCastingMode.Off;
@@ -115,6 +151,91 @@ namespace ABPlayer
             holeRenderer.enabled = false;
         }
 
+        // Both distances are expressed in units of screen height. Keeping the
+        // whole corner radius inside the guard also covers a rounded square.
+        public static Vector2 ComputeOpaqueInterior(float aspect, float corner, float feather)
+        {
+            if (!(aspect >= .2f && aspect <= 5f && corner >= 0f && feather >= 0f)) return Vector2.zero;
+            float inset = Mathf.Max(.05f, Mathf.Max(corner, feather) + .018f);
+            var scale = new Vector2(Mathf.Min(.9f, 1f - 2f * inset / aspect), 1f - 2f * inset);
+            return scale.x >= .25f && scale.y >= .25f ? scale : Vector2.zero;
+        }
+
+        void DrawScreenDepth(Transform screen, bool underlay)
+        {
+            var env = VirtualEnvironmentManager.Instance;
+            if (!screenDepth || !env || env.IsTransitioning || !env.ActiveDescriptor ||
+                VirtualEnvironmentManager.RoomWindowsVisible || VirtualEnvironmentManager.ScreenHiddenForTransition ||
+                Relighted.GetCurrentFlatVideoVisualAlpha() < 1f) return;
+            // The indoor venues already have opaque backings at the screen plane.
+            switch (env.ActiveDescriptor.id)
+            {
+                case "cloud-sea": case "obsidian-lake": case "crystal-grotto": case "emberlake": break;
+                default: return;
+            }
+
+            var eye = Camera.main;
+            if (!eye || !eye.isActiveAndEnabled || eye.orthographic) return;
+            Vector3 size = screen.lossyScale;
+            Vector3 view = screen.position - eye.transform.position;
+            float distance = view.magnitude;
+            // Very small or grazing panels have a large pixel AA footprint.
+            if (distance < .1f || Mathf.Min(size.x, size.y) < distance * .16f ||
+                Mathf.Abs(Vector3.Dot(view, screen.forward)) < distance * .5f) return;
+
+            float aspect = size.x / size.y;
+            float corner = 0f, feather = 0f;
+            Matrix4x4 matrix;
+            if (underlay)
+            {
+                // Match the unpadded hole, never the enlarged halo quad.
+                matrix = Matrix4x4.TRS(screen.position, screen.rotation, size);
+                if (!FixedVenueAdapter.IsSeated)
+                    ComputeHoleFeatherMetrics(screen.localScale.y, aspect, 1f, 0f,
+                        Relighted.IsVideoFeatherEnabled(), Relighted.GetOutwardFeatherMode(),
+                        out corner, out feather, out _);
+            }
+            else
+            {
+                // Only the normal opaque video path. Photos, transition
+                // materials and a disabled floating screen must not write Z.
+                if (!player.UsingMeshVideoOutput || player.FlatOverlayVisible || !player.VideoTexture ||
+                    !screen.gameObject.activeInHierarchy || !screen.TryGetComponent<MeshRenderer>(out var renderer) ||
+                    !renderer.enabled || renderer.forceRenderingOff || (eye.cullingMask & (1 << screen.gameObject.layer)) == 0) return;
+                var video = renderer.sharedMaterial;
+                if (!video || !videoShader || video.shader != videoShader || !video.mainTexture ||
+                    video != Relighted.GetSpaitalVideoMaterial() || video.GetFloat(VideoAlphaId) < 1f) return;
+#if ABPLAYER_PICO
+                if (video.IsKeywordEnabled("ABP_PICO_ROOM_MESH")) return;
+#endif
+                matrix = screen.localToWorldMatrix;
+                if (!FixedVenueAdapter.IsSeated)
+                {
+                    // LightController can override the material for this renderer.
+                    if (renderer.HasPropertyBlock())
+                    {
+                        depthMask ??= new MaterialPropertyBlock();
+                        renderer.GetPropertyBlock(depthMask);
+                        if (depthMask.HasFloat(VideoAlphaId) && depthMask.GetFloat(VideoAlphaId) < 1f) return;
+                    }
+                    else depthMask?.Clear();
+                    float MaskValue(int id) => depthMask != null && depthMask.HasFloat(id)
+                        ? depthMask.GetFloat(id) : video.GetFloat(id);
+                    aspect = Mathf.Min(aspect, MaskValue(AspectId));
+                    corner = MaskValue(CornerId);
+                    feather = MaskValue(FeatherId);
+                }
+            }
+            Vector2 scale = ComputeOpaqueInterior(aspect, corner, feather);
+            if (scale == Vector2.zero) return;
+            // Submit for this eye camera and this frame only. Glass cubemaps
+            // and transition captures must still see the complete environment.
+            var rp = new RenderParams(screenDepth) { camera = eye, layer = gameObject.layer,
+                shadowCastingMode = ShadowCastingMode.Off, receiveShadows = false,
+                lightProbeUsage = LightProbeUsage.Off, reflectionProbeUsage = ReflectionProbeUsage.Off };
+            Graphics.RenderMesh(rp, quadMesh, 0, matrix * Matrix4x4.Scale(new Vector3(scale.x, scale.y, 1f)));
+        }
+
         void LateUpdate()
         {
             if (!holeRenderer || !holeMaterial) return;
@@ -122,9 +243,10 @@ namespace ABPlayer
             var screen = Relighted.GetScreenTransform();
 
             bool envBlocksUnderlay = VirtualEnvironmentManager.RequiresUnderlayHolePunch;
-            bool flatOverlayShown = player && player.HasFrame && player.FlatOverlayVisible &&
-                !player.UsingMeshVideoOutput && !player.IsPanoMode.Value &&
+            bool flat = player && player.HasFrame && !player.IsPanoMode.Value &&
                 !Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying();
+            bool flatOverlayShown = flat && player.FlatOverlayVisible && !player.UsingMeshVideoOutput;
+            if (envBlocksUnderlay && flat && screen) DrawScreenDepth(screen, flatOverlayShown);
 
             if (!envBlocksUnderlay || !flatOverlayShown || !screen || VirtualEnvironmentManager.ScreenHiddenForTransition)
             {
@@ -204,6 +326,11 @@ namespace ABPlayer
 
         void OnDestroy()
         {
+            if (screenDepth)
+            {
+                if (Application.isPlaying) Destroy(screenDepth);
+                else DestroyImmediate(screenDepth);
+            }
             if (hardMaterial)
             {
                 if (Application.isPlaying) Destroy(hardMaterial);

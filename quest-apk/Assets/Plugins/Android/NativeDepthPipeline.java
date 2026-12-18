@@ -267,7 +267,8 @@ final class NativeDepthPipeline {
     private boolean sizeResourcesReady;
     private int allocModelW, allocModelH;
     private boolean allocPortrait;
-    private int boxProg, boxPos, boxOes, boxTransform, boxOutTexel;
+    private final String hdrSource;
+    private int boxProg, boxPos, boxOes, boxTransform, boxOutTexel, boxHdr;
     private int emaProg, emaPos, emaCurr, emaPrev, emaRgb, emaPrevRgb, emaTexel, emaReset;
     private int dilateProg, dilatePos, dilateDepth, dilateTexel, dilateFgDil;
     private int blurXProg, blurXPos, blurXDepth, blurXTexel, blurXInvTwoSig2;
@@ -296,6 +297,7 @@ final class NativeDepthPipeline {
         "uniform mat4 uTransform;\n" +
         "uniform vec2 uOutTexel;\n" +
         "varying vec2 vUv;\n" +
+        "// COLOR_TRANSFER\n" +
         "void main() {\n" +
         "    vec3 sum = vec3(0.0);\n" +
         "    for (int iy = 0; iy < 4; iy++) {\n" +
@@ -307,7 +309,7 @@ final class NativeDepthPipeline {
         "            sum += texture2D(uOesTex, oesUv).rgb;\n" +
         "        }\n" +
         "    }\n" +
-        "    gl_FragColor = vec4(sum * 0.0625, 1.0);\n" +
+        "    gl_FragColor = vec4(toSdr(sum * 0.0625), 1.0);\n" +
         "}\n";
 
     // Pass 0: Static-locking motion-gated temporal EMA on model-space depth.
@@ -641,7 +643,8 @@ final class NativeDepthPipeline {
         "    fragColor = vec4(rgb, outA);\n" +
         "}\n";
 
-    NativeDepthPipeline(Context context, boolean isEs3, FloatBuffer sharedQuad, Listener listener, Runnable wakeupCallback) {
+    NativeDepthPipeline(Context context, boolean isEs3, FloatBuffer sharedQuad, String hdrSource, Listener listener, Runnable wakeupCallback) {
+        this.hdrSource = hdrSource;
         this.context = context;
         this.isEs3 = isEs3;
         this.quad = sharedQuad;
@@ -1358,6 +1361,7 @@ final class NativeDepthPipeline {
         glBindFramebuffer(GL_FRAMEBUFFER, rgbSmallFbo[slot]);
         glViewport(0, 0, modelW, modelH);
         glUseProgram(boxProg);
+        glUniform1f(boxHdr, input.hdrTransfer);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, input.texture);
         glVertexAttribPointer(boxPos, 2, GL_FLOAT, false, 0, quad);
@@ -1991,7 +1995,8 @@ final class NativeDepthPipeline {
 
     private void ensureShaders() {
         if (shadersReady) return;
-        boxProg = linkProgram(QUAD_VS, BOX4_FS);
+        boxProg = linkProgram(QUAD_VS, BOX4_FS.replace("// COLOR_TRANSFER", hdrSource));
+        boxHdr = glGetUniformLocation(boxProg, "uHdrTransfer");
         boxPos = glGetAttribLocation(boxProg, "aPosition");
         boxOes = glGetUniformLocation(boxProg, "uOesTex");
         boxTransform = glGetUniformLocation(boxProg, "uTransform");

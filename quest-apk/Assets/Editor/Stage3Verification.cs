@@ -552,10 +552,72 @@ namespace ABPlayer.Editor
                 var hits=new List<RaycastResult>();
                 raycaster.Raycast(pointer,hits);
                 Require(hits.Count>0 && hits[0].gameObject.GetComponentInParent<Selectable>()==control,
-                    $"graphic toolbar miss: {control.name} hit {(hits.Count>0 ? hits[0].gameObject.name : "nothing")} " +
+                    $"graphic toolbar miss: {control.name} enabled={control.IsInteractable()} depth={control.targetGraphic?.depth} " +
+                    $"hits=[{string.Join(", ",hits.Select(h=>h.gameObject.transform.parent?.name+"/"+h.gameObject.name+"@"+h.depth))}] " +
                     $"center={center} screen={pointer.position} cam={(camera ? camera.name : "null")} dot={Vector3.Dot(camera.transform.forward, canvas.transform.forward):F2}");
             }
             finally { canvas.worldCamera=savedCam; }
+        }
+
+        static IEnumerator CheckExternalPaging(CatalogHomeView home, VideoPlayerManager manager,
+            MyVulkanSurfacePlugin player, Func<IEnumerator> closed)
+        {
+            var store = home.Network.ExternalSources;
+            string origin = home.Network.spatialOrigin;
+            Require(ExternalSourceRules.IsLoopbackOrigin(origin) && !store.HasAnyEndpoint &&
+                (bool)typeof(ExternalSourceStore).GetProperty("IsPreview", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .GetValue(store), "external fixture requires an isolated in-memory store");
+            Require(store.TrySaveRemote("Fixture", origin, ExternalSourceRules.DialectTvCore1,
+                ExternalSourceRules.AuthNone, "", out string message), message);
+            home.Navigate(ExternalSourceRules.SourceId);
+            yield return Until("external grid and author avatars", () => home.InExternalSource && home.State.Loaded &&
+                home.State.Items.Count == 20 && home.VisibleCards.Any(c => c.Media?.Avatar == origin + "/media/a.jpg" &&
+                    c.Avatar.isActiveAndEnabled && c.Avatar.texture?.width == 320));
+            var state = home.State;
+            bool Playing(int i) => manager.ActivePlaylistIndex == i && manager.CurrentPlayingFeed?.catalogMedia == state.Items[i] &&
+                player.HasFrame && !player.resumeTransitionActive && home.Presentation.State == CatalogPlaybackTransition.Phase.Playing;
+            Toggle Halo() => home.Presentation.PlayControls.GetComponentsInChildren<Toggle>(true).Single();
+            var sync = Relighted.GetSyncShaderVariable();
+            int saved = PlayerPrefs.GetInt(Relighted.IMMERSIVE_HALO_PREFS_KEY, -1);
+            home.Open(state.Items[15]);
+            yield return Until("external clip before prefetch threshold", () => Playing(15), 24);
+            Require(!state.Loading && state.Items.Count == 20, "external paging started too early");
+            Halo().isOn = true;
+            Require(manager.SwitchAdjacentMedia(1) && state.Loading, "fourth-last item must prefetch");
+            yield return Until("external overlap skipped and page appended", () => Playing(16) && manager.ActivePlaylist.Count == 26, 24);
+            Require(Halo().isOn && sync._Immersive == 1 && manager.ActivePlaylist.SequenceEqual(state.Items),
+                "external prefetch lost halo, changed order or duplicated a clip");
+            manager.PreloadAdjacentMedia(1);
+            Require(string.IsNullOrEmpty(manager.PreloadedAdjacentMediaKey), "external preview opened a play session");
+            Find<ViewModel>().NavigateBack();
+            yield return closed();
+            Require(sync._Immersive == 0 && Relighted.GetImmersiveHaloMode(), "leaving video must release the shader but keep the preference");
+
+            home.Open(state.Items[25]);
+            Require(manager.SwitchAdjacentMedia(1), "swipe did not join pending external page");
+            yield return Until("external page failed without changing clips", () => !state.Loading);
+            Require(state.Next == "retry" && !manager.SwitchAdjacentMedia(1), "failed append lost its retry delay");
+            float retryAt = Time.unscaledTime + 2.6f;
+            yield return Until("external reopen restored halo", () => Playing(25) && Halo().isOn && sync._Immersive == 1, 24);
+            yield return Until("external retry delay", () => Time.unscaledTime >= retryAt);
+            Require(manager.SwitchAdjacentMedia(1) && manager.SwitchAdjacentMedia(1), "external retry or joined swipe failed");
+            yield return Until("two swipes over one page boundary advance once", () => Playing(26) && manager.ActivePlaylist.Count == 32, 24);
+            Require(Halo().isOn && sync._Immersive == 1, "automatic advance reset halo");
+            Halo().isOn = false;
+            Find<ViewModel>().NavigateBack();
+            yield return closed();
+
+            home.Open(state.Items[31]);
+            Require(manager.SwitchAdjacentMedia(1) && manager.SwitchAdjacentMedia(-1), "external reverse while waiting");
+            yield return Until("backward swipe cancels pending auto-advance", () => Playing(30) && manager.ActivePlaylist.Count == 38, 24);
+            Require(!Halo().isOn && sync._Immersive == 0 && string.IsNullOrEmpty(state.Next) &&
+                PlayerPrefs.GetInt(Relighted.IMMERSIVE_HALO_PREFS_KEY, -1) == saved, "halo off or preview isolation failed");
+            Find<ViewModel>().NavigateBack();
+            yield return closed();
+            checks["externalPaging"] = new { count = state.Items.Count, retry = true, halo = true };
+            home.Navigate("bilibili");
+            store.ClearRemote();
+            yield return null;
         }
 
         static IEnumerator CheckPlaybackToolbar(CatalogHomeView home, TopBarPanelView top, MyVulkanSurfacePlugin player)
@@ -820,7 +882,12 @@ namespace ABPlayer.Editor
         static IEnumerator CheckCatalogScene()
         {
             string suite=Environment.GetEnvironmentVariable("ABPLAYER_VERIFY_SUITE")??"all";
+            SettingsPanelView.CheckWebLoginPointer();
             CheckOptionalOrigins();
+            BilibiliClient.ClassifyQualityTier(0, 2560, 1440, 30, out var qhd, out _, out int qhdRank);
+            BilibiliClient.ClassifyQualityTier(125, 1440, 2560, 60, out var qhdHdr, out var hdrLabel, out int hdrRank);
+            Require(qhd == "2k" && qhdRank == 740 && qhdHdr == "2k" && hdrLabel.Contains("HDR") && hdrRank == 750,
+                "DASH 1440p tiers collapsed into 1080p or 4K");
             if(suite!="catalog"){VerifyUiCaptureAlpha(); CheckStereoSeams();}
             var home = Find<CatalogHomeView>();
             var repo = home.Repository;
@@ -840,6 +907,32 @@ namespace ABPlayer.Editor
             var ready=Card("ready").Media;
             yield return Until("decoded cover",()=>Card("plain").Cover.texture?.width==320);
             Require(home.Grid.m_Content.GetComponent<GridLayoutGroup>().constraintCount==3 && home.State.Items.Count==24,"catalog layout");
+#if ABPLAYER_FIELD_DEBUG
+            string debugRoot = Environment.GetEnvironmentVariable("ABPLAYER_VERIFY_SCRATCH");
+            if (!string.IsNullOrEmpty(debugRoot))
+            {
+                var log = Named(home.ToolbarRoot, "Debug日志");
+                var rec = Named(home.ToolbarRoot, "Debug录屏");
+                Require(log && rec && log.interactable && rec.interactable, "Missing field diagnostic actions");
+                Require(!((RectTransform)log.transform).rect.Contains(log.transform.InverseTransformPoint(
+                    rec.transform.TransformPoint(((RectTransform)rec.transform).rect.center))), "Diagnostic buttons overlap");
+                Click(log);
+                yield return null;
+                Require(FieldDebug.FieldDebugRecorder.CurrentState == FieldDebug.FieldDebugState.Recording &&
+                    !FieldDebug.FieldDebugRecorder.VideoActive, "LOG requested capture or did not begin");
+                Click(rec);
+                Require(FieldDebug.FieldDebugRecorder.CurrentState == FieldDebug.FieldDebugState.Idle,
+                    "Diagnostic session did not stop from the alternate button");
+                string dir = System.IO.Directory.GetDirectories(System.IO.Path.Combine(debugRoot, "FieldDebug"))
+                    .OrderByDescending(path => path).First();
+                var meta = Newtonsoft.Json.Linq.JObject.Parse(System.IO.File.ReadAllText(System.IO.Path.Combine(dir, "meta.json")));
+                Require((string)meta["videoStatus"] == "logs_only" && (long)meta["mp4Bytes"] == 0 &&
+                    !System.IO.File.Exists(System.IO.Path.Combine(dir, "screen.mp4")) &&
+                    System.IO.File.ReadAllText(System.IO.Path.Combine(dir, "events.jsonl")).Contains("session_start"),
+                    "Logs-only diagnostic files or metadata incorrect");
+                checks["logsOnlySession"] = true;
+            }
+#endif
             var gridHit = home.Grid.GetComponent<Image>();
             Require(gridHit && gridHit.raycastTarget && gridHit.color.a <= 0.001f &&
                 !gridHit.canvasRenderer.cullTransparentMesh && gridHit.depth >= 0 &&
@@ -922,6 +1015,7 @@ namespace ABPlayer.Editor
                 yield return Until("list accepts input",()=>home.Presentation.State==CatalogPlaybackTransition.Phase.Library &&
                     home.Grid.GetComponentInParent<CanvasGroup>()?.blocksRaycasts!=false);
             }
+            yield return CheckExternalPaging(home, manager, player, Closed);
             home.Navigate("youtube");
             Require(home.Source=="bilibili","removed YouTube route should fall back to bilibili");
             home.Navigate("bilibili"); home.SelectTab("partition");
@@ -996,6 +1090,8 @@ namespace ABPlayer.Editor
                     else if(label=="左右 3D") Require(player.StereoLayout==1 && BarLabel(home.Presentation.PlayControls,"Mode").text=="3D","SBS switch failed");
                     else if(label=="上下 3D") Require(player.StereoLayout==2 && BarLabel(home.Presentation.PlayControls,"Mode").text=="3D OU","OU switch failed");
                     else if(label=="2D") Require(player.StereoLayout==0 && BarLabel(home.Presentation.PlayControls,"Mode").text=="2D","2D restore failed");
+                    Require((Named(formatPopup.Front,"Packing_Auto") != null) == (label == "左右 3D" || label == "上下 3D"),
+                        "flat stereo packing row visibility: " + label);
                 }
                 Click(Named(formatPopup.Front,"关闭"));
                 Require(!formatPopup.IsOpen,"format popup close failed");
@@ -1024,8 +1120,12 @@ namespace ABPlayer.Editor
                 yield return Until("auto quality reload frame",()=>player.PreferredQuality==MyVulkanSurfacePlugin.PlaybackQualityTier.Auto &&
                     manager.CurrentPlayingFeed?.sourceDescriptor?.ActiveQuality=="4k" &&
                     player.HasFrame && !player.resumeTransitionActive,24);
+                Require(manager.CurrentPlayingFeed?.sourceDescriptor?.AudioTrack?.Urls?.FirstOrDefault()?.EndsWith("/media/a.mp4") == true,
+                    "Spatial audio lost stereo AAC to an incompatible or unspecified high-bitrate stream");
                 Require(manager.CurrentPlayingFeed?.sourceDescriptor?.PrimaryVideoUrl?.EndsWith("/120.mp4") == true,
                     $"M1 regression: auto 4K must reject DV(126)/HDR(125) and pick SDR 120.mp4, got {manager.CurrentPlayingFeed?.sourceDescriptor?.PrimaryVideoUrl}");
+                Require(!manager.CurrentPlayingFeed.sourceDescriptor.Qualities.Any(q => q.Qn == 127),
+                    "Unsupported DV tagged as 8K must not be advertised as an upgrade");
                 var speed15 = Named(tonePopup.Front, "倍速_1.5x");
                 var speed10 = Named(tonePopup.Front, "倍速_1.0x");
                 Require(speed15 != null && speed10 != null, "missing playback speed buttons in TonePopup");
@@ -1190,6 +1290,47 @@ namespace ABPlayer.Editor
                         Require(manager.CurrentPlayingFeed?.catalogMedia?.Key == beforeKey,
                             "wake-up trigger press during controller tracking recovery must not switch videos");
                     }
+                    var venues = VirtualEnvironmentManager.Instance;
+                    string previousVenue = venues.ActiveDescriptor.id;
+                    venues.SelectEnvironment("lecture-301", immediate: true, persist: false);
+                    try
+                    {
+                        var fixedScreen = FixedVenueAdapter.Screen;
+                        var ui = UIController.GetInstance();
+                        var anchor = new Pose(fixedScreen.position, fixedScreen.rotation);
+                        using var swipe = new ReplayInput(commonData, rig.centerEyeAnchor, useLeft: false);
+                        foreach (int direction in new[] { 1, -1 })
+                        {
+                            int expectedIndex = manager.ActivePlaylistIndex + direction;
+                            string previousSession = player.currentTrackedPlaySessionId;
+                            swipe.Target = anchor.position;
+                            bool Aimed()
+                            {
+                                swipe.Tick();
+                                return swipe.Connected && swipe.Ray.isActiveAndEnabled &&
+                                    Vector3.Angle(swipe.Ray.Forward, swipe.Target - swipe.AimOrigin) < .5f;
+                            }
+                            yield return Until("aim at fixed screen", () => Aimed() && ui.PointingAtScreen(swipe.Ray) && !ui.PointingAtUI());
+                            swipe.Trigger(true);
+                            yield return Until("press fixed screen", () => inputDet.ActiveGestureRay == swipe.Ray);
+                            swipe.Target = fixedScreen.TransformPoint(0, .32f * direction, 0);
+                            yield return Until("drag on fixed screen", Aimed);
+                            yield return null;
+                            Require(fixedScreen.position == anchor.position && fixedScreen.rotation == anchor.rotation &&
+                                ui.CurrentSwipeTiltOffset == Vector3.zero, "swipe moved the fixed screen");
+                            swipe.Trigger(false);
+                            yield return Until("fixed screen swipe " + direction, () =>
+                                manager.ActivePlaylistIndex == expectedIndex && player.currentTrackedPlaySessionId != previousSession &&
+                                player.HasFrame && !player.resumeTransitionActive, 30);
+                        }
+                        Require(manager.CurrentPlayingFeed.catalogMedia.Key == beforeKey && FixedVenueAdapter.Screen == fixedScreen,
+                            "fixed screen swipe did not restore the original video in the same seat");
+                        checks["fixedScreenSwipe"] = true;
+                    }
+                    finally { venues.SelectEnvironment(previousVenue, immediate: true, persist: false); }
+                    yield return Until("restore floating video after fixed screen swipes", () =>
+                        !FixedVenueAdapter.Current && Relighted.GetScreenTransform() == screenTr &&
+                        home.Presentation.State == CatalogPlaybackTransition.Phase.Playing && Relighted.GetCurrentFlatVideoVisualAlpha() > .01f);
                 }
                 checks["formatPopupAndPlaylistSwitch"]=new {vr180=true,vr360=true,stereoLayouts=true,qualityReload=true,triggerStickSwitch=true,verticalTriggerStickSwitch=true,centeredCancel=true,wakeTriggerGuard=true};
             }
@@ -1230,6 +1371,7 @@ namespace ABPlayer.Editor
                 Named(top.FormatPopup.Front, "PC 3D 转换")?.IsInteractable() == true);
             Click(Named(top.FormatPopup.Front, "PC 3D 转换"));
             yield return Until("manual stereo commit",()=>player.StereoLayout==1 && !player.SecondaryReady && !manager.IsOnDevice3DActive,18);
+            Require(Named(top.FormatPopup.Front, "Packing_Auto") == null, "PC conversion exposed native packing controls");
             Require(Named(playBar, "升级 PC 3D") == null, "Upgrade PC 3D pill must hide once already in PC 3D");
             Click(Named(top.FormatPopup.Front, "关闭"));
             yield return Until("closed format after PC switch", () => !top.FormatPopup.IsOpen);
@@ -2173,9 +2315,15 @@ namespace ABPlayer.Editor
                 if (photoEnvMgr)
                 {
                     bool prevPhotoOutward = Relighted.GetOutwardFeatherMode();
+                    bool prevPhotoLink = photoEnvMgr.FilmLinkEnabled;
+                    bool prevPhotoRelight = Relighted.GetImmersiveRelightMode();
+                    photoEnvMgr.SetFilmLinkEnabled(true, persist: false);
+                    Relighted.SetImmersiveRelightMode(true, persist: false);
                     photoEnvMgr.SelectEnvironment("crystal-grotto", immediate: true, persist: false);
                     Relighted.SetOutwardFeatherMode(true, persist: false);
-                    yield return null;
+                    yield return Until("3D photo lights the room", () => Shader.GetGlobalVector("_ABPFilmFront").w > .9f, 4);
+                    var photoLight = Shader.GetGlobalTexture("_ABPFilmRadiance");
+                    Require(photoLight is RenderTexture && !player.HasFrame, "Expected photo lighting without a video frame");
                     Require(PhotoMaterial().GetFloat("_VirtualEnvFeather") > 0.5f &&
                         PhotoMaterial().GetFloat("_OutwardFeatherMode") > 0.5f &&
                         home.PhotoEnvSkirtObject && home.PhotoEnvSkirtObject.activeInHierarchy &&
@@ -2186,8 +2334,16 @@ namespace ABPlayer.Editor
                     Require(PhotoMaterial().GetFloat("_FeatherWidth") < 0.0001f &&
                         (!home.PhotoEnvSkirtObject || !home.PhotoEnvSkirtObject.activeSelf),
                         "2D photo in virtual environment with feather-3D link enabled must disable feather and env skirt");
+                    Require(Shader.GetGlobalTexture("_ABPFilmRadiance") == photoLight &&
+                        Shader.GetGlobalVector("_ABPFilmFront").w > .9f, "Switching to 2D changed the photo light");
                     Click(Named(photoBar, "图片 3D"));
                     yield return null;
+                    photoEnvMgr.SetFilmLinkEnabled(false, persist: false);
+                    yield return null;
+                    Require(Shader.GetGlobalVector("_ABPFilmFront").w == 0 && PhotoMaterial().mainTexture == stereoPhoto,
+                        "Unlink must clear only the room light");
+                    photoEnvMgr.SetFilmLinkEnabled(prevPhotoLink, persist: false);
+                    Relighted.SetImmersiveRelightMode(prevPhotoRelight, persist: false);
                     Relighted.SetOutwardFeatherMode(prevPhotoOutward, persist: false);
                     photoEnvMgr.SelectEnvironment("passthrough", immediate: true, persist: false);
                     yield return null;
@@ -2220,6 +2376,26 @@ namespace ABPlayer.Editor
                 Require(PhotoMaterial().mainTexture == originalPhoto && !depthController.enabled,
                     "device photo must render full source and stop inference");
                 VerifyStereoPhoto(PhotoMaterial(), true);
+                if (photoEnvMgr)
+                {
+                    bool prevLink = photoEnvMgr.FilmLinkEnabled;
+                    bool prevRelight = Relighted.GetImmersiveRelightMode();
+                    photoEnvMgr.SetFilmLinkEnabled(true, persist: false);
+                    Relighted.SetImmersiveRelightMode(true, persist: false);
+                    foreach (var room in new[] { "pelagic", "table-08" })
+                    {
+                        photoEnvMgr.SelectEnvironment(room, immediate: true, persist: false);
+                        yield return null;
+                        yield return Until("device photo light in "+room, () => Shader.GetGlobalVector("_ABPFilmFront").w > .9f, 4);
+                        Require(LocalPhoto(320,192) && PhotoMaterial().mainTexture == originalPhoto &&
+                            depthController.CompletedInferences == 1, "Relighting changed the device photo in "+room);
+                    }
+                    photoEnvMgr.SelectEnvironment("passthrough", immediate: true, persist: false);
+                    photoEnvMgr.SetFilmLinkEnabled(prevLink, persist: false);
+                    Relighted.SetImmersiveRelightMode(prevRelight, persist: false);
+                    yield return null;
+                    Require(Shader.GetGlobalVector("_ABPFilmFront").w == 0, "Photo light leaked into passthrough");
+                }
                 Click(Named(photoBar, "图片 3D"));
                 Require(PhotoMaterial().GetFloat("_OnDevice3D") == 0 && !VideoPlayerManager.Flat3DEnabled,
                     "device photo 2D switch failed");
@@ -2319,6 +2495,7 @@ namespace ABPlayer.Editor
                     $"Settings PillButton CanvasRenderer tint stuck at {anchoredTint} instead of white");
                 CaptureHandoffFrame(home, "SettingsAudio");
                 Button SettingsBtn(string n) => settingsRoot.GetComponentsInChildren<Button>(true).First(b => b.name == n);
+                CheckBilibiliRangeSetting(SettingsBtn("ToggleBilibiliOverseasCompatibility"));
                 int savedMode = SpatialAudioBridge.Mode;
                 int savedPreset = SpatialAudioBridge.Preset;
                 bool savedFollow = SpatialAudioBridge.FollowSceneReverb;
@@ -2764,6 +2941,7 @@ namespace ABPlayer.Editor
                 var plainMedia = home.State.Items.First(m => m.Title.StartsWith("Plain ", StringComparison.Ordinal));
                 home.Play(plainMedia, force2D: true);
                 yield return Until("plain 2D opened for async race & spare seek checks", () => player.HasFrame && !player.resumeTransitionActive, 24);
+                var plainDash = player.ActiveDescriptor;
                 Require(player.PrepareSecondaryTrack(net.spatialOrigin + "/media/a.m3u8", player.currentTrackedContentId, player.currentTrackedPlaySessionId, 1000, 1),
                     "prepare secondary track for mid-prep seek check");
                 player.SeekToPosition(0.16f);
@@ -2793,6 +2971,8 @@ namespace ABPlayer.Editor
                     $"stale async quality response overwrote switched 3D track (track={player.CurrentTrackId}, layout={player.StereoLayout}, q={player.CurrentQualityKey})");
                 player.SetPreferredQualityKey("auto", persist: true);
                 Back(); yield return Closed();
+
+                yield return CheckBilibiliRangeRetry(home, player, manager, plainMedia, plainDash, Closed);
 
                 // Short-video multi-tag random stream + adjacent preload + watch-history stack rollback
                 home.SelectTab("short");
@@ -3136,6 +3316,117 @@ namespace ABPlayer.Editor
             yield return Until("desktop decoders released",()=>!player.GetComponentInChildren<VideoPlayer>(true));
         }
 
+        static bool? BilibiliRangeFlag(PlaybackSourceDescriptor descriptor) =>
+            (bool?)Newtonsoft.Json.Linq.JObject.Parse(descriptor.ToNativeJson())["bilibiliRangeCompat"];
+
+        static void CheckBilibiliRangeSetting(Button toggle)
+        {
+            const string url = "https://cdn.example.com/video.m4s";
+            var dash = PlaybackSourceDescriptor.FromSingleUrl("bili:test", "bilibili", url);
+            Require(!BilibiliPlaybackSettings.OverseasCompatibility && BilibiliRangeFlag(dash) == null,
+                "Bilibili range compatibility must default to off");
+            Click(toggle);
+            Require(BilibiliPlaybackSettings.OverseasCompatibility && BilibiliRangeFlag(dash) == true,
+                "Bilibili setting did not reach the native DASH descriptor");
+            dash.IsExternalLaunch = true;
+            Require(BilibiliRangeFlag(dash) == null, "external launch inherited Bilibili range handling");
+            dash.IsExternalLaunch = false;
+            dash.DurlSegments.Add(new PlaybackDurlSegment { Urls = { url } });
+            Require(BilibiliRangeFlag(dash) == null, "mixed durl descriptor inherited Bilibili range handling");
+            dash.VideoTrack = null;
+            Require(BilibiliRangeFlag(dash) == null &&
+                BilibiliRangeFlag(PlaybackSourceDescriptor.FromSingleUrl("bili:test", "local", url)) == null &&
+                BilibiliRangeFlag(PlaybackSourceDescriptor.FromSingleUrl("cache:test", "bilibili", url)) == null &&
+                BilibiliRangeFlag(PlaybackSourceDescriptor.FromSingleUrl("bili:test", "bilibili", "")) == null,
+                "range compatibility leaked to durl, another source, a cache or a missing track");
+            Click(toggle);
+            Require(!BilibiliPlaybackSettings.OverseasCompatibility, "could not turn Bilibili compatibility off");
+        }
+
+        static IEnumerator CheckBilibiliRangeRetry(CatalogHomeView home, MyVulkanSurfacePlugin player,
+            VideoPlayerManager manager, CatalogMedia media, PlaybackSourceDescriptor dash, Func<IEnumerator> closed)
+        {
+            const string rangeError = "HTTP_567:ERROR_CODE_IO_BAD_HTTP_STATUS";
+            var vm = Find<ViewModel>();
+            Button Retry() => Named(home.Presentation.Shell, "切换并重试");
+            bool Playing() => player.HasFrame && home.Presentation.State == CatalogPlaybackTransition.Phase.Playing;
+            void OpenOther() => manager.PlayFeed(new Feed { uuid = "range-switch", title = "Range switch",
+                view_type = "flat", stereo_mode = "mono", video_url = dash.PrimaryVideoUrl });
+            void Fail(string reason) => player.OnTrackedPlaybackError(string.Join("\u001f", player.CurrentTrackId,
+                player.currentTrackedContentId, player.currentTrackedPlaySessionId, reason));
+            void OpenAndFail(string reason)
+            {
+                // Supplying the resolved fixture opens the decoder synchronously, before its first frame.
+                vm.SwitchToFeedStreamView();
+                manager.PlayFeed(new Feed { uuid = media.Key, title = media.Title, catalogMedia = media,
+                    view_type = "flat", stereo_mode = "mono", sourceDescriptor = dash });
+                Require(player.ActiveDescriptor == dash && dash?.IsDualTrack == true && !player.HasFrame,
+                    "Bilibili compatibility fixture did not open the original DASH descriptor");
+                Fail(reason);
+            }
+            IEnumerator Prompt()
+            {
+                OpenAndFail(rangeError);
+                yield return Until("Bilibili HTTP 567 retry prompt", () => Retry()?.IsInteractable() == true);
+                Require(!BilibiliPlaybackSettings.OverseasCompatibility, "prompt changed preference before consent");
+            }
+            void TryOnce()
+            {
+                string track = player.CurrentTrackId;
+                Click(Retry());
+                Require(player.CurrentTrackId != track && !player.HasFrame && player.ActiveDescriptor != null &&
+                    BilibiliRangeFlag(player.ActiveDescriptor) == true && manager.CurrentPlayingFeed.sourceDescriptor == dash &&
+                    BilibiliRangeFlag(dash) == null && !BilibiliPlaybackSettings.OverseasCompatibility,
+                    "trial must only affect the new decoder until it renders a frame");
+            }
+
+            OpenAndFail("ERROR_CODE_DECODING_FAILED");
+            yield return closed();
+            vm.SwitchToFeedStreamView();
+            OpenOther();
+            Fail(rangeError);
+            yield return closed();
+            const string forbidden = "HTTP_403:ERROR_CODE_IO_BAD_HTTP_STATUS";
+            OpenAndFail(forbidden);
+            string previousTrack = player.CurrentTrackId;
+            yield return Until("Bilibili HTTP 403 still refreshes the URL first",
+                () => player.CurrentTrackId != previousTrack && player.ActiveDescriptor?.HasVideo == true);
+            Require(!Retry() && BilibiliRangeFlag(player.ActiveDescriptor) == null,
+                "ordinary 403 recovery should not change modes or prompt");
+            yield return Until("render after ordinary 403 recovery", Playing, 24);
+            var ui = UIController.GetInstance();
+            ui.EnterImmersiveUIMode();
+            Fail(forbidden);
+            yield return Until("Bilibili retry after repeated HTTP 403",
+                () => !ui.isImmersiveUIMode && Retry()?.IsInteractable() == true);
+            Click(Named(Retry().transform.parent, "返回"));
+            yield return closed();
+            Require(!BilibiliPlaybackSettings.OverseasCompatibility, "cancelled prompt changed preference");
+            yield return Prompt();
+            CaptureHandoffFrame(home, "BilibiliRangeRetry");
+            TryOnce();
+            Fail(rangeError);
+            yield return closed();
+            Require(!BilibiliPlaybackSettings.OverseasCompatibility, "failed retry changed preference");
+            yield return Prompt();
+            TryOnce();
+            OpenOther();
+            yield return Until("replacement video rendered after interrupted trial", Playing, 24);
+            Require(!BilibiliPlaybackSettings.OverseasCompatibility, "unrelated first frame committed interrupted trial");
+            vm.NavigateBack();
+            yield return closed();
+            yield return Prompt();
+            TryOnce();
+            yield return Until("Bilibili trial frame committed preference", () =>
+                Playing() && BilibiliPlaybackSettings.OverseasCompatibility, 24);
+            vm.NavigateBack();
+            yield return closed();
+            Require(BilibiliPlaybackSettings.OverseasCompatibility, "successful trial was forgotten on exit");
+            BilibiliPlaybackSettings.OverseasCompatibility = false;
+            checks["bilibiliRangeCompatibility"] = new { setting = true, nativeJson = true, refresh403 = true, cancel = true,
+                failedRetry = true, switchBeforeFrame = true, firstFrameCommit = true };
+        }
+
         static IEnumerator CheckFlatPersistence(CatalogHomeView home, MyVulkanSurfacePlugin player,
             VideoPlayerManager manager, Action back, Func<IEnumerator> closed)
         {
@@ -3156,11 +3447,51 @@ namespace ABPlayer.Editor
                 yield return Settle();
             }
             PlayerPrefs.SetInt(FlatPref, 0);
+            home.Play(new CatalogMedia { Source = "local", Uri = "flat/squeezed", Layout = "sbs",
+                Native = true, Projection = "flat", Title = "[4K60帧左右3D] With" });
+            yield return Until("unmarked packed SBS", Ready, 24);
+            {
+                string track = player.CurrentTrackId;
+                int decoder = manager.DecoderGeneration;
+                void CheckAspect(float ratio)
+                {
+                    var scale = Relighted.Instance.screenTransform.localScale;
+                    Require(Mathf.Abs(player.AspectRatio.Value - ratio) < .001f && Mathf.Abs(scale.x / scale.y - ratio) < .001f,
+                        $"stereo aspect mismatch: reported {player.AspectRatio.Value}, screen {scale.x / scale.y}, expected {ratio}");
+                }
+                CheckAspect(8f / 9f);
+                Click(Named(home.Presentation.PlayControls, "格式"));
+                var popup = Find<TopBarPanelView>().FormatPopup;
+                yield return Until("stereo format controls visible", () => popup.IsOpen && popup.Front.GetComponent<CanvasGroup>().alpha > .99f);
+                foreach (string mode in new[] { "Half", "Full", "Auto", "Half" })
+                {
+                    var option = Named(popup.Front, "Packing_" + mode);
+                    Require(option != null, "missing stereo packing " + mode);
+                    CheckToolbarHit(option, popup.HitCollider);
+                    Click(option);
+                    yield return null;
+                    CheckAspect(mode == "Half" ? 16f / 9f : 8f / 9f);
+                }
+                CapturePanel(popup.Front, "StereoPacking");
+                Click(Named(popup.Front, "VR 180°"));
+                yield return null;
+                Require(Named(popup.Front, "Packing_Half") == null, "VR180 exposed flat packing");
+                Click(Named(popup.Front, "平面"));
+                yield return null;
+                CheckAspect(16f / 9f);
+                Click(Named(popup.Front, "关闭"));
+                Require(player.StereoLayout == 1 && player.CurrentTrackId == track && decoder == manager.DecoderGeneration &&
+                    player.IsPlaying.Value && !VideoPlayerManager.Flat3DEnabled, "packing restarted playback or changed 3D preference");
+                yield return Reopen();
+                CheckAspect(16f / 9f);
+                back(); yield return closed();
+            }
             foreach (string layout in new[]{"sbs","tb"})
             {
                 home.Play(new CatalogMedia { Source = "local", Uri = "flat/" + layout, Layout = layout,
                     Native = true, Projection = "flat", Title = "Native " + layout });
                 yield return Until("native eye", Ready, 24);
+                Require(Mathf.Abs(player.AspectRatio.Value - 16f / 9f) < .001f, "packing leaked to next movie " + layout);
                 Require(player.StereoLayout == (layout == "tb" ? 2 : 1) && manager.DisplaysStereo &&
                     Relighted.GetSpaitalVideoMaterial().GetFloat("_Flatten") < .001f, "native stereo flattened " + layout);
                 string track = player.CurrentTrackId;
@@ -3171,6 +3502,12 @@ namespace ABPlayer.Editor
                     !Named(home.Presentation.PlayControls, "转 3D").IsInteractable(), "native 2.5D control must stay disabled");
                 back(); yield return closed();
             }
+            home.Play(new CatalogMedia { Source = "local", Uri = "flat/squeezed", Layout = "tb",
+                Native = true, Projection = "flat", Title = "上下半高" });
+            yield return Until("tagged half-height OU", Ready, 24);
+            Require(player.StereoLayout == 2 && Mathf.Abs(player.AspectRatio.Value - 16f / 9f) < .001f,
+                "explicit half-height tag not applied");
+            back(); yield return closed();
             var plain = new CatalogMedia { Source = "local", Uri = "flat/plain", Title = "Mono", Projection = "flat", Layout = "mono" };
             PlayerPrefs.SetInt(FlatPref, 1);
             int count = manager.DepthRequests;
@@ -3428,6 +3765,11 @@ namespace ABPlayer.Editor
 
         static IEnumerator CheckVenuePanoRestore(MyVulkanSurfacePlugin player)
         {
+            // The full venue tour can consume most of the short multipart fixture.
+            // Keep automatic episode changes out of the compositor pose checks.
+            player.SeekToPositionMs(1000);
+            yield return Until("Rewind fixed-screen fixture", () =>
+                player.HasFrame && player.IsPlaying.Value && player.PositionMs < 3500, 8);
             var mgr = VirtualEnvironmentManager.Instance;
             var ui = Relighted.GetUIParentTransform();
             var position = ui.position;
@@ -3457,16 +3799,19 @@ namespace ABPlayer.Editor
                 Require(!layer.hidden && layer.colorScale == gain && player.FlatOverlayVisible &&
                     FixedVenueAdapter.IsSeated && Vector3.Distance(layer.transform.position, FixedVenueAdapter.Screen.position) < .001f,
                     "Flat underlay did not recover on the classroom display");
-                mgr.SelectEnvironment("starsea", persist:false);
-                yield return Until("Concert underlay switch", () => mgr.IsTransitioningInStage(1), 9);
-                Require(layer.hidden && layer.colorScale == Vector4.zero, "Old underlay visible over concert entrance");
-                yield return Until("Concert underlay arrival", () => !mgr.IsTransitioning && mgr.ActiveDescriptor.id=="starsea", 9);
-                var screen = FixedVenueAdapter.Screen;
-                Require(screen && !layer.hidden && layer.colorScale == gain && player.FlatOverlayVisible &&
-                    Vector3.Distance(layer.transform.position, screen.position) < .001f &&
-                    Quaternion.Angle(layer.transform.rotation, screen.rotation) < .05f &&
-                    Vector3.Distance(layer.transform.localScale, screen.lossyScale) < .001f,
-                    "Flat underlay did not match concert screen pose and size");
+                foreach (string id in new[] { "starsea", "skyline" })
+                {
+                    mgr.SelectEnvironment(id, persist:false);
+                    yield return Until(id + " underlay switch", () => mgr.IsTransitioningInStage(1), 9);
+                    Require(layer.hidden && layer.colorScale == Vector4.zero, "Old underlay visible over " + id);
+                    yield return Until(id + " underlay arrival", () => !mgr.IsTransitioning && mgr.ActiveDescriptor.id==id, 9);
+                    var screen = FixedVenueAdapter.Screen;
+                    Require(screen && !layer.hidden && layer.colorScale == gain && player.FlatOverlayVisible &&
+                        Vector3.Distance(layer.transform.position, screen.position) < .001f &&
+                        Quaternion.Angle(layer.transform.rotation, screen.rotation) < .05f &&
+                        Vector3.Distance(layer.transform.localScale, screen.lossyScale) < .001f,
+                        $"Flat underlay mismatch in {id} (hidden={layer.hidden}, gain={layer.colorScale}, visible={player.FlatOverlayVisible}, scale={layer.transform.localScale})");
+                }
                 checks["fixedFlatOverlaySweep"] = true;
             }
             finally
@@ -3517,9 +3862,18 @@ namespace ABPlayer.Editor
                     RenderTexture.active = rt;
                     image.ReadPixels(new Rect(0,0,64,36),0,0);
                     image.Apply();
-                    foreach(var pixel in image.GetPixels32())
-                        Require(Mathf.Abs(pixel.a/255f - (1f-alpha))<.01f && Mathf.Abs(pixel.r-pixel.a)<=1,
-                            "Underlay must clear RGB and alpha uniformly through all four corners");
+                    // An aligned quad samples the first row half a pixel inside.
+                    // Square corners have the same coverage as the straight sides.
+                    var pixels = image.GetPixels32();
+                    for (int y=0; y<36; ++y)
+                    for (int x=0; x<64; ++x)
+                    {
+                        float coverage = x==0 || x==63 || y==0 || y==35 ? .5f : 1f;
+                        var pixel = pixels[y*64+x];
+                        Require(Mathf.Abs(pixel.a/255f - (1f-alpha*coverage))<.01f &&
+                            Mathf.Abs(pixel.r-pixel.a)<=1 && Mathf.Abs(pixel.g-pixel.a)<=1 && Mathf.Abs(pixel.b-pixel.a)<=1,
+                            "Fixed aperture must clear RGB and alpha together with a single antialiased rim");
+                    }
                 }
             }
             finally
@@ -3640,7 +3994,7 @@ namespace ABPlayer.Editor
             bool outward = Relighted.GetOutwardFeatherMode();
             var depthTest = Relighted.GetSpaitalVideoMaterial().GetFloat("_ScreenZTest");
             float aspect = player.AspectRatio.Value;
-            string[] ids = { "exhibit-07", "table-08", "on-air", "rain-crossing", "starsea", "emberlake", "lecture-301" };
+            string[] ids = { "exhibit-07", "table-08", "on-air", "rain-crossing", "starsea", "emberlake", "skyline", ScreeningRoom.Id, "lecture-301" };
             float MaterialAlpha() => Relighted.GetSpaitalVideoMaterial().GetFloat("_ResolutionPaywallAlpha");
             bool Restored() => !VirtualEnvironmentManager.ScreenHiddenForTransition && MaterialAlpha() > .001f &&
                 Mathf.Abs(MaterialAlpha() - Relighted.GetCurrentFlatVideoVisualAlpha()) < .001f;
@@ -3661,12 +4015,14 @@ namespace ABPlayer.Editor
                 Require(Restored(), "Screen presentation was not restored for " + id);
                 var room = FixedVenueAdapter.Current;
                 var screen = Relighted.GetScreenTransform();
-                float sceneScale = id=="starsea" ? 5f : id=="rain-crossing" ? 2.65f : id=="emberlake" ? 1.5f : 1f;
+                float sceneScale = id=="starsea" ? 5f : id=="rain-crossing" ? 2.65f :
+                    id=="emberlake" ? 1.5f : id=="skyline" ? 1.25f : id==ScreeningRoom.Id ? .76f : 1f;
                 if (previousSeat is Pose pose)
                     Require(Vector3.Distance(room.transform.position, pose.position) < .001f &&
                         Quaternion.Angle(room.transform.rotation, pose.rotation) < .05f, "Venue switch moved recentered viewer");
                 var expected = id == "starsea" ? new Vector3(0,7.125f,18.8f) :
                     id == "lecture-301" ? new Vector3(0,2.17f,4.56f) :
+                    id == ScreeningRoom.Id ? new Vector3(0,1.48f,2.99f) :
                     Vector3.up*1.25f + new Vector3(0,.56f,4.05f)*sceneScale;
                 Require(Vector3.Distance(screen.localPosition,expected)<.001f &&
                     Quaternion.Angle(room.transform.rotation,screen.rotation)<.05f,"Changed centred viewing angle");
@@ -3695,7 +4051,27 @@ namespace ABPlayer.Editor
                     room.room.GetPropertyBlock(props);
                     Require(props.GetFloat("_BroadcastLive")>.5f,"Venue screen in idle state during playback: " + id);
                 }
-                if (id is "on-air" or "starsea" or "emberlake" or "lecture-301")
+                if (id == ScreeningRoom.Id)
+                {
+                    Require(SpatialAudioBridge.ActiveEnvironmentReverb is { Decay: < .25f, RoomDb: < -22f },
+                        "Screening room lost its short reverb");
+                    yield return Until("Screening room dims for a film", () =>
+                    {
+                        room.room.GetPropertyBlock(props);
+                        return props.GetFloat("_House") < .5f;
+                    }, 6);
+                }
+                if (id == "skyline")
+                {
+                    yield return Until("Tower lighting follows playback", () =>
+                    {
+                        room.room.GetPropertyBlock(props);
+                        var light = props.GetVector("_HouseLights");
+                        return light.w > .99f && light.x < .12f && light.y < .22f &&
+                            !room.skylinePatrol.enabled && !room.skylineCarrier.enabled && !room.skylineClouds.enabled;
+                    }, 6);
+                }
+                if (id is "on-air" or "starsea" or "emberlake" or "skyline" or ScreeningRoom.Id or "lecture-301")
                 {
                     ui.ExitImmersiveUIMode();
                     yield return Until("Seat chrome visible",()=>ui.ChromeAlpha>.99f,2);
@@ -3916,7 +4292,7 @@ namespace ABPlayer.Editor
             {
                 var card = grid.Find("EnvCard_" + entry.id) as RectTransform;
                 Require(card && card.GetComponent<Button>().interactable, "Missing picker target " + entry.id);
-                if (entry.id == "starsea" || entry.id == "emberlake" || entry.id == PelagicAdapter.GalleryId)
+                if (entry.id is "starsea" or "emberlake" or "skyline" or ScreeningRoom.Id || entry.id == PelagicAdapter.GalleryId)
                 {
                     var image = card.Find("PreviewBanner").GetComponent<RawImage>();
                     Require(image && image.texture == entry.thumbnail.texture && !image.raycastTarget,
@@ -3941,8 +4317,8 @@ namespace ABPlayer.Editor
                 right = pos.x + card.rect.width;
                 rows[rows.Count-1]++;
             }
-            if (manager.Entries.Count == 15)
-                Require(rows.SequenceEqual(new[]{4,4,4,3}), "Expected two free rows and two fixed venue rows");
+            if (manager.Entries.Count == 17)
+                Require(rows.SequenceEqual(new[]{4,4,5,4}), "Expected two free rows and two fixed venue rows");
             checks["environmentCardRows"] = rows;
         }
 
@@ -3979,6 +4355,19 @@ namespace ABPlayer.Editor
             Click(grottoBtn);
             yield return Until("Wave 4 transition into crystal-grotto started", () =>
                 mgr.IsTransitioning, 4);
+            yield return Until("Wave 4 crystal-grotto instance ready", () =>
+                mgr.ActiveDescriptor != null && mgr.ActiveDescriptor.id == "crystal-grotto", 6);
+            var caveMeshes = mgr.ActiveEnvironmentInstance.GetComponentsInChildren<MeshRenderer>();
+            Require(caveMeshes.Length > 1, "Crystal Grotto renderers missing");
+            int pendingMeshes = caveMeshes.Count(r => r.forceRenderingOff);
+            while (pendingMeshes > 0)
+            {
+                Require(mgr.TransitionProgress == 0f, "Crystal Grotto revealed a partial scene");
+                yield return null;
+                int remaining = caveMeshes.Count(r => r.forceRenderingOff);
+                Require(remaining == pendingMeshes - 1, "Expected one new Crystal Grotto renderer per frame");
+                pendingMeshes = remaining;
+            }
             yield return Until("Wave 4 transition into crystal-grotto finished", () =>
                 !mgr.IsTransitioning && VirtualEnvironmentManager.IsVirtualEnvironmentEffectivelyVisible &&
                 mgr.ActiveDescriptor != null && mgr.ActiveDescriptor.id == "crystal-grotto", 8);
@@ -4052,14 +4441,17 @@ namespace ABPlayer.Editor
             yield return null;
             yield return null;
             float brightGlow = grottoGlow.EffectiveGlowBrightness;
-            Relighted.SetExternalIntensity(0.15f);
             Relighted.SetImmersiveRelightMode(true, persist: false);
+            Relighted.SetExternalIntensity(0.15f);
             yield return Until("Wave 4 immersive relight blend settled in virtual environment", () =>
             {
                 var s = Relighted.GetSyncShaderVariable();
                 return s == null || s.CurrentRelightBlend > 0.9f;
             }, 4);
             yield return null;
+            // The toggle reapplies BrightnessController's cached slider value.
+            // Confirm the probe is measuring the requested value, not the default.
+            Require(Mathf.Approximately(Relighted.GetExternalIntensity(), .15f), "Crystal brightness probe was overwritten");
             float dimRelightGlow = grottoGlow.EffectiveGlowBrightness;
             Require(dimRelightGlow < brightGlow * 0.75f,
                 $"Wave 4 virtual environment did not respond to brightness/relight controls (bright={brightGlow:F3}, dimRelight={dimRelightGlow:F3})");
@@ -4185,10 +4577,11 @@ namespace ABPlayer.Editor
                 Relighted.SetExternalIntensity(0.90f);
                 yield return null;
                 float brightMetric = ReadEnvAtmosphereMetric(envId, inst);
-                Relighted.SetExternalIntensity(0.15f);
                 Relighted.SetImmersiveRelightMode(true, persist: false);
+                Relighted.SetExternalIntensity(0.15f);
                 yield return null;
                 yield return null;
+                Require(Mathf.Approximately(Relighted.GetExternalIntensity(), .15f), "Brightness probe was overwritten in " + envId);
                 float dimMetric = ReadEnvAtmosphereMetric(envId, inst);
                 Require(dimMetric < brightMetric * 0.80f,
                     $"Wave 4 {envId} failed brightness/relight response (bright={brightMetric:F3}, dim={dimMetric:F3})");

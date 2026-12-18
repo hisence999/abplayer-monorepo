@@ -247,7 +247,7 @@ func TestOnboardingHeadsetUnauthorizedGuidanceAndActions(t *testing.T) {
 	a.tools = toolChecks{checked: true, adb: true, ffmpeg: true, ffprobe: true}
 	a.devices = []adb.Device{{Serial: "2G0YC1ZF7J09LH", State: "unauthorized"}}
 	tester := ui.NewTester(a.View(), 820, 540)
-	for _, want := range []string{"已识别", "头显没弹出「允许 USB 调试」？", "允许管理文件传输", "重启一次 Quest 3", "重新请求授权", "重置密钥重连"} {
+	for _, want := range []string{"已识别", "头显没弹出「允许 USB 调试」？", "允许管理文件传输", "重启一次头显", "重新请求授权", "重置密钥重连"} {
 		if !tester.HasText(want) {
 			t.Fatalf("missing %q in unauthorized guidance: %v", want, tester.Texts())
 		}

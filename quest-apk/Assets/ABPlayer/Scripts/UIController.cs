@@ -331,7 +331,6 @@ namespace ABPlayer
             if (EnvironmentDockButton.Instance?.IsPopupOpen == true) return false;
             if (photoViewing)
                 return CatalogHomeView.Instance?.IsPhotoOpen == true;
-            if (FixedVenueAdapter.IsSeated) return false;
             if (!inFeed || !myVulkanSurfacePlugin || !myVulkanSurfacePlugin.HasFrame || myVulkanSurfacePlugin.IsPanoMode.Value)
                 return false;
             if (topBar && topBar.videoProgressController && topBar.videoProgressController.isDraggingSlider) return false;
@@ -341,7 +340,6 @@ namespace ABPlayer
         void CaptureRestPoseIfNeeded(Transform screen)
         {
             if (!screen) return;
-            if (photoViewing && FixedVenueAdapter.IsSeated) return;
             if (!hasRestScreenPose)
             {
                 restScreenLocalPos = screen.localPosition;
@@ -499,24 +497,23 @@ namespace ABPlayer
             var screen = ResolveActiveMediaScreen();
             if (!screen) return;
 
-            CaptureRestPoseIfNeeded(screen);
-            if (photoViewing && FixedVenueAdapter.IsSeated)
+            Quaternion planeRotation;
+            if (FixedVenueAdapter.IsSeated)
             {
+                // The venue owns the screen pose. Never cache it as the floating screen's rest pose.
                 swipePlaneOrigin = screen.position;
-                Quaternion worldRot = screen.rotation;
-                swipePlaneRight = worldRot * Vector3.right;
-                swipePlaneUp = worldRot * Vector3.up;
-                swipePlaneNormal = worldRot * Vector3.forward;
+                planeRotation = screen.rotation;
             }
             else
             {
+                CaptureRestPoseIfNeeded(screen);
                 Transform parent = screen.parent;
                 swipePlaneOrigin = parent ? parent.TransformPoint(restScreenLocalPos) : restScreenLocalPos;
-                Quaternion restWorldRot = parent ? parent.rotation * restScreenLocalRot : restScreenLocalRot;
-                swipePlaneRight = restWorldRot * Vector3.right;
-                swipePlaneUp = restWorldRot * Vector3.up;
-                swipePlaneNormal = restWorldRot * Vector3.forward;
+                planeRotation = parent ? parent.rotation * restScreenLocalRot : restScreenLocalRot;
             }
+            swipePlaneRight = planeRotation * Vector3.right;
+            swipePlaneUp = planeRotation * Vector3.up;
+            swipePlaneNormal = planeRotation * Vector3.forward;
             swipePlaneScale = new Vector2(
                 Mathf.Max(0.2f, Mathf.Abs(screen.lossyScale.x)),
                 Mathf.Max(0.2f, Mathf.Abs(screen.lossyScale.y)));

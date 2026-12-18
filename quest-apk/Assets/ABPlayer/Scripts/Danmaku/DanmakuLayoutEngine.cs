@@ -77,6 +77,7 @@ namespace ABPlayer
         readonly Queue<(int ptsMs, string text)> recentTextQueue = new();
 
         int nextCursor;
+        int scrollCursor;
         long lastPtsMs = -1L;
         bool hasLastPts;
         int totalDroppedForCollision;
@@ -93,7 +94,6 @@ namespace ABPlayer
                 if (displayMode == value) return;
                 displayMode = value;
                 ClearActive();
-                hasLastPts = false;
             }
         }
 
@@ -130,6 +130,9 @@ namespace ABPlayer
             get => scrollDurationSec;
             set => scrollDurationSec = Mathf.Clamp(value, 2.5f, 16.0f);
         }
+
+        // Original travel width in units of the expanded band, preserving on-screen speed.
+        internal float OverlaySpeedReferenceWidth { get; set; } = 1f;
 
         public float OverlayScrollDurationSec
         {
@@ -219,12 +222,13 @@ namespace ABPlayer
             ClearActive();
             nextCursor = 0;
             lastPtsMs = -1L;
-            hasLastPts = false;
             totalDroppedForCollision = 0;
         }
 
         public void ClearActive()
         {
+            // Re-enable at the same position by reseeding the visible window.
+            hasLastPts = false;
             for (int i = 0; i < active.Count; i++)
             {
                 active[i].Text = null;
@@ -277,10 +281,12 @@ namespace ABPlayer
                     {
                         int backfillMs = (int)Math.Max(0L, lastPtsMs - 4500L);
                         nextCursor = LowerBound(backfillMs);
+                        scrollCursor = nextCursor;
                     }
                     else
                     {
                         nextCursor = LowerBound((int)Math.Min(int.MaxValue, Math.Max(0L, lastPtsMs + 1L)));
+                        scrollCursor = Math.Min(scrollCursor, LowerBound((int)minAddedProgressMs));
                     }
                 }
                 else
@@ -428,7 +434,11 @@ namespace ABPlayer
         {
             if (ptsMs < 0L) ptsMs = 0L;
             float baseScrollDur = Mathf.Clamp(overlayScrollDurationSec / speedMultiplier, 3.2f, 15.0f);
-            long backfillWindowMs = Math.Min(8500L, Math.Max(3500L, (long)(baseScrollDur * 950f)));
+            // Pre-roll scrolling cues so they reach the original right edge at their timestamp.
+            float overscan = (1f - OverlaySpeedReferenceWidth) * 0.5f;
+            long leadMs = (long)Math.Ceiling(1000f * overscan * baseScrollDur / (OverlaySpeedReferenceWidth + 0.03f));
+            long backfillWindowMs = leadMs > 0 ? (long)(baseScrollDur * 1000f) + leadMs
+                : Math.Min(8500L, Math.Max(3500L, (long)(baseScrollDur * 950f)));
 
             bool seekJump = hasLastPts && Math.Abs(ptsMs - lastPtsMs) > 1200L;
             bool allowBackfill = !hasLastPts || seekJump || active.Count == 0;
@@ -437,6 +447,7 @@ namespace ABPlayer
                 ClearActive();
                 int seedFromMs = (int)Math.Max(0L, ptsMs - backfillWindowMs);
                 nextCursor = LowerBound(seedFromMs);
+                scrollCursor = nextCursor;
                 hasLastPts = true;
                 lastPtsMs = ptsMs;
             }
@@ -470,7 +481,7 @@ namespace ABPlayer
                         w = EstimateNormalizedWidth(a.Text, a.FontSize);
                     a.Width = Mathf.Clamp(w, 0.03f, 2.5f);
                     if (a.IsScroll)
-                        a.Speed = (1.0f + a.Width) / baseScrollDur;
+                        a.Speed = (OverlaySpeedReferenceWidth + a.Width) / baseScrollDur;
                     else
                         a.X = Mathf.Clamp01((1.0f - a.Width) * 0.5f);
                 }
@@ -537,10 +548,20 @@ namespace ABPlayer
                 long minValidMs = Math.Max(0L, ptsMs - (allowBackfill ? backfillWindowMs : 1200L));
                 int maxBurstThisStep = allowBackfill ? Mathf.Max(laneCount * 2, 16) : 8;
                 int spawnedThisStep = 0;
+                while (leadMs > 0 && scrollCursor < timeline.Count && timeline[scrollCursor].ProgressMs <= ptsMs + leadMs)
+                {
+                    var item = timeline[scrollCursor++];
+                    if (!item.IsScroll || item.ProgressMs < minValidMs)
+                        continue;
+                    if (spawnedThisStep >= maxBurstThisStep)
+                        totalDroppedForCollision++;
+                    else if (TrySpawnOverlay(item, (int)ptsMs, baseScrollDur, measureWidth))
+                        spawnedThisStep++;
+                }
                 while (nextCursor < timeline.Count && timeline[nextCursor].ProgressMs <= ptsMs)
                 {
                     var item = timeline[nextCursor++];
-                    if (item.ProgressMs < minValidMs)
+                    if ((leadMs > 0 && item.IsScroll) || item.ProgressMs < minValidMs)
                         continue;
                     if (spawnedThisStep >= maxBurstThisStep)
                     {
@@ -587,7 +608,7 @@ namespace ABPlayer
                 width = EstimateNormalizedWidth(item.Content, liveSize);
             width = Mathf.Clamp(width, 0.03f, 2.5f);
 
-            float elapsedSec = Mathf.Max(0f, (currentPtsMs - item.ProgressMs) * 0.001f);
+            float elapsedSec = (currentPtsMs - item.ProgressMs) * 0.001f;
             int chosenLane;
             float x;
             float speed = 0f;
@@ -596,9 +617,10 @@ namespace ABPlayer
 
             if (item.IsScroll)
             {
-                lifetimeSec = baseScrollDur;
-                speed = (1.0f + width) / baseScrollDur;
-                x = 1.0f - elapsedSec * speed;
+                speed = (OverlaySpeedReferenceWidth + width) / baseScrollDur;
+                float entryX = (1f + OverlaySpeedReferenceWidth) * 0.5f;
+                lifetimeSec = (entryX + width) / speed;
+                x = entryX - elapsedSec * speed;
                 if (x + width <= 0.03f)
                     return false;
                 chosenLane = FindOverlayScrollLane(x, width, speed);

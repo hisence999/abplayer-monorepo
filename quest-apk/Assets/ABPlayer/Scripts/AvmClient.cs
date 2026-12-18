@@ -17,6 +17,9 @@ namespace ABPlayer
         public string Next = "", Message = "";
         public float Offset;
         public int Version;
+        // Version changes on every page request. Generation spans all pages of one listing.
+        internal int Generation { get; private set; }
+        internal float NextAppendRetryAt;
         public bool Loaded, Loading;
         internal ShortVideoDeck Shorts;
         internal AvmFolderBrowser Folders;
@@ -31,6 +34,8 @@ namespace ABPlayer
         {
             Loaded = Loading = false;
             Version++;
+            Generation++;
+            NextAppendRetryAt = 0f;
             Next = Message = "";
             Offset = 0;
             Shorts = null;

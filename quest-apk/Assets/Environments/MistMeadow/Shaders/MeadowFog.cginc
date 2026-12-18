@@ -1,6 +1,7 @@
 #ifndef MIST_MEADOW_FOG_INCLUDED
 #define MIST_MEADOW_FOG_INCLUDED
 #include "UnityCG.cginc"
+#include "../../EnvironmentFilmLight.cginc"
 
 float _MeadowVisibility;
 float _MeadowExposure;
@@ -39,6 +40,8 @@ inline half3 MeadowSampleScreenDirColor(float3 rel, float3 rDir, float3 uDir, fl
 inline half3 MeadowFilmGroundLight(float3 worldPos, half3 surfaceAlbedo)
 {
     if (_MeadowScreenCenter.w <= 0.001) return 0;
+    UNITY_BRANCH if (ABPFilmActive())
+        return ABPFilmDiffuse(worldPos, float3(0, 1, 0)) * (surfaceAlbedo * 1.85h + .04h) * _MeadowScreenCenter.w;
     float3 right = _MeadowScreenRight.xyz;
     float3 up = _MeadowScreenUp.xyz;
     float rLen = max(length(right), 0.1);
@@ -63,6 +66,12 @@ inline half3 MeadowFilmGroundLight(float3 worldPos, half3 surfaceAlbedo)
 inline half3 MeadowFilmMistLight(float3 worldPos, float3 viewDir)
 {
     if (_MeadowScreenCenter.w <= 0.001) return 0;
+    UNITY_BRANCH if (ABPFilmActive())
+    {
+        float3 toPanel = _MeadowScreenCenter.xyz - _WorldSpaceCameraPos;
+        half align = saturate(dot(viewDir, toPanel) * rsqrt(max(dot(toPanel, toPanel), .001)));
+        return ABPFilmSpill(worldPos) * ((.17h + .28h * align * align) * _MeadowScreenCenter.w);
+    }
     float3 right = _MeadowScreenRight.xyz;
     float3 up = _MeadowScreenUp.xyz;
     float rLen = max(length(right), 0.1);
@@ -89,6 +98,9 @@ inline half3 MeadowFilmMistLight(float3 worldPos, float3 viewDir)
 inline half3 MeadowFilmSurfaceAndMistLight(float3 worldPos, float3 viewDir, half3 surfaceAlbedo, half airTransmittance)
 {
     if (_MeadowScreenCenter.w <= 0.001) return 0;
+    UNITY_BRANCH if (ABPFilmActive())
+        return MeadowFilmGroundLight(worldPos, surfaceAlbedo) * airTransmittance
+             + MeadowFilmMistLight(worldPos, viewDir) * (0.65h * (1.0h - airTransmittance));
     float3 right = _MeadowScreenRight.xyz;
     float3 up = _MeadowScreenUp.xyz;
     float rLen = max(length(right), 0.1);
@@ -135,14 +147,18 @@ inline half3 MeadowFilmSkyGlow(float3 worldDir)
     float a3 = a2 * align;
     float a5 = a3 * a2;
     half glow = (half)(a3 * 0.22 + (a5 * a5) * 0.12);
-    half3 filmCol = MeadowSampleScreenDirColor(worldDir * 6.0, rDir, uDir, rLen, uLen);
-    return filmCol * (glow * (half)_MeadowScreenCenter.w);
+    half3 filmCol = ABPFilmActive() ? ABPFilmSample(float2(dot(worldDir, rDir), dot(worldDir, uDir)), 2.0) :
+        MeadowSampleScreenDirColor(worldDir * 6.0, rDir, uDir, rLen, uLen);
+    // Keep the far horizon in shadow. Scatter above the panel without
+    // cutting a glowing line between the sky and unlit grass.
+    half haze = lerp(1, .065h * smoothstep(-.035, .22, worldDir.y), _ABPFilmImmersion);
+    return filmCol * (glow * (half)_MeadowScreenCenter.w) * haze;
 }
 
 inline half3 MeadowApplyAtmosphere(half3 col)
 {
-    half3 c = col * MeadowExposure();
-    if (_MeadowFilmTint.a > 0.001)
+    half3 c = col * MeadowExposure() * ABPHouseLight(.041h);
+    if (!ABPFilmActive() && _MeadowFilmTint.a > 0.001)
     {
         half lum = dot(c, half3(0.2126h, 0.7152h, 0.0722h));
         half3 relit = c * 0.55h + _MeadowFilmTint.rgb * max(lum * 1.15h, 0.015h);

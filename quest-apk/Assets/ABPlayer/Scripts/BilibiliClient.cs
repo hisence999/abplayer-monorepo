@@ -117,15 +117,14 @@ namespace ABPlayer
 
         static readonly string[] Ou3DKeywords =
         {
-            "上下3d", "3d上下", "上下分屏", "over-under", "over under",
+            "over-under", "over under",
             "top-bottom 3d", "top bottom 3d", "3d ou", "ou 3d", "tab 3d"
         };
         static readonly string[] Sbs3DKeywords =
         {
-            "vr180", "vr 180", "vr_180", "vr-180", "3d sbs", "sbs 3d", "左右3d", "3d左右",
-            "左右分屏", "左右半宽", "左右全宽", "side by side", "side-by-side", "立体3d", "3d立体",
-            "平行眼", "交叉眼", "half-sbs", "full-sbs", "hsbs", "fsbs", "vr3d", "3d vr", "vr 3d",
-            "180° 3d", "180 3d", "【3d】", "[3d]", "裸眼3d左右"
+            "vr180", "vr 180", "vr_180", "vr-180", "3d sbs", "sbs 3d",
+            "side by side", "side-by-side", "平行眼", "交叉眼", "vr3d", "3d vr", "vr 3d",
+            "180° 3d", "180 3d"
         };
         static readonly string[] Vr180Keywords =
         {
@@ -1882,8 +1881,10 @@ namespace ABPlayer
         static bool DetectNative3D(string title, string description, out string stereoMode)
         {
             string haystack = ((title ?? "") + " " + (description ?? "")).ToLowerInvariant();
+            if (StereoAspect.HasLayoutTag(2, haystack)) { stereoMode = "ou"; return true; }
             for (int i = 0; i < Ou3DKeywords.Length; i++)
                 if (haystack.Contains(Ou3DKeywords[i])) { stereoMode = "ou"; return true; }
+            if (StereoAspect.HasLayoutTag(1, haystack)) { stereoMode = "sbs"; return true; }
             for (int i = 0; i < Sbs3DKeywords.Length; i++)
                 if (haystack.Contains(Sbs3DKeywords[i])) { stereoMode = "sbs"; return true; }
             stereoMode = "mono";

@@ -26,6 +26,10 @@ Shader "ABPlayer/Pelagic/Sea"
             #pragma multi_compile_instancing
             #pragma multi_compile_local __ PELAGIC_SKY PELAGIC_SHARK PELAGIC_RAY PELAGIC_FISH PELAGIC_DECK PELAGIC_ROCK
             #include "UnityCG.cginc"
+            #include "../EnvironmentFilmLight.cginc"
+            #if defined(PELAGIC_SKY) || defined(PELAGIC_SHARK) || defined(PELAGIC_RAY) || defined(PELAGIC_FISH) || defined(PELAGIC_ROCK)
+                #define PELAGIC_WATER
+            #endif
             sampler2D _MainTex, _Pattern, _Reflection, _Outer;
             float _SeaTime;
             half4 _SeaLight, _SeaScreen;
@@ -44,6 +48,13 @@ Shader "ABPlayer/Pelagic/Sea"
                 float4 pattern : TEXCOORD1;
                 half4 color : COLOR;
                 half2 shade : TEXCOORD2;
+                #if defined(PELAGIC_DECK) || defined(PELAGIC_ROCK)
+                    float3 world : TEXCOORD4;
+                    half3 normal : TEXCOORD5;
+                #endif
+                #if defined(PELAGIC_WATER)
+                    half3 spill : TEXCOORD6;
+                #endif
                 #if defined(PELAGIC_DECK) || defined(PELAGIC_SKY)
                     half3 reflection : TEXCOORD3;
                 #endif
@@ -80,6 +91,21 @@ Shader "ABPlayer/Pelagic/Sea"
                 float3 world=mul(unity_ObjectToWorld,float4(p,1)).xyz;
                 float3 dir=normalize(world-_WorldSpaceCameraPos);
                 o.pos=UnityWorldToClipPos(world);
+                #if defined(PELAGIC_DECK) || defined(PELAGIC_ROCK)
+                    o.world=world;
+                    o.normal=UnityObjectToWorldNormal(n);
+                #endif
+                #if defined(PELAGIC_WATER)
+                    // Light the water seen through the glass. Sample once per vertex
+                    // at screen distance so the distant reef and passing fish share
+                    // the same pool of light instead of fading with the dome radius.
+                    o.spill=0;
+                    UNITY_BRANCH if (_ABPFilmImmersion>0 && ABPFilmActive())
+                    {
+                        float range=length(_ABPFilmOrigin.xyz-_WorldSpaceCameraPos);
+                        o.spill=ABPFilmSpill(_WorldSpaceCameraPos+dir*range);
+                    }
+                #endif
                 o.uv=v.uv;
                 float2 map=(world.xz+world.y*float2(.45,.67))*.18;
                 o.pattern=float4(map+t*float2(.021,.009), map.yx*1.2-t*float2(.014,.019));
@@ -111,7 +137,9 @@ Shader "ABPlayer/Pelagic/Sea"
             }
             half4 frag(Output i) : SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 half3 c=i.color.rgb;
+                half3 filmLight=0;
                 #if defined(PELAGIC_SKY)
                     c=tex2D(_MainTex,i.uv.xy).rgb*c;
                     c=lerp(c,tex2D(_Outer,float2(i.uv.w,i.uv.y)).rgb*i.color.rgb,i.shade.x);
@@ -131,11 +159,19 @@ Shader "ABPlayer/Pelagic/Sea"
                         c*=clamp(1+wood*(grain-.21)*2.6+upholstery*(grain-.024)*6,.53,1.67);
                         half3 sheen=tex2D(_Reflection,i.reflection.xy).rgb;
                         c+=sheen*sheen*i.reflection.z*(.36+.61*i.uv.w);
-                        c+=i.shade.x*(half3(.028,.124,.173)*caustic + .124*_SeaLight.rgb);
+                        half3 spill=ABPVenueLight(i.world,i.normal,i.uv.w,_SeaLight.rgb);
+                        c+=i.shade.x*half3(.028,.124,.173)*caustic;
+                        c+=i.shade.x*.124h*spill*(1-_ABPFilmImmersion);
+                        filmLight=(.036h+.20h*i.shade.x)*spill;
                         c=c*(1+.17*c)/(1+.48*c);
                     #elif defined(PELAGIC_ROCK)
                         half3 detail=tex2D(_Outer,i.uv.xy).rgb;
                         c=lerp(c,detail*i.color.r*1.72,i.uv.z);
+                        if (ABPFilmActive())
+                        {
+                            filmLight=ABPFilmDiffuse(i.world,i.normal)*(.06h+.58h*c);
+                            c+=filmLight*(1-_ABPFilmImmersion);
+                        }
                         c*=.68+caustic*.88;
                         c=lerp(c,half3(.002,.064,.12),.12+i.shade.y*.62);
                     #elif defined(PELAGIC_SHARK)
@@ -154,7 +190,12 @@ Shader "ABPlayer/Pelagic/Sea"
                 #else
                     c=c*c;
                 #endif
-                return half4(c*i.color.a,1);
+                #if defined(PELAGIC_WATER)
+                    // Retain the reef detail and the whale's markings even with
+                    // a white frame. A black film contributes no light.
+                    filmLight+=(.26h*c+.09h*Luminance(c))*i.spill;
+                #endif
+                return half4(c*i.color.a*ABPHouseLight(.12h)+filmLight*_ABPFilmImmersion,1);
             }
             ENDCG
         }

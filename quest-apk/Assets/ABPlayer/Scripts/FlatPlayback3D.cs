@@ -37,6 +37,30 @@ namespace ABPlayer
              view.IndexOf("360", StringComparison.OrdinalIgnoreCase) >= 0 ||
              view.IndexOf("equirect", StringComparison.OrdinalIgnoreCase) >= 0);
 
+        internal StereoPacking PackingOverride { get; private set; }
+        internal bool CanAdjustStereoPacking => IsFlatPlayback && !stereoFromConvertedTrack &&
+            plugin.StereoLayout != 0 && (IsCurrentMediaNative || manualFormat == ManualFormat.Sbs || manualFormat == ManualFormat.Ou);
+
+        internal void SetStereoPacking(StereoPacking packing)
+        {
+            if (!CanAdjustStereoPacking || packing == PackingOverride) return;
+            PackingOverride = packing;
+            plugin.RefreshDisplayAspect();
+            plugin.NotifyFormatChanged();
+        }
+
+        internal float FlatStereoAspect(float eyeAspect)
+        {
+            if (!CanAdjustStereoPacking) return eyeAspect;
+            int layout = plugin.StereoLayout;
+            var packing = PackingOverride;
+            if (packing == StereoPacking.Auto) packing = StereoAspect.Hint(layout, ticket?.CurrentFilename);
+            if (packing == StereoPacking.Auto) packing = StereoAspect.Hint(layout, originalDescriptor?.PartLabel);
+            if (packing == StereoPacking.Auto) packing = StereoAspect.Hint(layout, originalDescriptor?.Title);
+            if (packing == StereoPacking.Auto) packing = StereoAspect.Hint(layout, CurrentPlayingFeed.title);
+            return StereoAspect.Display(eyeAspect, layout, packing, plugin.ActiveVideoWidth, plugin.ActiveVideoHeight);
+        }
+
         bool HasCurrentFrame => inFeed && plugin && plugin.HasFrame && plugin.PlaybackError == null &&
             decoderMovie == PlaybackSessionGeneration && !string.IsNullOrEmpty(decoderTrack) &&
             decoderTrack == plugin.CurrentTrackId && decoderSession == plugin.currentTrackedPlaySessionId &&
@@ -47,6 +71,7 @@ namespace ABPlayer
             play3DClick = !requested2D && requested3D;
             sourcePanorama = Panoramic(feed?.view_type) || Panoramic(feed?.catalogMedia?.Projection);
             manualStereoOverride = manualProjectionOverride = false;
+            PackingOverride = StereoPacking.Auto;
             var kind = SourceKind(feed, feed?.catalogMedia?.Native == true, Layout(feed?.catalogMedia?.Layout));
             var start = PlaybackDecision.Transition(default, PlaybackEvent.OpenFlat + (int)kind);
             if (requested2D) start = PlaybackDecision.Transition(start, PlaybackEvent.Watch2D);

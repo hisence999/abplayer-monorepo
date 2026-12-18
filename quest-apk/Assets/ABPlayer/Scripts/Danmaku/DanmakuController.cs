@@ -107,6 +107,84 @@ namespace ABPlayer
         bool panoAnchorInitialized;
         float lastWingEdgeClearanceMeters;
 
+        // Media3's progress UI runs every 150 ms and can be suspended during a
+        // scrub. Use the image actually accepted by Unity for cue scheduling.
+        // Keep animation on the headset clock between consecutive images.
+        struct FrameClock
+        {
+            bool sampled;
+            long previous;
+            double changedAt;
+            int advances;
+
+            internal long Sample(long imageMs, long uiMs, double now, bool requested, bool reported, out bool moving)
+            {
+                if (!requested) advances = 0;
+                if (!sampled || imageMs != previous)
+                {
+                    long step = imageMs - previous;
+                    bool advancing = requested && sampled && previous >= 0 && step > 0 && step <= 300 &&
+                        now - changedAt <= .35;
+                    advances = advancing ? Math.Min(2, advances + 1) : 0;
+                    changedAt = now;
+                    previous = imageMs;
+                    sampled = true;
+                }
+                double age = now - changedAt;
+                // A single seek, a paused redraw or a stale state notification
+                // must not start movement. Explicit pause always wins.
+                moving = requested && (reported || (advances >= 2 && age <= .16));
+                // A seek while paused may replace the progress clock before
+                // the next exported texture. Never pin cues to that old segment.
+                bool pausedFrame = !moving && Math.Abs(imageMs - uiMs) <= 1200;
+                return imageMs >= 0 && (age <= .35 || pausedFrame) ? imageMs : Math.Max(0L, uiMs);
+            }
+        }
+        FrameClock frameClock;
+#if UNITY_EDITOR
+        public static void CheckDanmakuClock()
+        {
+            foreach (DanmakuDisplayMode mode in new[] { DanmakuDisplayMode.DualWing, DanmakuDisplayMode.Overlay })
+            {
+                var clock = new FrameClock();
+                var layout = new DanmakuLayoutEngine { DisplayMode = mode };
+                layout.AddItems(new[] {
+                    new DanmakuItem { Id = 1, ProgressMs = 1000, Content = "first" },
+                    new DanmakuItem { Id = 2, ProgressMs = 1600, Content = "second" },
+                    new DanmakuItem { Id = 3, ProgressMs = 9100, Content = "seek" }
+                });
+                // Simulate 25 fps images, a stale UI position and a lost
+                // playing notification over 90 headset frames.
+                for (int i = 0; i < 90; i++)
+                {
+                    long image = 1000 + (i * 25 / 90) * 40;
+                    long pts = clock.Sample(image, 0, i / 90d, true, false, out bool moving);
+                    if (pts != image || (i >= 8 && !moving)) throw new InvalidOperationException("Danmaku clock stalled");
+                    layout.Step(pts, 1f / 90f, moving, 1f);
+                }
+                if (layout.ActiveCount != 2 || layout.ActiveItems[0].AgeSec < .85f ||
+                    (mode == DanmakuDisplayMode.Overlay && layout.ActiveItems[0].X >= .95f))
+                    throw new InvalidOperationException("Danmaku movement did not follow video " + mode);
+                layout.ClearActive();
+                layout.Step(1960, 1f / 90f, false, 1f);
+                if (layout.ActiveCount != 2) throw new InvalidOperationException("Re-enable lost active cues " + mode);
+                clock.Sample(1960, 0, 1.2, true, false, out bool stalled);
+                clock.Sample(2000, 0, 1.24, false, true, out bool paused);
+                long target = clock.Sample(9300, 0, 1.25, true, false, out bool jumped);
+                layout.Step(target, 1f / 90f, jumped, 1f);
+                // At 9.3 s the 1.6 s cue is still leaving the 8.2 s scroll
+                // band, but has already expired from the shorter wing window.
+                bool overlay = mode == DanmakuDisplayMode.Overlay;
+                if (stalled || paused || jumped || layout.ActiveCount != (overlay ? 2 : 1) ||
+                    (overlay && layout.ActiveItems[0].Id != 2) || layout.ActiveItems[layout.ActiveCount - 1].Id != 3 ||
+                    clock.Sample(9300, 15750, 1.65, false, false, out _) != 15750 ||
+                    clock.Sample(-1, 9750, 1.7, true, true, out _) != 9750)
+                    throw new InvalidOperationException("Danmaku pause, seek or fallback failed " + mode);
+            }
+            Debug.Log("[ABPlayer] Danmaku clock and re-enable checks passed in both modes");
+        }
+#endif
+
         public event Action Changed;
 
         public bool Enabled => enabledPref;
@@ -372,6 +450,7 @@ namespace ABPlayer
             CancelActiveRoutines();
             sessionGeneration++;
             boundFeed = feed;
+            frameClock = default;
             currentBindingKey = nextKey;
             testOverrideActive = false;
             danmakuClosed = false;
@@ -695,6 +774,10 @@ namespace ABPlayer
             }
 
             long ptsMs = Math.Max(0L, player.PositionMs);
+            bool playing = player.IsPlaying.Value && !player.resumeTransitionActive;
+            if (!testOverrideActive && Application.platform == RuntimePlatform.Android)
+                ptsMs = frameClock.Sample(player.DanmakuImagePtsMs, ptsMs, Time.realtimeSinceStartupAsDouble,
+                    player.PlaybackRequestedByUser && !player.resumeTransitionActive, playing, out playing);
             if (supportedFeed && !testOverrideActive)
                 EnsureSegmentsForPts(ptsMs);
 
@@ -707,12 +790,12 @@ namespace ABPlayer
             var uiCtrl = PlayerApp.GetUIController();
             layoutEngine.ImmersiveQuietMode = uiCtrl != null && uiCtrl.isImmersiveUIMode;
 
-            bool playing = player.IsPlaying.Value && !player.resumeTransitionActive;
             float playbackSpeed = player.PlaybackSpeed > 0.01f ? player.PlaybackSpeed : 1.0f;
             float dt = Mathf.Min(Time.unscaledDeltaTime, 1f / 20f);
 
             float wingW = lastBandWidthMeters;
             float baseRowH = lastLaneHeightMeters;
+            layoutEngine.OverlaySpeedReferenceWidth = lastCurvedMode ? 1f : 0.96f / FlatOverlayWidthScale;
             var active = layoutEngine.Step(
                 ptsMs,
                 dt,
@@ -772,11 +855,22 @@ namespace ABPlayer
             return Relighted.GetScreenTransform();
         }
 
+        internal static (Vector3 origin, float scale) FlatWingPlane(Transform screen, Transform concertEye)
+        {
+            Vector3 origin = screen.position - screen.forward * .012f;
+            if (!concertEye) return (origin, 1f);
+            // The Starsea screen is 18.8 m away, behind the side towers and lights
+            // at 15.7–18 m. Project both wings to ~13 m about the centre eye.
+            // Scale their geometry and glyph metrics together to keep angular size.
+            const float scale = .70f;
+            return (Vector3.Lerp(concertEye.position, origin, scale), scale);
+        }
+
         /// <summary>
         /// Places the single-mesh danmaku geometry in world space:
         /// - DualWing mode: strictly outside left/right screen edges (Flat) or peripheral arcs (Pano).
         /// - Overlay mode: Z-floated forward of the screen (2D ~4cm, 3D ~14cm) with frustum scaling
-        ///   so horizontal width and angular font size match the screen cleanly, or forward curved arc (Pano).
+        ///   and horizontal overscan (Flat), or forward curved arc (Pano).
         /// </summary>
         bool UpdateWorldPlacement()
         {
@@ -796,6 +890,8 @@ namespace ABPlayer
             var screen = ResolveFlatScreen();
             if (!screen) return false;
 
+            Transform concertEye = FixedVenueAdapter.IsConcertSeat ? ResolveHead() : null;
+            var (origin, scale) = FlatWingPlane(screen, concertEye);
             float screenW = Mathf.Max(0.4f, Mathf.Abs(screen.lossyScale.x));
             float screenH = Mathf.Max(0.25f, Mathf.Abs(screen.lossyScale.y));
 
@@ -807,16 +903,15 @@ namespace ABPlayer
             float liveStackH = layoutEngine.LaneCount * approxBubblePitch;
             float wingBottomY = -Mathf.Min(screenH * 0.38f, liveStackH * 0.46f);
 
-            Vector3 origin = screen.position - screen.forward * 0.012f;
             meshTx.SetPositionAndRotation(origin, screen.rotation);
 
-            lastInnerEdgeOffsetMeters = screenW * 0.5f + wingGap;
-            lastWingBottomOffsetMeters = wingBottomY;
-            lastBandWidthMeters = wingW;
-            lastLaneHeightMeters = baseRowH;
+            lastInnerEdgeOffsetMeters = (screenW * 0.5f + wingGap) * scale;
+            lastWingBottomOffsetMeters = wingBottomY * scale;
+            lastBandWidthMeters = wingW * scale;
+            lastLaneHeightMeters = baseRowH * scale;
             lastOverlayPullMeters = 0f;
             lastCurvedMode = false;
-            lastWingEdgeClearanceMeters = wingGap;
+            lastWingEdgeClearanceMeters = wingGap * scale;
             layoutEngine.LaneCount = laneCountPref;
             return true;
         }
@@ -858,10 +953,9 @@ namespace ABPlayer
                     smoothedOverlayPullMeters = targetPull;
             }
 
-            // Frustum compensation so the Z-floated band aligns cleanly with the screen edges
-            // and maintains consistent angular font size across 2D and 3D viewing depths.
+            // Keep the fade outside the projected screen at both 2D and 3D viewing depths.
             float frustumScale = Mathf.Clamp((eyeDist - smoothedOverlayPullMeters) / Mathf.Max(0.45f, eyeDist), 0.65f, 1.0f);
-            float effectiveW = screenW * frustumScale * 0.96f;
+            float effectiveW = screenW * frustumScale * FlatOverlayWidthScale;
             float effectiveH = screenH * frustumScale;
             float topInset = effectiveH * 0.03f;
             float areaHeight = Mathf.Max(0.08f, (effectiveH - topInset) * GetOverlayAreaFraction(laneCountPref));
@@ -884,6 +978,8 @@ namespace ABPlayer
             layoutEngine.LaneCount = computedLanes;
             return true;
         }
+
+        const float FlatOverlayWidthScale = 2.40f;
 
         void UpdatePanoHeadAnchor(Transform head)
         {

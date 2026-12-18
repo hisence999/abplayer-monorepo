@@ -43,6 +43,7 @@ Shader "Crystal Grotto/Moon Shaft"
 
             half4 frag(Raster i) : SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float3 V = normalize(_WorldSpaceCameraPos - i.world);
                 // Only the front faces are drawn; facing the viewer means looking through the thick middle.
                 half thick = saturate(dot(normalize(i.normal), V));

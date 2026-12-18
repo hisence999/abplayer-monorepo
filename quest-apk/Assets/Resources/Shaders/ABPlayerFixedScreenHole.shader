@@ -9,22 +9,15 @@ Shader "ABPlayer/FixedScreenHole"
             Cull Off ZWrite Off ZTest Always
             Blend Zero OneMinusSrcAlpha, Zero OneMinusSrcAlpha
             CGPROGRAM
-            #pragma vertex vert
+            #pragma vertex ABPlayerVideoVert
             #pragma fragment frag
             #pragma multi_compile_instancing
-            #include "UnityCG.cginc"
+            #include "../../Shaders/ABPlayerVideoSampling.cginc"
             half _HoleAlpha;
-            struct Attributes { float4 vertex:POSITION; UNITY_VERTEX_INPUT_INSTANCE_ID };
-            struct Varyings { float4 position:SV_POSITION; UNITY_VERTEX_OUTPUT_STEREO };
-            Varyings vert(Attributes v)
+            half4 frag(ABPlayerVideoVaryings i):SV_Target
             {
-                Varyings o;
-                UNITY_SETUP_INSTANCE_ID(v);
-                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
-                o.position = UnityObjectToClipPos(v.vertex);
-                return o;
+                return half4(0,0,0,_HoleAlpha * ABPlayerFixedScreenCoverage(i.uv));
             }
-            half4 frag(Varyings i):SV_Target { return half4(0,0,0,_HoleAlpha); }
             ENDCG
         }
     }

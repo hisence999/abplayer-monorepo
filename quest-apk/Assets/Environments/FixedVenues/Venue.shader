@@ -19,6 +19,7 @@ Shader "ABPlayer/FixedVenue"
             #pragma fragment frag
             #pragma multi_compile_instancing
             #include "UnityCG.cginc"
+            #include "../EnvironmentFilmLight.cginc"
             sampler2D _MainTex, _SeatLight, _SeatDepth, _DeskLight;
             half4 _VenueLighting;
             float4 _SeatDepth_TexelSize;
@@ -37,7 +38,8 @@ Shader "ABPlayer/FixedVenue"
                 half4 base:TEXCOORD4;
                 half3 shine:TEXCOORD1;
                 float3 projected:TEXCOORD2;
-                half3 bounce:TEXCOORD3;
+                float4 receiver:TEXCOORD3;
+                half4 finish:TEXCOORD5;
                 UNITY_VERTEX_OUTPUT_STEREO
             };
             Varyings vert(Vertex v)
@@ -62,19 +64,32 @@ Shader "ABPlayer/FixedVenue"
                 glint *= glint;
                 glint *= glint;
                 glint *= glint;
-                half3 tint = v.color.a * _VenueLighting.rgb;
-                half exposure = _VenueLighting.a;
+                o.receiver = float4(mul(unity_ObjectToWorld,v.p).xyz, v.color.a);
+                o.finish = half4(UnityObjectToWorldNormal(v.n),v.uv.w);
+                // Keep the baked material colour available for the new light
+                // even when the original venue exposure has been turned down.
+                half exposure = lerp(_VenueLighting.a,.61h,_ABPFilmImmersion);
                 o.base = half4(lit * exposure, v.uv.z);
-                o.bounce = tint;
-                o.shine = ((.12h*rim*rim + .62h*glint)*half3(1,.83,.64)*exposure + .12h*tint)*v.uv.w;
+                o.shine = ((.12h*rim*rim + .62h*glint)*half3(1,.83,.64)*exposure)*v.uv.w;
                 return o;
             }
             half4 frag(Varyings i):SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
+                // ScreenHousing's black backing still writes depth and the
+                // letterbox bars. Other negative tags are real desk objects.
+                UNITY_BRANCH if (i.base.a == -1.0h) return half4(0,0,0,1);
+                // The baked material above retains .61 exposure for film bounce.
+                // Scale just the static light back to the slider's actual level.
+                half house = ABPHouseLight(.046h) * lerp(1,_VenueLighting.a/.61h,_ABPFilmImmersion);
+                i.shine *= house;
+                half receive = lerp(i.receiver.w,.40h+1.35h*i.receiver.w,_ABPFilmImmersion);
+                half3 bounce = receive * ABPVenueLight(i.receiver.xyz,i.finish.xyz,i.finish.w,_VenueLighting.rgb);
+                i.shine += .12h*bounce*i.finish.w;
                 half3 tex = tex2D(_MainTex, i.uv).rgb;
-                if (i.base.a < -5.5h) return half4(i.base.rgb+i.shine*.42h+i.bounce*.045h,1);
+                if (i.base.a < -5.5h) return half4(i.base.rgb*house+i.shine*.42h+bounce*.045h,1);
                 half3 surface = lerp(half3(1,1,1), tex, saturate(i.base.a))*i.base.rgb;
-                if (i.base.a > 2.5h && i.base.a < 3.5h) return half4(surface+i.shine+i.bounce*(.015h+.42h*surface),1);
+                if (i.base.a > 2.5h && i.base.a < 3.5h) return half4(surface*house+i.shine+bounce*(.015h+.42h*surface),1);
                 float z = max(i.projected.z,.02);
                 float2 pos = i.projected.xy / z;
                 float2 uv = pos + .5;
@@ -129,8 +144,8 @@ Shader "ABPlayer/FixedVenue"
                     edge *= 1-smoothstep(.426,.49,max(abs(desk.x),abs(desk.y)));
                 }
                 half weight = visible*edge;
-                half3 shaded = lerp(surface, detail*(1.52h*_VenueLighting.a), weight);
-                half3 result = shaded + i.shine*(1-.83h*weight) + i.bounce*(.015h+.42h*shaded);
+                half3 shaded = lerp(surface, detail*(1.52h*lerp(_VenueLighting.a,.61h,_ABPFilmImmersion)), weight);
+                half3 result = shaded*house + i.shine*(1-.83h*weight) + bounce*(.015h+.42h*shaded);
                 return half4(result * step(-.5h,i.base.a),1);
             }
             ENDCG

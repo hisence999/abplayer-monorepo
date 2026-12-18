@@ -45,9 +45,9 @@ namespace ABPlayer
             Shader.SetGlobalFloat(ArrivalId, frame.ArrivalProgress);
             float envBright = Mathf.Clamp01(frame.EnvironmentBrightness);
             float relight = frame.ImmersiveRelightBlend;
-            bool filmActive = linkEnabled && frame.FilmLinkEnabled && frame.HasVideo && frame.FilmMirrorTexture != null;
+            bool filmActive = linkEnabled && frame.HasLinkedImage && frame.FilmMirrorTexture != null;
 
-            float auroraScale = Mathf.Lerp(0.26f, 1.40f, envBright) * Mathf.Lerp(1f, filmActive ? 0.62f : 0.84f, relight);
+            float auroraScale = Mathf.Lerp(0.26f, 1.40f, envBright) * Mathf.Lerp(1f, filmActive ? 0.62f : 0.84f, frame.HouseDimming);
             float auroraFilmTint = filmActive ? Mathf.Lerp(0.42f, 0.88f, relight) : 0f;
 
             if (!filmActive)
@@ -62,6 +62,8 @@ namespace ABPlayer
             }
 
             float effectiveFilmBrightness = filmBrightness * Mathf.Lerp(1.0f, 1.75f, relight);
+            // Water streaks sample the mirror directly, outside the emitter fade.
+            if (frame.UsePlaybackLighting) effectiveFilmBrightness *= frame.PlaybackBlend;
             float effectiveHalo = Mathf.Lerp(baseHalo, Mathf.Min(0.65f, baseHalo + 0.24f), relight);
             Vector4 centre = new Vector4(frame.ScreenCenter.x, frame.ScreenCenter.y, frame.ScreenCenter.z, 1f);
             Shader.SetGlobalTexture(ScreenTexId, frame.FilmMirrorTexture);

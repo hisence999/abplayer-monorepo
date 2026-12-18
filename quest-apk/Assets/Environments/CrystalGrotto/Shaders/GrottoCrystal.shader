@@ -37,6 +37,8 @@ Shader "Crystal Grotto/Crystal"
                 float3 normal : TEXCOORD1;
                 half4 tint : TEXCOORD2;
                 float4 uv : TEXCOORD3;
+                half4 fog : TEXCOORD4;
+                half3 diffuse : TEXCOORD5;
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
@@ -49,22 +51,26 @@ Shader "Crystal Grotto/Crystal"
                 o.pos = UnityObjectToClipPos(v.vertex);
                 o.world = mul(unity_ObjectToWorld, v.vertex).xyz;
                 o.normal = UnityObjectToWorldNormal(v.normal);
-                o.tint = v.color;
+                half wave = GrottoWave(o.world);
+                o.tint = half4(GrottoTint(v.color.rgb, o.world), GrottoGlowLevel(v.color.a, wave));
+                o.fog = GrottoFog(o.world, wave);
+                UNITY_BRANCH if (_ABPFilmImmersion > 0)
+                    o.diffuse = ABPFilmDiffuse(o.world, o.normal) * _ABPFilmImmersion;
                 o.uv = v.uv;
                 return o;
             }
 
             half4 frag(Raster i) : SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float3 view = i.world - _WorldSpaceCameraPos;
-                float dist = length(view);
-                float3 V = -view / dist;
+                float3 V = -normalize(view);
                 float3 N = normalize(i.normal);
                 half ndv = saturate(dot(N, V));
                 half fres = 0.04h + 0.96h * pow(1 - ndv, 5);
                 half h = i.uv.x;
-                half level = GrottoGlowLevel(i.tint.a, i.world);
-                half3 tint = GrottoTint(i.tint.rgb);
+                half level = i.tint.a;
+                half3 tint = i.tint.rgb;
                 half3 deep = tint * tint;
 
                 // Looking straight into a facet crosses the glowing core; grazing facets stay dark glass.
@@ -86,8 +92,11 @@ Shader "Crystal Grotto/Crystal"
                 half3 env = GrottoEnvironment(R, 1.5) * _GrottoGlow.x;
                 half4 film = GrottoScreenGlint(i.world, R, 0.05, 2.0, 0.4);
                 half3 c = inner * (1 - fres) + (env * _Gloss + film.rgb * _FilmGlint) * (fres * 0.9h + 0.06h);
-                return GrottoOutput(GrottoFog(c, i.world, dist));
-            }            ENDCG
+                // Film reflection is independent of the dimmed glow of the crystal.
+                c += i.diffuse * (.12h + .42h*tint);
+                return GrottoOutput(c, i.fog);
+            }
+            ENDCG
         }
     }
 }

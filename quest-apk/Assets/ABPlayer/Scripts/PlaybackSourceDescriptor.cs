@@ -217,6 +217,20 @@ namespace ABPlayer
             (VideoTrack == null || VideoTrack.Urls == null || VideoTrack.Urls.Count == 0) &&
             DurlSegments != null && DurlSegments.Count > 0;
 
+        internal bool IsBilibiliDash => Source == "bilibili" && !IsExternalLaunch &&
+            ContentKey?.StartsWith("bili:", StringComparison.Ordinal) == true &&
+            !(DurlSegments?.Count > 0) && VideoTrack != null && HasVideo;
+
+        // Keep a one-off retry local to its decoder. Cached and preloaded descriptors
+        // must never acquire the trial flag, even when the user leaves before a frame.
+        internal int? BilibiliTrialRevision;
+        internal PlaybackSourceDescriptor ForBilibiliTrial()
+        {
+            var copy = (PlaybackSourceDescriptor)MemberwiseClone();
+            copy.BilibiliTrialRevision = BilibiliPlaybackSettings.Revision;
+            return copy;
+        }
+
         public string PrimaryVideoUrl
         {
             get
@@ -303,6 +317,8 @@ namespace ABPlayer
                 ["authVersion"] = AuthVersion,
                 ["activeQuality"] = ActiveQuality ?? ""
             };
+            if (IsBilibiliDash && (BilibiliTrialRevision.HasValue || BilibiliPlaybackSettings.OverseasCompatibility))
+                root["bilibiliRangeCompat"] = true;
             if (VideoTrack != null) root["videoTrack"] = VideoTrack.ToJson();
             if (AudioTrack != null && AudioTrack.Urls != null && AudioTrack.Urls.Count > 0)
                 root["audioTrack"] = AudioTrack.ToJson();

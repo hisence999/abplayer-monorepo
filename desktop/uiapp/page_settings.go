@@ -1,13 +1,17 @@
 package uiapp
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
+	"ab-player-desktop/internal/adb"
 	"ab-player-desktop/internal/bootstrap"
 	"ab-player-desktop/internal/config"
+	"ab-player-desktop/internal/syncpush"
 )
 
 const settingsDebounce = 450 * time.Millisecond
@@ -29,6 +33,28 @@ func (a *App) commitDraftLocked() {
 		a.releaseInfo, a.releaseErr = nil, ""
 		a.settings.LastUpdateCheck = 0
 		a.desktopUpdateDismissed = false
+	case "set-ext-name":
+		val := strings.TrimSpace(d.value)
+		if a.settings.ExternalSource.Name == val {
+			return
+		}
+		a.settings.ExternalSource.Name = val
+	case "set-ext-origin":
+		val := strings.TrimRight(strings.TrimSpace(d.value), "/")
+		if norm, ok := syncpush.ValidateExternalOrigin(val); ok {
+			val = norm
+		}
+		if a.settings.ExternalSource.Origin == val {
+			return
+		}
+		a.settings.ExternalSource.Origin = val
+		a.settings.ExternalSource.Dialect = config.NormalizeExternalDialect(a.settings.ExternalSource.Dialect)
+		a.settings.ExternalSource.AuthMode = config.NormalizeExternalAuthMode(a.settings.ExternalSource.AuthMode)
+		if val != "" && !strings.EqualFold(a.extSourceSecret.Origin, val) {
+			a.extSourceSecret = syncpush.ExternalSourceSecret{}
+		}
+		a.extProbeStatus = ""
+		a.extProbeOK = false
 	default:
 		return
 	}
@@ -165,7 +191,12 @@ func (a *App) renderSettingsOverlay(c *ui.Context, pal Palette) {
 						a.mu.Lock()
 						a.commitDraftLocked()
 						a.settingsAdvanced = !a.settingsAdvanced
+						nowAdv := a.settingsAdvanced
+						needRefresh := nowAdv && a.primaryDeviceLocked() != nil && a.extProvidersSerial != a.primaryDeviceLocked().Serial
 						a.mu.Unlock()
+						if needRefresh {
+							a.RefreshInstalledProviders()
+						}
 						a.invalidate()
 					}
 					if advanced {
@@ -199,6 +230,7 @@ func (a *App) renderSettingsOverlay(c *ui.Context, pal Palette) {
 							a.settings.ABPlayerDir = p
 							a.mu.Unlock()
 						})
+						a.renderExternalSourceSettings(c, pal, cfg)
 					}
 				})
 			})
@@ -229,13 +261,19 @@ func (a *App) renderSettingsOverlay(c *ui.Context, pal Palette) {
 	if saveAndClose {
 		a.mu.Lock()
 		a.commitDraftLocked()
+		secretErr := a.commitExternalSecretLocked()
 		a.settingsOpen = false
 		a.mu.Unlock()
 		a.saveSettings()
-		a.setNotice("ok", "设置已保存")
+		if secretErr != nil {
+			a.setNotice("err", "设置已保存，但外部源凭据加密写入失败")
+		} else {
+			a.setNotice("ok", "设置已保存")
+		}
 	} else if !open {
 		a.mu.Lock()
 		a.commitDraftLocked()
+		_ = a.commitExternalSecretLocked()
 		a.settingsOpen = false
 		a.mu.Unlock()
 		a.invalidate()
@@ -297,5 +335,268 @@ func (a *App) renderDirRow(c *ui.Context, key string, pal Palette, label, val st
 		if pillButton(c, key+"-pick", pal, iconFolder, "选择", false, false) {
 			a.PickDirectory("选择 "+label, onSet)
 		}
+	})
+}
+
+func (a *App) commitExternalSecretLocked() error {
+	draft := strings.TrimSpace(a.extDraftSecret)
+	if draft == "" {
+		return nil
+	}
+	origin, ok := syncpush.ValidateExternalOrigin(a.settings.ExternalSource.Origin)
+	if !ok {
+		return nil
+	}
+	if err := syncpush.SaveExternalSourceSecret(origin, draft); err != nil {
+		return err
+	}
+	a.extSourceSecret = syncpush.ExternalSourceSecret{Origin: origin, Secret: draft, UpdatedAt: time.Now()}
+	a.extDraftSecret = ""
+	return nil
+}
+
+func (a *App) probeExternalSource() {
+	a.mu.Lock()
+	if a.extProbeBusy {
+		a.mu.Unlock()
+		return
+	}
+	a.commitDraftLocked()
+	_ = a.commitExternalSecretLocked()
+	origin := strings.TrimSpace(a.settings.ExternalSource.Origin)
+	mode := config.NormalizeExternalAuthMode(a.settings.ExternalSource.AuthMode)
+	norm, _ := syncpush.ValidateExternalOrigin(origin)
+	secret := a.resolvedExternalSecretLocked(norm)
+	a.extProbeBusy = true
+	a.extProbeOK = false
+	a.extProbeStatus = "正在连接并验证…"
+	a.mu.Unlock()
+	a.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		ver, err := syncpush.ProbeExternalSource(ctx, origin, mode, secret)
+		a.mu.Lock()
+		a.extProbeBusy = false
+		if err != nil {
+			a.extProbeOK = false
+			a.extProbeStatus = err.Error()
+		} else {
+			a.extProbeOK = true
+			a.extProbeStatus = "连接成功 · 协议 " + ver
+		}
+		a.mu.Unlock()
+		a.invalidate()
+	}()
+}
+
+func (a *App) clearExternalSource() {
+	_ = syncpush.ClearExternalSourceSecret()
+	a.mu.Lock()
+	if a.draft.field == "set-ext-name" || a.draft.field == "set-ext-origin" {
+		a.draft = settingsDraft{}
+	}
+	a.settings.ExternalSource = config.ExternalSourceConfig{}
+	a.settings.PushExternal = false
+	a.extSourceSecret = syncpush.ExternalSourceSecret{}
+	a.extDraftSecret = ""
+	a.extProbeOK = false
+	a.extProbeStatus = ""
+	a.mu.Unlock()
+	a.saveSettings()
+	a.setNotice("info", "已清除桌面端外部媒体源配置")
+}
+
+func (a *App) renderExternalSourceSettings(c *ui.Context, pal Palette, cfg config.Settings) {
+	a.mu.Lock()
+	draftSec := a.extDraftSecret
+	savedSecOrigin := a.extSourceSecret.Origin
+	hasSavedSec := a.extSourceSecret.Secret != ""
+	probeBusy := a.extProbeBusy
+	probeOK := a.extProbeOK
+	probeStatus := a.extProbeStatus
+	questOn := a.primaryDeviceLocked() != nil
+	pushBusy := a.pushBusy
+	apkBusy := a.apkBusy
+	pluginBusy := a.extPluginBusy
+	pluginOK := a.extPluginOK
+	pluginStatus := a.pluginStatusLocked(c)
+	providers := append([]adb.InstalledProvider(nil), a.extProviders...)
+	providersBusy := a.extProvidersBusy
+	providersErr := a.extProvidersErr
+	a.mu.Unlock()
+
+	ext := cfg.ExternalSource
+	authMode := config.NormalizeExternalAuthMode(ext.AuthMode)
+	normOrigin, originValid := syncpush.ValidateExternalOrigin(ext.Origin)
+	hasScopedSec := hasSavedSec && originValid && strings.EqualFold(savedSecOrigin, normOrigin)
+
+	ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
+	ui.Column(c.Key("set-ext-section")).FillWidth().Gap(8).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c, "开发者 · 外部媒体源").FontSize(12.5).FontWeight(600).TextColor(pal.TextPrimary)
+			ui.Text(c, "tvcore-1 HTTP 协议").FontSize(11).TextColor(pal.TextMuted)
+			ui.Spacer(c)
+			pe := cfg.PushExternal
+			if ui.Switch(c.Key("sw-push-ext"), &pe).Label("随配对同步").Disabled(!originValid).Changed() {
+				a.mu.Lock()
+				a.settings.PushExternal = pe
+				a.mu.Unlock()
+				a.saveSettings()
+			}
+		})
+		ui.Text(c, "仅向头显同步外部服务的地址与鉴权凭据（凭据经本机加密保存）。外部服务的安装、运行与更新均由用户自行管理；同步后头显侧栏将显示独立的「第三方源」页面。").
+			FontSize(11.5).TextColor(pal.TextSecondary)
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Text(c, "显示名称").Width(82).FontSize(12).TextColor(pal.TextMuted)
+			a.settingInput(c, "set-ext-name", ext.Name, "第三方源（可选）")
+		})
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Text(c, "服务地址").Width(82).FontSize(12).TextColor(pal.TextMuted)
+			a.settingInput(c, "set-ext-origin", ext.Origin, "http://192.168.1.10:8080")
+		})
+		if ext.Origin != "" && !originValid {
+			ui.Text(c, "地址格式无效，请仅填写 http(s)://主机:端口").FontSize(11).TextColor(pal.StatusWarn)
+		} else if originValid && syncpush.IsLoopbackOrigin(normOrigin) {
+			ui.Text(c, "提示：127.0.0.1 / localhost 仅在配置 adb reverse 时可供头显访问；局域网请填电脑或 NAS 的 IP。").
+				FontSize(11).TextColor(pal.TextMuted)
+		}
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c, "鉴权方式").Width(82).FontSize(12).TextColor(pal.TextMuted)
+			for _, opt := range []struct{ id, label string }{
+				{"password", "口令登录"},
+				{"bearer", "Bearer Token"},
+				{"none", "无鉴权"},
+			} {
+				if pillButton(c, "ext-auth-"+opt.id, pal, nil, opt.label, authMode == opt.id, false) && authMode != opt.id {
+					a.mu.Lock()
+					a.settings.ExternalSource.AuthMode = opt.id
+					a.extProbeStatus = ""
+					a.extProbeOK = false
+					a.mu.Unlock()
+					a.saveSettings()
+				}
+			}
+		})
+
+		if authMode != "none" {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+				lbl := "访问口令"
+				ph := "输入外部服务访问口令"
+				if authMode == "bearer" {
+					lbl = "访问令牌"
+					ph = "输入 Bearer Token"
+				}
+				if hasScopedSec {
+					ph = "已加密保存（留空沿用）"
+				}
+				ui.Text(c, lbl).Width(82).FontSize(12).TextColor(pal.TextMuted)
+				sec := draftSec
+				inp := ui.TextInput(c.Key("set-ext-secret"), &sec).Password().Grow(1).Placeholder(ph)
+				if inp.Changed() {
+					a.mu.Lock()
+					a.extDraftSecret = sec
+					a.extProbeStatus = ""
+					a.extProbeOK = false
+					a.mu.Unlock()
+				}
+				if inp.Submitted() || (!inp.Focused() && strings.TrimSpace(sec) != "") {
+					a.mu.Lock()
+					_ = a.commitExternalSecretLocked()
+					a.mu.Unlock()
+				}
+			})
+		}
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			if pillButton(c, "ext-probe", pal, iconRefresh, "测试连接", false, !originValid || probeBusy) {
+				a.probeExternalSource()
+			}
+			syncReady := originValid && (authMode == "none" || hasScopedSec || strings.TrimSpace(draftSec) != "")
+			if pillButton(c, "ext-sync-now", pal, iconSync, "同步到头显", true, !questOn || !syncReady || pushBusy || apkBusy || pluginBusy) {
+				a.mu.Lock()
+				a.commitDraftLocked()
+				_ = a.commitExternalSecretLocked()
+				a.settings.PushExternal = true
+				a.saveAsyncLocked()
+				a.settingsOpen = false
+				a.mu.Unlock()
+				a.beginPairing("external")
+			}
+			if ext.Origin != "" || ext.Name != "" || hasSavedSec || draftSec != "" {
+				if pillButton(c, "ext-clear", pal, iconTrash, "清除", false, pushBusy) {
+					a.clearExternalSource()
+				}
+			}
+			if probeStatus != "" {
+				col := pal.TextMuted
+				if probeOK {
+					col = pal.StatusOK
+				} else if !probeBusy {
+					col = pal.StatusWarn
+				}
+				ui.Text(c, probeStatus).Grow(1).FontSize(11.5).TextColor(col).SingleLine().Tooltip(probeStatus)
+			}
+		})
+
+		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
+		ui.Column(c.Key("set-ext-plugins")).FillWidth().Gap(6).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, "本机独立插件 APK").FontSize(12).FontWeight(600).TextColor(pal.TextPrimary)
+				ui.Text(c, "脱离 PC · Bound Service").FontSize(11).TextColor(pal.TextMuted)
+			})
+			ui.Text(c, "安装实现 com.abplayer.action.MEDIA_PROVIDER 契约的独立插件 APK（仅放行声明导出服务的非主包，不会覆盖或修改主应用；安装后可脱离电脑运行）。").
+				FontSize(11.5).TextColor(pal.TextSecondary)
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				if pillButton(c, "ext-plugin-install", pal, iconPlus, "选择并安装插件 APK", false, !questOn || apkBusy || pushBusy || pluginBusy || cfg.Staging()) {
+					a.PickProviderAPKAndInstall()
+				}
+				if pillButton(c, "ext-plugin-refresh", pal, iconRefresh, "刷新已装插件", false, !questOn || providersBusy || pluginBusy || cfg.Staging()) {
+					a.RefreshInstalledProviders()
+				}
+				if pluginStatus != "" {
+					pCol := pal.TextMuted
+					if pluginOK {
+						pCol = pal.StatusOK
+					} else if !pluginBusy {
+						pCol = pal.StatusWarn
+					}
+					ui.Text(c, pluginStatus).Grow(1).FontSize(11.5).TextColor(pCol).SingleLine().Tooltip(pluginStatus)
+				}
+			})
+			switch {
+			case !questOn:
+				ui.Text(c, "请先通过 USB 数据线连接头显以管理插件 APK 或进行跨屏登录（登录一次后可拔线长期使用）。").FontSize(11.5).TextColor(pal.TextMuted)
+			case providersBusy && len(providers) == 0:
+				ui.Text(c, "正在读取头显已安装插件…").FontSize(11.5).TextColor(pal.TextMuted)
+			case providersErr != "":
+				ui.Text(c, providersErr).FontSize(11.5).TextColor(pal.StatusWarn)
+			case len(providers) == 0:
+				ui.Text(c, "头显尚未安装第三方媒体源插件 APK").FontSize(11.5).TextColor(pal.TextMuted)
+			default:
+				for i, p := range providers {
+					prov := p
+					ui.Row(c.Key(fmt.Sprintf("ext-prov-%d-%s", i, prov.Package))).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, prov.Label).FontSize(12).FontWeight(500).TextColor(pal.TextPrimary).SingleLine()
+						meta := prov.Package + " · " + prov.Dialect
+						if prov.VersionCode > 0 {
+							meta = fmt.Sprintf("%s · v%s (%d) · %s", prov.Package, prov.VersionName, prov.VersionCode, prov.Dialect)
+						}
+						ui.Text(c, meta).Grow(1).FontSize(11).TextColor(pal.TextMuted).SingleLine().Tooltip(prov.ServiceName)
+						if prov.AuthActivity != "" {
+							if pillButton(c, fmt.Sprintf("ext-prov-auth-%s", prov.Package), pal, iconExternal, "打开登录", false, apkBusy || pushBusy || pluginBusy || cfg.Staging()) {
+								a.OpenProviderAuth(prov.Package, prov.Label)
+							}
+						}
+						if pillButton(c, fmt.Sprintf("ext-prov-rm-%s", prov.Package), pal, iconTrash, "卸载", false, apkBusy || pushBusy || pluginBusy || cfg.Staging()) {
+							a.UninstallProvider(prov.Package, prov.Label)
+						}
+					})
+				}
+			}
+		})
 	})
 }

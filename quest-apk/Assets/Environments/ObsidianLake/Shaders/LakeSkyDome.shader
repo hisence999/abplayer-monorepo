@@ -32,20 +32,22 @@ Shader "Obsidian Lake/Night Sky"
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float3 d = normalize(i.view);
                 float pixel = length(fwidth(d));
-                float dyWidth = fwidth(d.y);
-                // Slight blur hides the slab steps of the 512x128 aurora; ridges stay analytic below.
-                half3 sky = tex2Dlod(_LakeSkyTex, float4(LakeSkyUV(d), 0, 0.25)).rgb;
-                if (d.y > 0.0)
+                // Reuse the latitude and azimuth from the sky lookup for the ridge.
+                float az = atan2(d.x, d.z);
+                float el = asin(clamp(d.y, -1, 1));
+                float aa = max(fwidth(d.y), 1e-4);
+                float2 uv = float2(az * 0.15915494 + 0.5, sqrt(max(0.0, el) * 0.63661977));
+                half3 sky = tex2Dlod(_LakeSkyTex, float4(uv, 0, 0.25)).rgb;
+                UNITY_BRANCH if (d.y > 0.0)
                     sky += LakeStars(mul((float3x3)_LakeCelestial, d), pixel, _LakeTime) * smoothstep(0.0, 0.12, d.y);
                 half mountain = 0;
-                if (d.y < 0.12)
+                // LakeRidge is bounded by the sum of its amplitudes plus its offset.
+                UNITY_BRANCH if (el < 0.093 + aa)
                 {
-                    float el = asin(clamp(d.y, -1, 1));
-                    float aa = max(dyWidth, 1e-4);
-                    float ridge = LakeRidge(atan2(d.x, d.z));
+                    float ridge = LakeRidge(az);
                     mountain = 1 - smoothstep(ridge - aa, ridge + aa, el);
                 }
-                return half4(lerp(sky, LakeMountainColor(), mountain), 1);
+                return half4(lerp(sky, LakeMountainColor(), mountain) * ABPHouseLight(.13h), 1);
             }
             ENDCG
         }

@@ -50,17 +50,17 @@ namespace ABPlayer
             if (!fogSettings) return;
             float envBright = Mathf.Clamp01(frame.EnvironmentBrightness);
             float relight = frame.ImmersiveRelightBlend;
-            bool filmActive = linkEnabled && frame.FilmLinkEnabled && frame.HasVideo;
+            bool filmActive = linkEnabled && frame.HasLinkedImage;
 
-            float exposure = Mathf.Lerp(0.18f, 1.08f, envBright) * Mathf.Lerp(1f, filmActive ? 0.56f : 0.80f, relight);
+            float exposure = Mathf.Lerp(0.18f, 1.08f, envBright) * Mathf.Lerp(1f, filmActive ? 0.56f : 0.80f, frame.HouseDimming);
             Color linearTint = filmActive ? frame.AmbientColor.linear : Color.black;
-            float tintWeight = filmActive ? Mathf.Lerp(0.22f, 0.78f, relight) : 0f;
+            float tintWeight = filmActive && frame.HasVideo ? Mathf.Lerp(0.22f, 0.78f, relight) : 0f;
             fogSettings.SetRuntimeAtmosphere(exposure, linearTint, tintWeight);
             float screenLightStrength = filmActive
                 ? Mathf.Lerp(0.45f, 1.45f, relight) * Mathf.Lerp(0.65f, 1.25f, 1f - envBright)
                 : 0f;
             fogSettings.SetScreenLight(frame.ScreenCenter, frame.ScreenRightHalf, frame.ScreenUpHalf,
-                screenLightStrength, Relighted.GetFilteredSmooth32Texture());
+                screenLightStrength, frame.HasVideo ? Relighted.GetFilteredSmooth32Texture() : null);
         }
 
         public override void OnEnvironmentExit()

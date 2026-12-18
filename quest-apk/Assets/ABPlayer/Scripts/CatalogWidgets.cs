@@ -79,6 +79,20 @@ namespace ABPlayer
             Box(body, 0, size * .28f, size, size * .62f);
             RoundedSurface(body, color, size * .095f, false);
         }
+        public static void PluginGlyph(Transform parent, float size, Color color)
+        {
+            // Minimal geometric 4-node grid representing an external media-source provider.
+            float tile = size * .38f;
+            float gap = size * .16f;
+            float r = size * .09f;
+            for (int row = 0; row < 2; row++)
+            for (int col = 0; col < 2; col++)
+            {
+                var cell = Rect(parent, $"Node{row}{col}");
+                Box(cell, size * .04f + col * (tile + gap), size * .04f + row * (tile + gap), tile, tile);
+                RoundedSurface(cell, row == 0 && col == 1 ? new Color(color.r, color.g, color.b, color.a * .62f) : color, r, false);
+            }
+        }
         public static TMP_Text Heading(RectTransform parent,string text,float width,CatalogAppearance style)
         {
             var label=PanelText(parent,"Title",text,style.headingSize,style.ink,true);

@@ -61,22 +61,18 @@ Shader "Unlit/SpatialVideo"
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float eye = ABPlayerResolveEye(unity_StereoEyeIndex);
                 float2 sampleUV;
-                float cornerAlpha = 1.0;
-                if (_OnDevice3D > 0.5 && _StereoLayout < 0.5)
-                {
+                bool device3D = _OnDevice3D > 0.5 && _StereoLayout < 0.5;
+                if (device3D)
                     sampleUV = ABPlayerOnDevice3DWarpUV(i.uv, eye);
-                    if (_FixedVenue < 0.5) cornerAlpha = ABPlayerFlatMeshCornerAlpha(i.uv);
-                }
                 else
-                {
                     sampleUV = ABPlayerVideoEyeUV(i.uv, eye, _StereoLayout);
-                    if (_PhotoFeather > 0.5 && _FixedVenue < 0.5) cornerAlpha = ABPlayerFlatMeshCornerAlpha(i.uv);
-                }
                 fixed4 c = tex2D(_MainTex, sampleUV);
                 if (_SourceIsGamma > 0.5)
                     c.rgb = GammaToLinearSpace(c.rgb);
                 c.rgb = saturate(c.rgb * _VideoToneGain.rgb + _VideoToneOffset.rgb);
-                c.a *= _ResolutionPaywallAlpha * cornerAlpha;
+                float coverage = _FixedVenue > 0.5 ? ABPlayerFixedScreenCoverage(i.uv) :
+                    (device3D || _PhotoFeather > 0.5 ? ABPlayerFlatMeshCornerAlpha(i.uv) : 1.0);
+                c.a *= _ResolutionPaywallAlpha * coverage;
                 if (_PremultiplyAlpha > 0.5)
                     c.rgb *= c.a;
                 return c;

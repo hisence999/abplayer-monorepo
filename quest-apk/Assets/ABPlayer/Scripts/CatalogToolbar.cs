@@ -140,6 +140,12 @@ namespace ABPlayer
                 BuildFolderToolbar(y, height, debugReserve);
                 return;
             }
+            if (InExternalSource)
+            {
+                search = null;
+                BuildExternalToolbar(y, height, debugReserve);
+                return;
+            }
             if (InUploaderSpace)
             {
                 search = null;

@@ -86,7 +86,7 @@ func (a *App) renderWelcomeScreen(c *ui.Context, pal Palette, v onboardView) {
 				Transform(ui.Translation(0, titleLift)).
 				Children(func() {
 					ui.Text(c, "欢迎使用 ABPlayer").FontSize(23).FontWeight(700).TextColor(pal.TextPrimary)
-					ui.Text(c, "把电脑上的视频、图片与 B 站，带进 Quest 沉浸空间影院").
+					ui.Text(c, "把电脑上的视频、图片与 B 站，带进头显里的沉浸影院").
 						FontSize(13).TextColor(pal.TextSecondary).TextAlign(ui.Center)
 				})
 
@@ -254,7 +254,7 @@ func (a *App) renderWelcomeHeroStage(c *ui.Context, pal Palette, height float32,
 				}{
 					{"PC 共享与算力", 500},
 					{"2D → 3D 立体深度", 600},
-					{"Quest 空间影院", 500},
+					{"头显空间影院", 500},
 				}
 				for i, lb := range labels {
 					w := lb.weight

@@ -19,6 +19,7 @@ Shader "ABPlayer/Lecture"
             #pragma fragment frag
             #pragma multi_compile_instancing
             #include "UnityCG.cginc"
+            #include "../EnvironmentFilmLight.cginc"
             sampler2D _MainTex, _Boards, _SunDepth;
             float4 _SunDepth_TexelSize, _Window;
             half4 _VenueLighting;
@@ -38,6 +39,8 @@ Shader "ABPlayer/Lecture"
                 half4 base:TEXCOORD2;
                 half4 light:TEXCOORD3;
                 half3 reflection:TEXCOORD4;
+                float3 world:TEXCOORD5;
+                half4 finish:TEXCOORD6;
                 UNITY_VERTEX_OUTPUT_STEREO
             };
             Output vert(Input v)
@@ -48,6 +51,8 @@ Shader "ABPlayer/Lecture"
                 o.pos=UnityObjectToClipPos(v.p);
                 o.uv=v.uv.xyz;
                 o.base=half4(v.color.rgb*v.color.rgb*4,v.color.a);
+                o.world=mul(unity_ObjectToWorld,v.p).xyz;
+                o.finish=half4(UnityObjectToWorldNormal(v.normal),v.uv.w);
                 float3 p=v.p.xyz;
                 float x=p.x+_Window.z;
                 o.sun=float3(.5+(p.z-x*_Window.x)/_Window.w,2*(p.y+x*_Window.y)/_Window.w,(x+.25)/_Window.w);
@@ -82,17 +87,21 @@ Shader "ABPlayer/Lecture"
             }
             half4 frag(Output i):SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 if(i.uv.z<-.5) return half4(0,0,0,1);
                 half3 albedo=i.base.rgb;
                 if(i.uv.z>1.5) albedo*=tex2D(_Boards,i.uv.xy).rgb;
                 else if(i.uv.z>.5) albedo*=tex2D(_MainTex,i.uv.xy).rgb;
-                if(i.base.a<.5h) return half4(albedo*_VenueLighting.a,1);
+                if(i.base.a<.5h) return half4(albedo*_VenueLighting.a*ABPHouseLight(.003h),1);
                 half sun=0;
                 UNITY_BRANCH if(i.light.w>.025h && i.sun.y<.63 && abs(i.sun.x-.5)<.439)
                     sun=i.light.w*daylight(i.sun,i.light.w);
-                half3 light=i.light.rgb+half3(3.42,2.34,1.18)*sun;
-                half3 color=(albedo*light+i.reflection)*_VenueLighting.a;
-                return half4(color+_VenueLighting.rgb*(albedo*.18h+.006h),1);
+                // Shut out the direct sun and the view through the windows.
+                // Keep a little diffuse fill without a bright daytime floor patch.
+                half3 light=i.light.rgb*ABPHouseLight(.023h)+half3(3.42,2.34,1.18)*sun*ABPHouseLight(.001h);
+                half3 color=(albedo*light+i.reflection*ABPHouseLight(.014h))*_VenueLighting.a;
+                half3 film=ABPVenueLight(i.world,i.finish.xyz,i.finish.w,_VenueLighting.rgb);
+                return half4(color+film*(albedo*.18h+.006h)*(1+.47h*_ABPFilmImmersion),1);
             }
             ENDCG
         }

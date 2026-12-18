@@ -222,7 +222,7 @@ func (a *App) renderCachePage(c *ui.Context, pal Palette) {
 			}
 			count, row := queue.rows(filter)
 			if count == 0 {
-				a.renderEmptyState(c, pal, iconCache, "暂无缓存队列", "在「3D 转换」页提交视频或在 Quest 端发起 3D 转换后，将在此显示转换进度与缓存")
+				a.renderEmptyState(c, pal, iconCache, "暂无缓存队列", "在「3D 转换」页提交视频或在头显发起 3D 转换后，将在此显示转换进度与缓存")
 				return
 			}
 			ui.List(c.Key("cache-scroll"), &a.queueLists[filter], count).

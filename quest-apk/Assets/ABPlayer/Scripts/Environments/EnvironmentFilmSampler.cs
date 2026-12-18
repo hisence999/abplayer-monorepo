@@ -20,6 +20,9 @@ namespace ABPlayer
         Material copyMaterial;
         RenderTexture mirror;
         Texture lastSource;
+        uint lastPhotoUpdate;
+        (string track, int buffer, uint updates) lastFrame;
+        Vector4 lastGain, lastOffset;
         string lastSessionId;
         int lastStereoLayout = -1;
         float nextSampleAt;
@@ -29,16 +32,33 @@ namespace ABPlayer
         public int Width => mirror ? mirror.width : 0;
         public float AverageLod => mirror ? Mathf.Floor(Mathf.Log(Mathf.Max(mirror.width, mirror.height), 2f)) : 0f;
 
-        public bool Sample(MyVulkanSurfacePlugin player, Vector2Int requestedSize)
+        internal static Texture FilmSource(MyVulkanSurfacePlugin player, out int layout)
         {
-            if (!player || !player.HasFrame || !player.VideoTexture ||
-                Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying())
+            // Mesh depth is paired with one mono frame from the RGB ring.
+            // Do not light the room with a newer decoder image or unpack twice.
+            if (player.OnDevice3DMeshActive && !player.FlatOverlayVisible && player.OnDeviceDepth)
+            {
+                var rgb = player.OnDeviceDepth.ActiveSyncedRgbTexture;
+                if (rgb && rgb.IsCreated())
+                {
+                    layout = 0;
+                    return rgb;
+                }
+            }
+            layout = player.StereoLayout;
+            return player.VideoTexture;
+        }
+
+        public bool Sample(MyVulkanSurfacePlugin player, Vector2Int requestedSize, Texture2D photo = null)
+        {
+            if (!photo && (!player || !player.HasFrame || !player.VideoTexture ||
+                Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying()))
             {
                 hasValidFrame = false;
                 return false;
             }
 
-            if (!EnsureCopyMaterial())
+            if (!photo && !EnsureCopyMaterial())
             {
                 hasValidFrame = false;
                 return false;
@@ -47,17 +67,44 @@ namespace ABPlayer
             int width = Mathf.Clamp(requestedSize.x > 0 ? requestedSize.x : 256, 32, 512);
             int height = Mathf.Clamp(requestedSize.y > 0 ? requestedSize.y : 144, 32, 512);
             bool recreated = EnsureMirror(width, height);
+            if (!mirror || !mirror.IsCreated())
+            {
+                ReleaseMirror();
+                return false;
+            }
 
-            Texture src = player.VideoTexture;
+            if (photo)
+            {
+                // The original photo is already single-eye and colour managed.
+                // A negative layout also forces a refresh when returning to video.
+                if (!recreated && hasValidFrame && lastStereoLayout == -1 &&
+                    lastSource == photo && lastPhotoUpdate == photo.updateCount) return true;
+                var active = RenderTexture.active;
+                try { Graphics.Blit(photo, mirror); }
+                finally { RenderTexture.active = active; }
+                lastSource = photo;
+                lastPhotoUpdate = photo.updateCount;
+                lastStereoLayout = -1;
+                hasValidFrame = true;
+                return true;
+            }
+
+            Texture src = FilmSource(player, out int layout);
             string session = player.currentTrackedPlaySessionId;
-            int layout = player.StereoLayout;
             bool playing = player.IsPlaying != null && player.IsPlaying.Value;
             float now = Time.unscaledTime;
 
-            bool sourceChanged = recreated || !hasValidFrame || src != lastSource ||
-                !string.Equals(session, lastSessionId) || layout != lastStereoLayout;
-            if (!sourceChanged && (!playing || now < nextSampleAt))
-                return hasValidFrame;
+            var stamp = (player.CurrentTrackId, player.NativeBuffersThisSelection, src.updateCount);
+            bool reset = recreated || !hasValidFrame || !string.Equals(session, lastSessionId) ||
+                player.CurrentTrackId != lastFrame.track || layout != lastStereoLayout ||
+                player.ToneGain != lastGain || player.ToneOffset != lastOffset;
+            if (!reset)
+            {
+                // A rotating depth ring should still respect the Quest copy budget.
+                // Paused seeks, in-place frame updates and tone edits must repaint.
+                if (playing && now < nextSampleAt) return true;
+                if (src == lastSource && stamp == lastFrame && (!playing || player.NativeBuffersThisSelection > 0)) return true;
+            }
 
             copyMaterial.SetFloat(StereoLayoutId, layout);
             copyMaterial.SetFloat(SourceIsGammaId, Application.platform == RuntimePlatform.Android ? 1f : 0f);
@@ -74,6 +121,9 @@ namespace ABPlayer
                 RenderTexture.active = prevActive;
             }
 
+            lastFrame = stamp;
+            lastGain = player.ToneGain;
+            lastOffset = player.ToneOffset;
             lastSource = src;
             lastSessionId = session;
             lastStereoLayout = layout;
@@ -93,7 +143,7 @@ namespace ABPlayer
 
         bool EnsureMirror(int width, int height)
         {
-            if (mirror && mirror.width == width && mirror.height == height)
+            if (mirror && mirror.IsCreated() && mirror.width == width && mirror.height == height)
                 return false;
             ReleaseMirror();
             mirror = new RenderTexture(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)

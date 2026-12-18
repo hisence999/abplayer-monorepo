@@ -199,10 +199,51 @@ namespace ABPlayer
             Set(target, ph ? ph : Texture2D.grayTexture);
         }
 
+        int pacedGeneration = -1, lastTextureFrame = -1;
+        static bool Scrolling
+        {
+            get
+            {
+                var home = CatalogHomeView.Instance;
+                return home && home.Grid && home.Grid.PaceCovers;
+            }
+        }
+
+        // Recycled cards can request a row of images in a single layout pass.
+        // Leave that pass first and recheck demand before starting each request.
+        IEnumerator PumpScrolling(int version)
+        {
+            try
+            {
+                while (queue.Count > 0 && activeLoads < MaxConcurrentLoads)
+                {
+                    yield return null;
+                    if (generation != version || !network || !network.isActiveAndEnabled) yield break;
+                    StartQueued(Scrolling ? 1 : MaxConcurrentLoads);
+                }
+            }
+            finally
+            {
+                if (pacedGeneration == version) pacedGeneration = -1;
+            }
+        }
+
         void PumpQueue()
         {
-            if (!network || !network.isActiveAndEnabled) return;
-            while (activeLoads < MaxConcurrentLoads && queue.Count > 0)
+            if (!network || !network.isActiveAndEnabled || queue.Count == 0 ||
+                activeLoads >= MaxConcurrentLoads || pacedGeneration == generation) return;
+            if (Scrolling)
+            {
+                pacedGeneration = generation;
+                network.StartCoroutine(PumpScrolling(generation));
+                return;
+            }
+            StartQueued(MaxConcurrentLoads);
+        }
+
+        void StartQueued(int budget)
+        {
+            while (budget > 0 && activeLoads < MaxConcurrentLoads && queue.Count > 0)
             {
                 var item = queue.Dequeue();
                 string nextUrl = item.CacheUrl;
@@ -214,6 +255,7 @@ namespace ABPlayer
                     continue;
                 }
                 activeLoads++;
+                budget--;
                 network.StartCoroutine(Load(nextUrl, item.RawUrl, generation, trimEpoch));
             }
         }
@@ -240,6 +282,13 @@ namespace ABPlayer
                 {
                     request.redirectLimit = 0;
                     request.SetRequestHeader("X-Access-Token", token);
+                }
+                else if (network.ExternalSources.TryGetImageRequestAuth(url, out string extHdr, out string extVal, out bool isExt) || isExt)
+                {
+                    request.redirectLimit = 0;
+                    request.SetRequestHeader("Accept", "image/jpeg, image/png");
+                    if (extHdr.Length > 0 && extVal.Length > 0)
+                        request.SetRequestHeader(extHdr, extVal);
                 }
                 else if (IsBilibiliImageHost(url))
                 {
@@ -289,6 +338,14 @@ namespace ABPlayer
                         responseCode = request.responseCode;
                         if (version == generation && request.result == UnityWebRequest.Result.Success)
                         {
+                            // Downloads may finish together, including requests
+                            // that started before scrolling. Keep at most one
+                            // texture handoff per moving frame.
+                            while (version == generation && lastTextureFrame == Time.frameCount && Scrolling)
+                                yield return null;
+                            if (version != generation) break;
+                            if (!HasDemand(url)) { canceledRetry = true; break; }
+                            lastTextureFrame = Time.frameCount;
                             image = DownloadHandlerTexture.GetContent(request);
                             ok = image != null;
                         }

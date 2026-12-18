@@ -986,6 +986,31 @@ func DiscoverLocalAPK(abPlayerDir, explicitPath string) *LocalAPK {
 	return discoverLocalAPKIn(exeDir, abPlayerDir, explicitPath)
 }
 
+// PICO builds share the Quest app ID. Never offer the Quest release or
+// a remembered Quest path as a Space Pro install candidate.
+func DiscoverPicoAPK() *LocalAPK {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	return discoverPicoAPKIn(filepath.Dir(exe))
+}
+
+func discoverPicoAPKIn(dir string) *LocalAPK {
+	return localAPK(filepath.Join(dir, "ABPlayer-PICO.apk"), true)
+}
+
+func localAPK(path string, adjacent bool) *LocalAPK {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	return &LocalAPK{
+		Path: path, Name: filepath.Base(path), Size: info.Size(),
+		ModTime: info.ModTime(), Adjacent: adjacent,
+	}
+}
+
 func discoverLocalAPKIn(exeDir, abPlayerDir, explicitPath string) *LocalAPK {
 	type candidate struct {
 		path     string
@@ -998,7 +1023,7 @@ func discoverLocalAPKIn(exeDir, abPlayerDir, explicitPath string) *LocalAPK {
 			candidate{filepath.Join(dir, "ABPlayer.apk"), true},
 		)
 	}
-	if p := strings.TrimSpace(explicitPath); p != "" {
+	if p := strings.TrimSpace(explicitPath); p != "" && !strings.EqualFold(filepath.Base(p), "ABPlayer-PICO.apk") {
 		adj := exeDir != "" && strings.EqualFold(filepath.Clean(filepath.Dir(p)), filepath.Clean(exeDir))
 		candidates = append(candidates, candidate{p, adj})
 	}
@@ -1009,15 +1034,8 @@ func discoverLocalAPKIn(exeDir, abPlayerDir, explicitPath string) *LocalAPK {
 		)
 	}
 	for _, cand := range candidates {
-		info, err := os.Stat(cand.path)
-		if err == nil && !info.IsDir() {
-			return &LocalAPK{
-				Path:     cand.path,
-				Name:     filepath.Base(cand.path),
-				Size:     info.Size(),
-				ModTime:  info.ModTime(),
-				Adjacent: cand.adjacent,
-			}
+		if found := localAPK(cand.path, cand.adjacent); found != nil {
+			return found
 		}
 	}
 	return nil

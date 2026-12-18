@@ -88,6 +88,7 @@ namespace ABPlayer
             inFeed && plugin && plugin.PlaybackError != null && OrdinaryFlat && stereoFromConvertedTrack &&
             HasOriginal2DSource;
         bool CanRetryOriginal() => inFeed && plugin && plugin.PlaybackError != null && !resolving &&
+            plugin.ActiveDescriptor?.BilibiliTrialRevision == null &&
             !retriedOriginal && !stereoFromConvertedTrack && lastValidMs > 0 && CurrentPlayingFeed.seekable &&
             HasOriginal2DSource && !IsExpiredOnlineHttpError();
         bool IsExpiredOnlineHttpError()
@@ -100,12 +101,38 @@ namespace ABPlayer
         }
         bool CanAutoReResolveExpiredOnline() =>
             inFeed && plugin && plugin.PlaybackError != null && !resolving &&
+            plugin.ActiveDescriptor?.BilibiliTrialRevision == null &&
             CurrentPlayingFeed?.catalogMedia?.Source == "bilibili" &&
             !CurrentPlayingFeed.isExternalLaunch && PlaybackSourceResolverRegistry.Current != null &&
             autoReResolveCount < 1 && IsExpiredOnlineHttpError();
         public bool HasTerminalPlaybackError =>
-            inFeed && plugin && !string.IsNullOrEmpty(plugin.PlaybackError) && !CanAutoFallbackTo2D() &&
+            // A previous HTTP error stays on the decoder while the replacement URL is resolving.
+            inFeed && !resolving && plugin && !string.IsNullOrEmpty(plugin.PlaybackError) && !CanAutoFallbackTo2D() &&
             !CanAutoReResolveExpiredOnline() && !CanRetryOriginal();
+
+        internal bool CanOfferBilibiliCompatibility
+        {
+            get
+            {
+                if (!HasTerminalPlaybackError || stereoFromConvertedTrack ||
+                    CurrentPlayingFeed?.catalogMedia?.Source != "bilibili" || CurrentPlayingFeed.isExternalLaunch ||
+                    CurrentPlayingFeed.avmMovieId > 0 || originalDescriptor?.IsBilibiliDash != true ||
+                    !ReferenceEquals(originalDescriptor, plugin.ActiveDescriptor)) return false;
+                string reason = plugin.LastPlaybackErrorCode;
+                return (reason == "HTTP_403" || reason == "HTTP_567" ||
+                        reason.StartsWith("HTTP_403:", StringComparison.Ordinal) ||
+                        reason.StartsWith("HTTP_567:", StringComparison.Ordinal)) &&
+                    !BilibiliPlaybackSettings.OverseasCompatibility;
+            }
+        }
+
+        internal void RetryBilibiliCompatibility()
+        {
+            if (!CanOfferBilibiliCompatibility) return;
+            resumeSeconds = requestedResume = RecoveryMs / 1000d;
+            playIntent = true;
+            OpenDescriptorDecoder(originalDescriptor.ForBilibiliTrial());
+        }
         static string FormatPartLabel(int index) => $"Part {index + 1}";
         static bool HasPartPagePrefix(string raw, int page)
         {
@@ -351,6 +378,17 @@ namespace ABPlayer
                 PcFailed(PlaybackEvent.TrackFailed);
             }
             if (!inFeed || suspended != Suspension.None || !plugin.HasFrame) return;
+            if (plugin.ActiveDescriptor?.BilibiliTrialRevision is int revision &&
+                !resolving && !plugin.resumeTransitionActive && plugin.PlaybackError == null)
+            {
+                plugin.ActiveDescriptor.BilibiliTrialRevision = null;
+                // A later manual settings change takes precedence over a pending retry.
+                if (revision == BilibiliPlaybackSettings.Revision)
+                {
+                    BilibiliPlaybackSettings.OverseasCompatibility = true;
+                    topBar?.ShowFeedback("已开启 B站海外兼容模式，可在设置中关闭", 3f);
+                }
+            }
             if (!plugin.resumeTransitionActive && !autoPanoEvaluated)
             {
                 bool transitionOwnsPano = CatalogHomeView.Instance?.Presentation?.DrivesVideo == true;
@@ -813,10 +851,10 @@ namespace ABPlayer
             @"(?:(?<![a-z0-9])vr[\s_-]*180(?![a-z0-9])|(?<![a-z0-9])180(?:[\s_-]*(?:vr|3d|sbs|lr|rl|tb|ou|3dh|3dv|mono|2d|over[\s_-]?under|top[\s_-]?bottom|side[\s_-]?by[\s_-]?side)(?![a-z0-9])|x180(?![a-z0-9])|\s*(?:(?:°|度)\s*(?:全景|vr|3d|sbs|lr|rl|tb|ou)|全景))|(?<![a-z0-9])(?:sbs|lr|rl|tb|ou|3dh|3dv|mono|half[\s_-]*equirect|equirect(?:angular)?|mkx)[\s_-]*180(?![a-z0-9])|(?<![a-z0-9])(?:mkx200|fisheye190|halfequirect)(?![a-z0-9]))",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
         static readonly Regex OverUnderName = new(
-            @"(?:^|[^a-z0-9])(?:ou|tb|3dv|over[\s_-]?under|top[\s_-]?bottom|half[\s_-]?ou|full[\s_-]?ou|half[\s_-]?tb|full[\s_-]?tb)(?=$|[^a-z0-9])|上下",
+            @"(?:^|[^a-z0-9])(?:ou|tb|3dv|over[\s_-]?under|top[\s_-]?bottom)(?=$|[^a-z0-9])",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
         static readonly Regex SideBySideName = new(
-            @"(?:^|[^a-z0-9])(?:sbs|lr|rl|3dh|side[\s_-]?by[\s_-]?side|half[\s_-]?sbs|full[\s_-]?sbs|hsbs|fsbs)(?=$|[^a-z0-9])|左右",
+            @"(?:^|[^a-z0-9])(?:sbs|lr|rl|3dh|side[\s_-]?by[\s_-]?side)(?=$|[^a-z0-9])",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
         static readonly Regex MonoName = new(
             @"(?:^|[^a-z0-9])(?:mono|2d)(?=$|[^a-z0-9])",
@@ -830,8 +868,8 @@ namespace ABPlayer
 
             bool match180 = !string.IsNullOrEmpty(formatName) && Vr180Name.IsMatch(formatName);
             bool match360 = !string.IsNullOrEmpty(formatName) && Vr360Name.IsMatch(formatName);
-            bool matchTb = !string.IsNullOrEmpty(formatName) && OverUnderName.IsMatch(formatName);
-            bool matchSbs = !string.IsNullOrEmpty(formatName) && SideBySideName.IsMatch(formatName);
+            bool matchTb = !string.IsNullOrEmpty(formatName) && (OverUnderName.IsMatch(formatName) || StereoAspect.HasLayoutTag(2, formatName));
+            bool matchSbs = !string.IsNullOrEmpty(formatName) && (SideBySideName.IsMatch(formatName) || StereoAspect.HasLayoutTag(1, formatName));
             bool matchMono = !string.IsNullOrEmpty(formatName) && MonoName.IsMatch(formatName);
             bool explicitFlat2DPart = matchMono && !match180 && !match360 && !matchTb && !matchSbs;
 
@@ -1550,8 +1588,7 @@ namespace ABPlayer
             SyncPartLabelsAndNotify();
             ResetRandomStreamState();
             ClearAdjacentPreload();
-            activePlaylist.Clear();
-            activePlaylistIndex = -1;
+            ClearActivePlaylist();
             CurrentPlayingIndex = -1;
             playIntent = false;
             PlayerApp.GetAppModel()?.SetCurrentFeed(null);

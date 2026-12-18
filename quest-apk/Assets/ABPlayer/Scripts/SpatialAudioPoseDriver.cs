@@ -87,6 +87,12 @@ namespace ABPlayer
 
         void ComputeDirections(out Vector3 centre, out Vector3 left, out Vector3 right)
         {
+            var venue = FixedVenueAdapter.Current;
+            if (venue && venue.Screening && FixedVenueAdapter.IsSeated)
+            {
+                ScreeningRoom.Directions(venue.transform,head,out centre,out left,out right);
+                return;
+            }
             Transform anchor = ResolveAnchor();
             if (!anchor)
             {

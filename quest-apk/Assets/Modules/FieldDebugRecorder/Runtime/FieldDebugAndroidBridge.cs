@@ -27,6 +27,7 @@ namespace ABPlayer.FieldDebug
             return player.GetStatic<AndroidJavaObject>("currentActivity");
         }
 
+
         public static bool Start(string outputPath, int maxWidth = 640, int maxHeight = 360, int fps = 30, int bitrate = 1_500_000)
         {
             try
@@ -74,10 +75,11 @@ namespace ABPlayer.FieldDebug
 
         public static bool StartTelemetry(string sessionDir)
         {
-            try { return RecorderClass.CallStatic<bool>("startTelemetry", sessionDir); }
+            const string method = "startTelemetry";
+            try { return RecorderClass.CallStatic<bool>(method, sessionDir); }
             catch (Exception ex)
             {
-                Debug.LogWarning("[FieldDebug] Native VrApi telemetry start failed: " + ex.Message);
+                Debug.LogWarning("[FieldDebug] Native telemetry start failed: " + ex.Message);
                 return false;
             }
         }
@@ -110,6 +112,17 @@ namespace ABPlayer.FieldDebug
         {
             try { return RecorderClass.CallStatic<string>("getTelemetrySummaryJson") ?? ""; }
             catch { return ""; }
+        }
+
+        public static long GetVideoElapsedMs()
+        {
+            try
+            {
+                long start = RecorderClass.CallStatic<long>("getStartedAtMs");
+                using var clock = new AndroidJavaClass("android.os.SystemClock");
+                return start > 0 ? clock.CallStatic<long>("elapsedRealtime") - start : -1;
+            }
+            catch { return -1; }
         }
 #else
         static NativeRecState editorState = NativeRecState.Idle;
@@ -150,6 +163,7 @@ namespace ABPlayer.FieldDebug
         public static int GetVrApiCount() => 0;
         public static int GetNativeLogCount() => 0;
         public static string GetTelemetrySummaryJson() => "{\"status\":\"editor_unavailable\",\"vrapiSamples\":0,\"nativeLines\":0}";
+        public static long GetVideoElapsedMs() => -1;
 #endif
     }
 }

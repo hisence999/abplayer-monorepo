@@ -107,8 +107,7 @@ namespace ABPlayer
         {
             if (TryReadUpdate(payload, out string reason) && PlaybackError == null)
             {
-                LastPlaybackErrorCode = reason ?? "";
-                Fail("视频读取或解码失败，点播放重试");
+                FailWithReason("视频读取或解码失败，点播放重试", reason);
             }
         }
 
@@ -224,7 +223,7 @@ namespace ABPlayer
             SetNativeEyeFlatten(0f);
             SetPanoDisparity(0f);
             CurrentTrackId = "";
-            lastNativeAspect = 16f / 9f;
+            lastNativeAspect = 0f;
             flatFrameReady = false;
             unityRgbFrameReady = false;
             lastNativeFrameSeq = 0;
@@ -471,9 +470,9 @@ namespace ABPlayer
             ActiveDescriptor = secondaryDescriptor;
             ClearNativeSubtitleCues();
             ClearSecondary(syncFeather: layout == 0);
-            lastNativeAspect = aspect;
             SetStereoLayout(layout);
-            AspectRatio.Value = vr180Preview ? 14f / 9f : aspect;
+            lastNativeAspect = aspect;
+            RefreshDisplayAspect();
             NativeReportedDurationMs = 0L;
             ShowTime(position, currentTrackedDurationMs);
             TrackSwitchCommitted?.Invoke(currentTrackedContentId, currentTrackedPlaySessionId, CurrentTrackId);
@@ -727,8 +726,11 @@ namespace ABPlayer
             retiringDesktop?.Dispose(); retiringDesktop = null;
         }
 
-        public void Fail(string message)
+        public void Fail(string message) => FailWithReason(message, "");
+
+        void FailWithReason(string message, string reason)
         {
+            LastPlaybackErrorCode = reason ?? "";
             ForceAbortOnDevice3D();
             ClearSecondary();
             HasFrame = false;
@@ -760,7 +762,7 @@ namespace ABPlayer
                 if (!IsAndroidPlayer && texture.height > 0)
                 {
                     lastNativeAspect = (float)texture.width / texture.height * (StereoLayout == 1 ? .5f : StereoLayout == 2 ? 2f : 1f);
-                    AspectRatio.Value = vr180Preview ? 14f / 9f : lastNativeAspect;
+                    RefreshDisplayAspect();
                 }
                 BindVideoTextureToMaterials(texture);
                 ExternalTextureCreatedEvent?.Invoke(texture);

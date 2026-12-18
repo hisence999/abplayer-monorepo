@@ -29,10 +29,12 @@ Shader "Crystal Grotto/Coral"
             struct Raster
             {
                 float4 pos : SV_POSITION;
-                float3 world : TEXCOORD0;
+                float3 view : TEXCOORD0;
                 float3 normal : TEXCOORD1;
                 half4 tint : TEXCOORD2;
                 half2 uv : TEXCOORD3;
+                half4 fog : TEXCOORD4;
+                half3 stem : TEXCOORD5;
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
@@ -48,26 +50,24 @@ Shader "Crystal Grotto/Coral"
                 float t = _GrottoTime * _SwaySpeed + v.uv.y * 6.2831853;
                 world.xz += float2(sin(t + world.x * 0.7), cos(t * 0.83 + world.z * 0.6)) * bend;
                 o.pos = mul(UNITY_MATRIX_VP, float4(world, 1));
-                o.world = world;
+                o.view = _WorldSpaceCameraPos - world;
                 o.normal = UnityObjectToWorldNormal(v.normal);
-                o.tint = v.color;
+                half wave = GrottoWave(world);
+                o.tint = half4(GrottoTint(v.color.rgb, world), GrottoGlowLevel(v.color.a, wave));
+                o.fog = GrottoFog(world, wave);
+                o.stem = _Stem.rgb * (GrottoFilmIrradiance(world, o.normal) + 0.02h);
                 o.uv = half2(v.uv.x, v.uv.z);
                 return o;
             }
 
             half4 frag(Raster i) : SV_Target
             {
-                float3 view = i.world - _WorldSpaceCameraPos;
-                float dist = length(view);
-                float3 N = normalize(i.normal);
-                half ndv = saturate(dot(N, -view / dist));
+                half ndv = saturate(dot(normalize(i.normal), normalize(i.view)));
                 half h = i.uv.x;
-                half level = GrottoGlowLevel(i.tint.a, i.world);
-                half3 tint = GrottoTint(i.tint.rgb);
+                half3 tint = i.tint.rgb;
                 half glow = _Glow * h * h + pow(1 - ndv, 3) * 0.3h * (0.2h + h);
-                half3 c = _Stem.rgb * (GrottoFilmIrradiance(i.world, N) + 0.02h)
-                        + (tint * tint * glow + tint * (_Bulb * i.uv.y)) * level;
-                return GrottoOutput(GrottoFog(c, i.world, dist));
+                half3 c = i.stem + (tint * tint * glow + tint * (_Bulb * i.uv.y)) * i.tint.a;
+                return GrottoOutput(c, i.fog);
             }
             ENDCG
         }

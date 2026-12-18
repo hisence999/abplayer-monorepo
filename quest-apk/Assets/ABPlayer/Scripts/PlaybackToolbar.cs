@@ -351,7 +351,7 @@ namespace ABPlayer
             playRect = StockIcon(root, "PlayButton", playAt);
             immersionRect = StockIcon(root, "ImmersiveToggle", immersionAt);
             immersive = immersionRect.GetComponentInChildren<Toggle>(true);
-            immersive.onValueChanged.AddListener(SetImmersive);
+            immersive.onValueChanged.AddListener(Relighted.SetImmersiveHaloMode);
             brightnessRect = StockIcon(root, "BrightnessButton", brightnessAt);
 
             // Reuse ABPlayer's authored LikeButton (42x42 borderless circle hover + crisp heart outline/filled icon).
@@ -746,19 +746,12 @@ namespace ABPlayer
             if (partHover) partHover.SetSelected(AdjustingParts);
         }
 
-        static void SetImmersive(bool value)
-        {
-            var sync = Relighted.GetSyncShaderVariable();
-            if (sync) sync._Immersive = value ? 1 : 0;
-        }
-
         public void BindFeed(Feed value)
         {
             if (!transport) return;
             bool changed = !ReferenceEquals(feed, value);
             feed = value;
-            var sync = Relighted.GetSyncShaderVariable();
-            if (immersive) immersive.SetIsOnWithoutNotify(sync && sync._Immersive > 0.5f);
+            if (immersive) immersive.SetIsOnWithoutNotify(Relighted.GetImmersiveHaloMode());
             if (changed)
             {
                 feedback = "";
@@ -1334,7 +1327,7 @@ namespace ABPlayer
                 player.OnDevice3DStateChanged -= Refresh;
             }
             if (manager) manager.PartsChanged -= RefreshParts;
-            if (immersive) immersive.onValueChanged.RemoveListener(SetImmersive);
+            if (immersive) immersive.onValueChanged.RemoveListener(Relighted.SetImmersiveHaloMode);
             if (view && view.brightnessController) view.brightnessController.OnBrightnessModeChanged -= OnBrightnessModeChanged;
             if (tonePopup) UnityEngine.Object.Destroy(tonePopup);
             if (formatPopup) UnityEngine.Object.Destroy(formatPopup);

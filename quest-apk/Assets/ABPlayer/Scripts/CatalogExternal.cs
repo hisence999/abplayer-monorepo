@@ -1,0 +1,763 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using TMPro;
+using UnityEngine;
+using UnityEngine.UI;
+using static ABPlayer.CatalogWidgets;
+
+namespace ABPlayer
+{
+    public sealed partial class CatalogHomeView
+    {
+        readonly List<ExternalModeInfo> extModes = new();
+        readonly List<ExternalChannelTab> extChannels = new();
+        string extModeId = "";
+        string extChannelId = "";
+        bool extModesLoaded;
+        bool extChannelsLoaded;
+        int extEndpointVersion = -1;
+        bool extPendingAuthRefresh;
+        Coroutine extQrCoroutine;
+        Texture2D extQrTexture;
+        int extDetailRouteIndex;
+        int extDetailPage;
+        int extDetailRequestVersion;
+
+        public bool InExternalSource => Source == ExternalSourceRules.SourceId && !InTasks;
+
+        public bool IsExternalPortraitGrid
+        {
+            get
+            {
+                if (!InExternalSource) return false;
+                var mode = CurrentExternalMode();
+                if (mode != null && (mode.IsVertical || mode.HasCapability("short_drama")))
+                    return true;
+                var ch = CurrentExternalChannel();
+                if (ch != null && string.Equals(ch.Kind, "short_feed", StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (State?.Items != null && State.Items.Count > 0)
+                {
+                    int sample = Mathf.Min(6, State.Items.Count);
+                    int portrait = 0;
+                    for (int i = 0; i < sample; i++)
+                    {
+                        var meta = Network?.ExternalClient?.GetMeta(State.Items[i]);
+                        if (meta != null && ExternalSourceRules.IsPortraitAspect(meta.Aspect, meta.IsVertical))
+                            portrait++;
+                    }
+                    return portrait * 2 >= sample;
+                }
+                return false;
+            }
+        }
+
+        ExternalModeInfo CurrentExternalMode()
+        {
+            for (int i = 0; i < extModes.Count; i++)
+                if (extModes[i].Id == extModeId) return extModes[i];
+            return extModes.Count > 0 ? extModes[0] : null;
+        }
+
+        ExternalChannelTab CurrentExternalChannel()
+        {
+            for (int i = 0; i < extChannels.Count; i++)
+                if (extChannels[i].Id == extChannelId) return extChannels[i];
+            return extChannels.Count > 0 ? extChannels[0] : null;
+        }
+
+        void OnExternalSourcesChanged()
+        {
+            if (!ready) return;
+            var store = Network.ExternalSources;
+            if (extEndpointVersion != store.StateVersion)
+            {
+                extEndpointVersion = store.StateVersion;
+                ResetExternalBrowseState();
+            }
+            if (!store.HasAnyEndpoint && Source == ExternalSourceRules.SourceId)
+            {
+                ClosePopup();
+                Source = "bilibili";
+                EnsureState();
+                rail?.Refresh();
+                if (visible) Show();
+                else rebuildOnReturn = true;
+                return;
+            }
+            rail?.Refresh();
+            if (InExternalSource)
+            {
+                if (visible) Show();
+                else rebuildOnReturn = true;
+            }
+        }
+
+        void ResetExternalBrowseState()
+        {
+            StopExternalQrLogin();
+            extDetailRequestVersion++;
+            extModes.Clear();
+            extChannels.Clear();
+            extModeId = "";
+            extChannelId = "";
+            extModesLoaded = false;
+            extChannelsLoaded = false;
+            Network?.ExternalClient?.ClearCache();
+            if (states.TryGetValue(ExternalSourceRules.SourceId + "/" + ExternalSourceRules.SourceId, out var st))
+            {
+                st.Search = "";
+                st.Invalidate();
+            }
+        }
+
+        void CleanupExternalPopupState()
+        {
+            StopExternalQrLogin();
+            extDetailRequestVersion++;
+        }
+
+        void StopExternalQrLogin()
+        {
+            if (extQrCoroutine != null)
+            {
+                StopCoroutine(extQrCoroutine);
+                extQrCoroutine = null;
+            }
+            if (extQrTexture != null)
+            {
+                Destroy(extQrTexture);
+                extQrTexture = null;
+            }
+        }
+
+        bool CanUseProviderAuth(ExternalSourceEndpoint ep, ExternalModeInfo mode) =>
+            ep != null && mode != null && ep.Kind == ExternalEndpointKind.LocalBoundService &&
+            ExternalSourceRules.SupportsAuthMode(ep.HasAuthUi, ep.AuthModes, mode.CanImport, mode.Id);
+
+        internal void OnExternalAppResumed()
+        {
+            if (!extPendingAuthRefresh) return;
+            extPendingAuthRefresh = false;
+            Network?.ExternalClient?.ClearCache();
+            if (!InExternalSource)
+            {
+                extModesLoaded = false;
+                extChannelsLoaded = false;
+                extChannels.Clear();
+                return;
+            }
+            if (visible) RefreshExternal(forceMetadata: true);
+            else
+            {
+                extModesLoaded = false;
+                extChannelsLoaded = false;
+                extChannels.Clear();
+                State?.Invalidate();
+                rebuildOnReturn = true;
+            }
+        }
+
+        void BuildExternalToolbar(float y, float height, float reserve)
+        {
+            var store = Network.ExternalSources;
+            var ep = store.ActiveEndpoint;
+            float left = Style.inset;
+            float right = Style.panel.x - Style.inset - reserve;
+            float gap = 14f;
+            float row2Y = 105f;
+
+            // Row 1: Endpoint selector / badge + mode tabs + search box.
+            string epLabel = ep != null ? ep.Name : ExternalSourceRules.DefaultDisplayName;
+            if (store.Endpoints.Count > 1) epLabel += " ▾";
+            float epW = Mathf.Clamp(epLabel.Length * Style.labelSize * 0.9f + 36f, 118f, 220f);
+            At(header, epLabel, OpenExternalEndpointMenu, left, y, epW, height, true);
+            left += epW + gap;
+
+            float searchW = Mathf.Min(420f, Style.searchSize.x * 0.78f);
+            float searchX = right - searchW;
+            search = Input(header, State.Search, "搜索当前第三方源", Style, OnSearchSubmitted);
+            Box((RectTransform)search.transform, searchX, Style.toolbarCenterY - Style.searchSize.y * 0.5f, searchW, Style.searchSize.y);
+            if (!string.IsNullOrEmpty(State.Search))
+            {
+                var clearBtn = PillButton(search.transform, "×", () => { State.Search = ""; Reload(); }, Style, false, true, 20f);
+                clearBtn.name = "清除搜索";
+                var cr = (RectTransform)clearBtn.transform;
+                cr.anchorMin = cr.anchorMax = cr.pivot = new Vector2(1f, 0.5f);
+                cr.anchoredPosition = new Vector2(-64f, 0f);
+                cr.sizeDelta = new Vector2(40f, 40f);
+            }
+            Presentation.SetCancelPosition((RectTransform)search.transform);
+
+            float modeRight = searchX - gap;
+            if (extModes.Count > 0)
+            {
+                float moreReserve = 108f + gap;
+                int shown = 0;
+                for (int i = 0; i < extModes.Count; i++)
+                {
+                    var m = extModes[i];
+                    string lbl = m.DisplayName;
+                    float w = Mathf.Clamp(lbl.Length * Style.labelSize + 30f, 82f, 168f);
+                    bool needMore = i < extModes.Count - 1 && left + w + moreReserve > modeRight;
+                    if (needMore || left + w > modeRight) break;
+                    string captured = m.Id;
+                    At(header, lbl, () => SelectExternalMode(captured), left, y, w, height, captured == extModeId);
+                    left += w + gap;
+                    shown++;
+                }
+                if (shown < extModes.Count)
+                {
+                    var opts = extModes.Select(m => (m.Id, m.DisplayName)).ToArray();
+                    bool selectedHidden = extModes.FindIndex(m => m.Id == extModeId) >= shown;
+                    string moreLbl = selectedHidden ? (CurrentExternalMode()?.DisplayName ?? "更多") : "更多";
+                    At(header, moreLbl, () => Choose("选择来源模式", opts, extModeId, id => { ClosePopup(); SelectExternalMode(id); }), left, y, 108f, height, selectedHidden);
+                }
+            }
+            else if (State.Loading)
+            {
+                var loadingTxt = PanelText(header, "ExtLoading", "正在读取模式列表…", Style.labelSize, Style.muted);
+                Box(loadingTxt.rectTransform, left, y, Mathf.Max(120f, modeRight - left), height);
+            }
+
+            // Row 2: Channel tabs (or search indicator) + right-side login / refresh buttons.
+            float r2Right = right;
+            At(header, "刷新", () => RefreshExternal(forceMetadata: true), r2Right - 96f, row2Y, 96f, height);
+            r2Right -= 108f;
+
+            var activeMode = CurrentExternalMode();
+            bool canProviderAuth = CanUseProviderAuth(ep, activeMode);
+            if (activeMode != null && ExternalSourceRules.ShouldShowModeAuth(
+                    activeMode.SignedIn, activeMode.NeedsLogin, activeMode.CanQr,
+                    activeMode.HasCapability("qr_login"), canProviderAuth))
+            {
+                string authLbl = activeMode.SignedIn ? "已登录" : (canProviderAuth ? "登录" : "扫码登录");
+                float authW = activeMode.SignedIn ? 106f : (canProviderAuth ? 96f : 124f);
+                At(header, authLbl, () => OpenExternalAuthPopup(activeMode), r2Right - authW, row2Y, authW, height, activeMode.SignedIn);
+                r2Right -= authW + 12f;
+            }
+
+            float r2Left = Style.inset;
+            if (!string.IsNullOrEmpty(State.Search))
+            {
+                At(header, "← 清除搜索", () => { State.Search = ""; Reload(); }, r2Left, row2Y, 146f, height, true);
+                r2Left += 160f;
+                var qTxt = PanelText(header, "ExtSearchLabel", $"搜索：{State.Search}", Style.labelSize, Style.ink);
+                Box(qTxt.rectTransform, r2Left, row2Y, Mathf.Max(100f, r2Right - r2Left), height);
+                return;
+            }
+
+            if (extChannels.Count > 0)
+            {
+                float moreReserve = 96f + 12f;
+                int shown = 0;
+                for (int i = 0; i < extChannels.Count; i++)
+                {
+                    var ch = extChannels[i];
+                    string lbl = ch.DisplayName;
+                    float w = Mathf.Clamp(lbl.Length * Style.labelSize + 28f, 76f, 160f);
+                    bool needMore = i < extChannels.Count - 1 && r2Left + w + moreReserve > r2Right;
+                    if (needMore || r2Left + w > r2Right) break;
+                    string captured = ch.Id;
+                    At(header, lbl, () => SelectExternalChannel(captured), r2Left, row2Y, w, height, captured == extChannelId);
+                    r2Left += w + 12f;
+                    shown++;
+                }
+                if (shown < extChannels.Count)
+                {
+                    var opts = extChannels.Select(c => (c.Id, c.DisplayName)).ToArray();
+                    At(header, "更多", () => Choose("选择频道", opts, extChannelId, id => { ClosePopup(); SelectExternalChannel(id); }), r2Left, row2Y, 96f, height);
+                }
+            }
+            else if (ep != null)
+            {
+                string kindLbl = ep.Kind == ExternalEndpointKind.LocalBoundService ? "本机插件 APK" : ep.Origin;
+                var sub = PanelText(header, "ExtInfo", $"{kindLbl} · {ep.Dialect}", Style.smallSize, Style.muted);
+                Box(sub.rectTransform, r2Left, row2Y, Mathf.Max(100f, r2Right - r2Left), height);
+            }
+        }
+
+        void SelectExternalMode(string modeId)
+        {
+            if (string.IsNullOrEmpty(modeId) || modeId == extModeId) return;
+            extModeId = modeId;
+            extChannelId = "";
+            extChannels.Clear();
+            extChannelsLoaded = false;
+            State.Search = "";
+            State.Invalidate();
+            Show();
+        }
+
+        void SelectExternalChannel(string channelId)
+        {
+            if (channelId == extChannelId) return;
+            extChannelId = channelId ?? "";
+            State.Invalidate();
+            Show();
+        }
+
+        void RefreshExternal(bool forceMetadata)
+        {
+            if (forceMetadata)
+            {
+                Network.ExternalSources.RefreshLocalProviders(notify: false);
+                extModesLoaded = false;
+                extChannelsLoaded = false;
+                extChannels.Clear();
+                Network.ExternalClient.ClearCache();
+            }
+            State.Invalidate();
+            Show();
+        }
+
+        void OpenExternalEndpointMenu()
+        {
+            var store = Network.ExternalSources;
+            var eps = store.Endpoints;
+            float panelW = Style.panel.x - 2f * Style.inset;
+            float h = 156f + Mathf.Max(1, eps.Count) * 64f;
+            var panel = Popup("第三方媒体源", h);
+            var title = PanelText(panel, "Title", "第三方媒体源（外部服务的安装与更新由用户自行管理）", Style.labelSize, Style.ink);
+            Box(title.rectTransform, 24f, 14f, panelW - 180f, 48f);
+
+            float y = 78f;
+            var active = store.ActiveEndpoint;
+            for (int i = 0; i < eps.Count; i++)
+            {
+                var ep = eps[i];
+                bool isCur = active != null && ep.Id == active.Id;
+                string tag = ep.Kind == ExternalEndpointKind.LocalBoundService
+                    ? $"[本机插件] {ep.Name}  ({ep.PackageName})"
+                    : $"[远程服务] {ep.Name}  ({ep.Origin})";
+                string capturedId = ep.Id;
+                var btn = At(panel, tag, () =>
+                {
+                    ClosePopup();
+                    store.SelectEndpoint(capturedId);
+                }, 24f, y, panelW - 48f, 52f, isCur);
+                var lbl = btn.GetComponentInChildren<TMP_Text>(true);
+                if (lbl) lbl.alignment = TextAlignmentOptions.MidlineLeft;
+                y += 64f;
+            }
+
+            float footY = h - 70f;
+            At(panel, "重新扫描本机插件", () =>
+            {
+                ClosePopup();
+                store.RefreshLocalProviders(notify: true);
+                Feedback($"已扫描，当前共 {store.Endpoints.Count} 个可用外部源");
+            }, 24f, footY, 210f, 48f);
+
+            if (store.HasRemoteEndpoint)
+            {
+                At(panel, "移除远程配置", () =>
+                {
+                    ClosePopup();
+                    Confirm("移除已同步的远程外部媒体源及本地加密凭据？\n（可在桌面端「设置 → 高级选项」随时重新同步）", () =>
+                    {
+                        store.ClearRemote();
+                        Feedback("已移除远程外部源");
+                    });
+                }, 250f, footY, 176f, 48f);
+            }
+        }
+
+        IEnumerator BrowseExternal(CatalogBrowseState state, string cursor, Action<CatalogPage> done)
+        {
+            var client = Network.ExternalClient;
+            bool appending = !string.IsNullOrEmpty(cursor);
+            bool needToolbarRebuild = false;
+
+            if (!extModesLoaded)
+            {
+                List<ExternalModeInfo> modes = null;
+                string mErr = "";
+                yield return client.FetchModes(forceRefresh: true, (list, e) => { modes = list; mErr = e; });
+                if (!string.IsNullOrEmpty(mErr))
+                {
+                    done?.Invoke(new CatalogPage { Message = mErr });
+                    yield break;
+                }
+                extModes.Clear();
+                if (modes != null) extModes.AddRange(modes);
+                extModesLoaded = true;
+                if (extModes.Count == 0)
+                {
+                    done?.Invoke(new CatalogPage { Message = "该外部源未返回可用的视频模式" });
+                    yield break;
+                }
+                if (string.IsNullOrEmpty(extModeId) || !extModes.Any(m => m.Id == extModeId))
+                    extModeId = extModes[0].Id;
+                needToolbarRebuild = true;
+            }
+
+            string query = (state.Search ?? "").Trim();
+            if (!string.IsNullOrEmpty(query))
+            {
+                CatalogPage sp = null;
+                yield return client.Search(extModeId, query, cursor, p => sp = p);
+                if (needToolbarRebuild && visible && InExternalSource && header)
+                {
+                    ConfigureBrowserCells();
+                    Clear(header);
+                    BuildToolbar();
+                }
+                done?.Invoke(sp ?? new CatalogPage { Message = "搜索失败" });
+                yield break;
+            }
+
+            if (!extChannelsLoaded && !appending)
+            {
+                List<ExternalChannelTab> chs = null;
+                string cErr = "";
+                yield return client.FetchChannels(extModeId, forceRefresh: false, (list, e) => { chs = list; cErr = e; });
+                extChannels.Clear();
+                if (string.IsNullOrEmpty(cErr) && chs != null)
+                {
+                    extChannels.AddRange(chs);
+                    if (extChannels.Count > 0 && !extChannels.Any(c => c.Id == extChannelId))
+                        extChannelId = extChannels[0].Id;
+                }
+                extChannelsLoaded = true;
+                needToolbarRebuild = true;
+            }
+
+            CatalogPage fp = null;
+            yield return client.FetchFeed(extModeId, extChannelId, cursor, p => fp = p);
+            if (fp != null && string.IsNullOrEmpty(fp.Message) && fp.Items.Count == 0)
+            {
+                var mode = CurrentExternalMode();
+                if (mode != null && mode.NeedsLogin && !mode.SignedIn)
+                    fp.Message = "当前模式需要登录，请点击右上角登录按钮";
+            }
+            if (visible && InExternalSource && !appending && header && !popover && needToolbarRebuild)
+            {
+                Clear(header);
+                BuildToolbar();
+            }
+            done?.Invoke(fp ?? new CatalogPage { Message = "加载失败" });
+        }
+
+        internal bool RequestMoreExternal(CatalogBrowseState state)
+        {
+            if (!InExternalSource || state != State || string.IsNullOrEmpty(state.Next)) return false;
+            if (state.Loading) return true; // Join a request started by the grid.
+            if (Time.unscaledTime < state.NextAppendRetryAt) return false;
+            Fetch(true);
+            return true;
+        }
+
+        void OpenExternalMedia(CatalogMedia media)
+        {
+            if (media == null) return;
+            var meta = Network.ExternalClient.GetMeta(media);
+            var mode = CurrentExternalMode();
+            var ch = CurrentExternalChannel();
+            bool isShortFeed = ch != null && string.Equals(ch.Kind, "short_feed", StringComparison.OrdinalIgnoreCase);
+            bool openDetail = meta != null && !meta.IsLive && !isShortFeed &&
+                              (meta.TotalEpisodes > 1 || meta.Episode > 0 ||
+                               (mode != null && mode.HasCapability("short_drama")) ||
+                               (mode != null && mode.Group == "vod_drama"));
+            if (!openDetail)
+            {
+                bool liveChannel = string.IsNullOrEmpty(State.Search) &&
+                    string.Equals(ch?.Kind, "live", StringComparison.OrdinalIgnoreCase);
+                bool canAppend = InExternalSource && !liveChannel && meta?.IsLive != true &&
+                    !string.IsNullOrEmpty(State.Next);
+                PlayerApp.GetVideoPlayerManager().PlaySingleMedia(
+                    media, null, force2D: false, part: -1, playlist: State.Items,
+                    browseState: canAppend ? State : null);
+                return;
+            }
+            int ver = ++extDetailRequestVersion;
+            var panel = Popup(media.Title, 140f);
+            var loading = PanelText(panel, "Loading", $"正在读取「{media.Title}」选集…", Style.labelSize, Style.muted);
+            Box(loading.rectTransform, 24f, 20f, panel.rect.width - 180f, 50f);
+            StartCoroutine(LoadExternalDetailRoutine(media, meta, ver));
+        }
+
+        IEnumerator LoadExternalDetailRoutine(CatalogMedia media, ExternalItemMeta meta, int ver)
+        {
+            ExternalDetailInfo detail = null;
+            string err = "";
+            yield return Network.ExternalClient.FetchDetail(meta.ModeId, meta.ItemId, meta.ExtraJson, (d, e) => { detail = d; err = e; });
+            if (ver != extDetailRequestVersion) yield break;
+            if (!string.IsNullOrEmpty(err) || detail == null || detail.Routes.Count == 0)
+            {
+                ClosePopup();
+                if (!string.IsNullOrEmpty(err)) Feedback(err);
+                PlayerApp.GetVideoPlayerManager().PlaySingleMedia(media, null, force2D: false, part: -1, playlist: State?.Items);
+                yield break;
+            }
+            extDetailRouteIndex = 0;
+            if (!string.IsNullOrEmpty(detail.ResumeRouteId))
+            {
+                int ri = detail.Routes.FindIndex(r => r.Id == detail.ResumeRouteId);
+                if (ri >= 0) extDetailRouteIndex = ri;
+            }
+            extDetailPage = Mathf.Max(0, detail.ResumeEpisodeIndex / 32);
+            RenderExternalDetailPopup(detail, media.Title);
+        }
+
+        void RenderExternalDetailPopup(ExternalDetailInfo detail, string fallbackTitle)
+        {
+            const int perPage = 32;
+            const int cols = 8;
+            extDetailRouteIndex = Mathf.Clamp(extDetailRouteIndex, 0, Mathf.Max(0, detail.Routes.Count - 1));
+            var route = detail.Routes[extDetailRouteIndex];
+            int totalEps = route.Episodes.Count;
+            int totalPages = Mathf.Max(1, Mathf.CeilToInt(totalEps / (float)perPage));
+            extDetailPage = Mathf.Clamp(extDetailPage, 0, totalPages - 1);
+            int start = extDetailPage * perPage;
+            int count = Mathf.Min(perPage, totalEps - start);
+            int rows = Mathf.Max(1, Mathf.CeilToInt(count / (float)cols));
+
+            bool hasRoutes = detail.Routes.Count > 1;
+            bool hasDesc = !string.IsNullOrEmpty(detail.Description);
+            float y = 78f;
+            float descH = hasDesc ? 58f : 0f;
+            float routeH = hasRoutes ? 54f : 0f;
+            float gridH = rows * 56f;
+            float footH = 68f;
+            float totalH = y + descH + routeH + gridH + footH + 16f;
+
+            var panel = Popup(detail.Title, totalH);
+            float innerW = panel.rect.width - 48f;
+            string heading = !string.IsNullOrEmpty(detail.Title) ? detail.Title : fallbackTitle;
+            var metaParts = new List<string>();
+            if (!string.IsNullOrEmpty(detail.Year)) metaParts.Add(detail.Year);
+            if (!string.IsNullOrEmpty(detail.Area)) metaParts.Add(detail.Area);
+            metaParts.Add($"共 {totalEps} 集");
+            var t = PanelText(panel, "Title", $"{heading}   ·   {string.Join(" · ", metaParts)}", Style.headingSize, Style.ink);
+            t.font = Style.cardTemplate.Title.font;
+            Box(t.rectTransform, 24f, 12f, innerW - 140f, 52f);
+
+            if (hasDesc)
+            {
+                var d = PanelText(panel, "Desc", detail.Description, Style.smallSize, Style.muted);
+                d.textWrappingMode = TextWrappingModes.Normal;
+                Box(d.rectTransform, 24f, y, innerW, descH - 6f);
+                y += descH;
+            }
+
+            if (hasRoutes)
+            {
+                float rx = 24f;
+                for (int r = 0; r < detail.Routes.Count; r++)
+                {
+                    int idx = r;
+                    string rName = detail.Routes[r].Name;
+                    float rw = Mathf.Clamp(rName.Length * Style.smallSize + 28f, 84f, 180f);
+                    if (rx + rw > panel.rect.width - 24f) break;
+                    At(panel, rName, () => { extDetailRouteIndex = idx; extDetailPage = 0; RenderExternalDetailPopup(detail, fallbackTitle); }, rx, y, rw, 42f, r == extDetailRouteIndex);
+                    rx += rw + 10f;
+                }
+                y += routeH;
+            }
+
+            float cellPitch = innerW / cols;
+            float cellW = cellPitch - 12f;
+            int resumeIdx = Mathf.Clamp(detail.ResumeEpisodeIndex, 0, Math.Max(0, totalEps - 1));
+            for (int i = 0; i < count; i++)
+            {
+                int epIdx = start + i;
+                var ep = route.Episodes[epIdx];
+                string lbl = ep.DisplayName;
+                if (lbl.Length > 10) lbl = lbl.Substring(0, 10);
+                int capturedIdx = epIdx;
+                At(panel, lbl, () => PlayExternalEpisode(detail, route, capturedIdx),
+                    24f + (i % cols) * cellPitch, y + (i / cols) * 56f, cellW, 44f, epIdx == resumeIdx);
+            }
+
+            float footY = totalH - 66f;
+            string playLbl = resumeIdx > 0 ? $"续播 {route.Episodes[resumeIdx].DisplayName}" : "从第 1 集播放";
+            At(panel, playLbl, () => PlayExternalEpisode(detail, route, resumeIdx), 24f, footY, 200f, 48f, true);
+            if (totalPages > 1)
+            {
+                if (extDetailPage > 0)
+                    At(panel, "上一批", () => { extDetailPage--; RenderExternalDetailPopup(detail, fallbackTitle); }, panel.rect.width - 372f, footY, 112f, 48f);
+                var pg = PanelText(panel, "EpPage", $"{start + 1}-{start + count} / {totalEps}", Style.smallSize, Style.muted, true);
+                Box(pg.rectTransform, panel.rect.width - 256f, footY, 116f, 48f);
+                if (extDetailPage + 1 < totalPages)
+                    At(panel, "下一批", () => { extDetailPage++; RenderExternalDetailPopup(detail, fallbackTitle); }, panel.rect.width - 136f, footY, 112f, 48f);
+            }
+        }
+
+        void PlayExternalEpisode(ExternalDetailInfo detail, ExternalRouteInfo route, int startIndex)
+        {
+            var playlist = new List<CatalogMedia>(route.Episodes.Count);
+            for (int i = 0; i < route.Episodes.Count; i++)
+            {
+                var ep = route.Episodes[i];
+                var m = new CatalogMedia
+                {
+                    Source = ExternalSourceRules.SourceId,
+                    Uri = ExternalSourceRules.BuildItemUri(detail.ModeId, detail.ItemId, route.Id, ep.Index),
+                    Title = $"{detail.Title} · {ep.DisplayName}",
+                    Author = detail.Author,
+                    Cover = detail.Cover,
+                    Duration = ep.DurationSec,
+                    Native = false,
+                    Layout = "mono",
+                    Projection = "flat"
+                };
+                Network.ExternalClient.RegisterMeta(m, new ExternalItemMeta
+                {
+                    ModeId = detail.ModeId,
+                    ItemId = detail.ItemId,
+                    RouteId = route.Id,
+                    EpisodeIndex = ep.Index,
+                    EpisodeId = ep.Id,
+                    ExtraJson = ep.ExtraJson
+                });
+                playlist.Add(m);
+            }
+            ClosePopup();
+            int idx = Mathf.Clamp(startIndex, 0, Math.Max(0, playlist.Count - 1));
+            if (playlist.Count == 0) return;
+            PlayerApp.GetVideoPlayerManager().PlaySingleMedia(
+                playlist[idx], null, force2D: false, part: route.Episodes[idx].Index + 1, playlist: playlist);
+        }
+
+        bool TryLaunchProviderAuth(ExternalSourceEndpoint ep, ExternalModeInfo mode)
+        {
+            if (Network?.ExternalSources == null || ep == null || mode == null) return false;
+            if (!Network.ExternalSources.LaunchLocalAuth(ep, mode.Id)) return false;
+            extPendingAuthRefresh = true;
+            Feedback($"正在打开「{mode.DisplayName}」登录页，完成后将自动刷新…");
+            return true;
+        }
+
+        void OpenExternalAuthPopup(ExternalModeInfo mode)
+        {
+            if (mode == null) return;
+            var ep = Network?.ExternalSources?.ActiveEndpoint;
+            bool canProviderAuth = CanUseProviderAuth(ep, mode);
+            if (mode.SignedIn)
+            {
+                var panel = Popup($"{mode.DisplayName} 账号", 180f);
+                string desc = string.IsNullOrEmpty(mode.Account)
+                    ? $"当前外部源的「{mode.DisplayName}」处于已登录状态。"
+                    : $"当前外部源的「{mode.DisplayName}」已登录：{mode.Account}";
+                var infoTxt = PanelText(panel, "Info", desc, Style.labelSize, Style.ink);
+                Box(infoTxt.rectTransform, 24f, 20f, panel.rect.width - 180f, 52f);
+                float btnX = 24f;
+                if (canProviderAuth)
+                {
+                    At(panel, "重新登录", () =>
+                    {
+                        ClosePopup();
+                        if (!TryLaunchProviderAuth(ep, mode))
+                            Feedback("无法打开插件登录页，请确认已安装最新插件包");
+                    }, btnX, 96f, 160f, 48f);
+                    btnX += 176f;
+                }
+                At(panel, "退出登录", () =>
+                {
+                    ClosePopup();
+                    StartCoroutine(LogoutExternalModeRoutine(mode.Id));
+                }, btnX, 96f, 160f, 48f);
+                return;
+            }
+            if (canProviderAuth)
+            {
+                if (TryLaunchProviderAuth(ep, mode)) return;
+                if (!mode.CanQr && !mode.HasCapability("qr_login"))
+                {
+                    Feedback("无法打开插件登录页，请确认已安装最新插件包");
+                    return;
+                }
+            }
+            var qrPanel = Popup($"{mode.DisplayName} 扫码登录", 420f);
+            var heading = PanelText(qrPanel, "Title", $"{mode.DisplayName} 扫码登录（凭据保存在你的外部服务端）", Style.labelSize, Style.ink);
+            Box(heading.rectTransform, 24f, 14f, qrPanel.rect.width - 180f, 48f);
+            var qrBox = Rect(qrPanel, "QrBox");
+            Box(qrBox, 48f, 88f, 260f, 260f);
+            RoundedSurface(qrBox, Color.white, 14f, false);
+            var qrImg = Rect(qrBox, "QrImage").gameObject.AddComponent<RawImage>();
+            Box(qrImg.rectTransform, 10f, 10f, 240f, 240f);
+            qrImg.raycastTarget = false;
+            var statusTxt = PanelText(qrPanel, "Status", "正在向外部服务请求登录二维码…", Style.labelSize, Style.ink);
+            statusTxt.textWrappingMode = TextWrappingModes.Normal;
+            Box(statusTxt.rectTransform, 344f, 108f, qrPanel.rect.width - 388f, 180f);
+            At(qrPanel, "刷新二维码", () => OpenExternalAuthPopup(mode), 344f, 300f, 160f, 48f);
+
+            StopExternalQrLogin();
+            extQrCoroutine = StartCoroutine(ExternalQrLoginRoutine(mode.Id, qrImg, statusTxt));
+        }
+
+        IEnumerator ExternalQrLoginRoutine(string modeId, RawImage qrImg, TMP_Text statusTxt)
+        {
+            ExternalQrStartResult started = null;
+            yield return Network.ExternalClient.StartQrLogin(modeId, r => started = r);
+            if (!qrImg || !statusTxt) yield break;
+            if (started == null || !started.Ok)
+            {
+                statusTxt.text = $"获取二维码失败：{started?.Error ?? "未知错误"}";
+                yield break;
+            }
+            if (!string.IsNullOrEmpty(started.QrUrl))
+            {
+                extQrTexture = BilibiliLoginCode.Render(started.QrUrl);
+                if (extQrTexture != null)
+                {
+                    qrImg.texture = extQrTexture;
+                    statusTxt.text = string.IsNullOrEmpty(started.Hint) ? "请使用对应客户端扫描左侧二维码确认登录" : started.Hint;
+                }
+                else
+                {
+                    statusTxt.text = "二维码内容过长，请在外部服务的网页端完成登录。";
+                }
+            }
+            else if (!string.IsNullOrEmpty(started.UserCode))
+            {
+                statusTxt.text = $"请在 {started.VerificationUrl} 输入验证码：\n{started.UserCode}";
+            }
+
+            float deadline = Time.realtimeSinceStartup + started.ExpiresInSec;
+            while (Time.realtimeSinceStartup < deadline && qrImg && statusTxt)
+            {
+                yield return new WaitForSecondsRealtime(started.PollIntervalSec);
+                if (!qrImg || !statusTxt) yield break;
+                ExternalQrPollResult polled = null;
+                yield return Network.ExternalClient.PollQrLogin(modeId, started.SessionId, r => polled = r);
+                if (!qrImg || !statusTxt) yield break;
+                if (polled == null || !polled.Ok) continue;
+                if (polled.Status == "scanned")
+                {
+                    statusTxt.text = "已扫码，请在手机端确认…";
+                }
+                else if (polled.Status == "confirmed")
+                {
+                    ClosePopup();
+                    Feedback(string.IsNullOrEmpty(polled.Account) ? "登录成功" : $"已登录：{polled.Account}");
+                    RefreshExternal(forceMetadata: true);
+                    yield break;
+                }
+                else if (polled.Status == "expired")
+                {
+                    statusTxt.text = "二维码已过期，请点击「刷新二维码」";
+                    yield break;
+                }
+                else if (polled.Status == "failed")
+                {
+                    statusTxt.text = string.IsNullOrEmpty(polled.Message) ? "登录失败，请重试" : polled.Message;
+                    yield break;
+                }
+            }
+            if (statusTxt) statusTxt.text = "二维码已过期，请点击「刷新二维码」";
+        }
+
+        IEnumerator LogoutExternalModeRoutine(string modeId)
+        {
+            bool ok = false;
+            string err = "";
+            yield return Network.ExternalClient.LogoutMode(modeId, (s, e) => { ok = s; err = e; });
+            Feedback(ok ? "已退出外部源账号" : (string.IsNullOrEmpty(err) ? "退出失败" : err));
+            RefreshExternal(forceMetadata: true);
+        }
+    }
+}

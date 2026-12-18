@@ -12,7 +12,9 @@
 -keep class com.abplayer.xr.NativeDepthPipeline { private static native <methods>; }
 -keep,allowoptimization class com.abplayer.xr.HardwareFrames
 -keep class com.abplayer.xr.AbPlayerActivity { *; }
+-keep class com.abplayer.xr.DecodeCapabilities { public static *; }
 -keep class com.abplayer.xr.ExternalLaunchParser { public *; }
+-keep class com.abplayer.xr.ExternalProviderBridge { public *; }
 -keep class com.abplayer.xr.BiliAccountBridge { public *; }
 -keep class com.abplayer.xr.BiliWebLoginBridge { public *; }
 -keep class com.abplayer.xr.BiliWebLoginBridge$* { public *; }

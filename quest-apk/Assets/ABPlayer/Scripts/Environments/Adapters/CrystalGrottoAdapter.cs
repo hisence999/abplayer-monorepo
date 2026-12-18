@@ -20,12 +20,68 @@ namespace ABPlayer
 
         GrottoGlow glow;
         bool linkEnabled = true;
+        static bool firstDrawComplete;
+        MeshRenderer[] firstDraw;
+        int nextRenderer;
+#if ABPLAYER_FIELD_DEBUG
+        double firstDrawStart;
+        float peakFrame;
+#endif
 
         public override void OnEnvironmentEnter(in EnvironmentEnterContext context)
         {
             glow = GetComponentInChildren<GrottoGlow>(true);
             ClearFilmGlobals();
-            if (glow && context.Manager.IsTransitioning) glow.StartArrivalWave();
+            if (!context.Manager.IsTransitioning) return;
+            if (!Application.isPlaying || firstDrawComplete)
+            {
+                if (glow) glow.StartArrivalWave();
+                return;
+            }
+
+            // Draw one new material per frame in the actual eye target. Keep the
+            // outgoing dome fully opaque until all six pipelines have been used.
+            firstDraw = GetComponentsInChildren<MeshRenderer>();
+            nextRenderer = 1;
+            for (int i = 1; i < firstDraw.Length; ++i)
+            {
+                if (firstDraw[i].forceRenderingOff) firstDraw[i] = null;
+                else firstDraw[i].forceRenderingOff = true;
+            }
+#if ABPLAYER_FIELD_DEBUG
+            firstDrawStart = Time.realtimeSinceStartupAsDouble;
+            peakFrame = 0f;
+#endif
+        }
+
+        internal override bool PrepareReveal()
+        {
+            if (firstDraw == null) return true;
+#if ABPLAYER_FIELD_DEBUG
+            peakFrame = Mathf.Max(peakFrame, Time.unscaledDeltaTime);
+#endif
+            while (nextRenderer < firstDraw.Length)
+            {
+                var renderer = firstDraw[nextRenderer++];
+                if (!renderer) continue;
+                renderer.forceRenderingOff = false;
+                return false;
+            }
+#if ABPLAYER_FIELD_DEBUG
+            Debug.Log($"[ABPlayerEnv] crystal-grotto first draws elapsedMs={(Time.realtimeSinceStartupAsDouble - firstDrawStart) * 1000:F1} peakFrameMs={peakFrame * 1000:F1}");
+#endif
+            firstDraw = null;
+            firstDrawComplete = true;
+            if (glow) glow.StartArrivalWave();
+            return true;
+        }
+
+        void CancelFirstDraw()
+        {
+            if (firstDraw == null) return;
+            for (int i = nextRenderer; i < firstDraw.Length; ++i)
+                if (firstDraw[i]) firstDraw[i].forceRenderingOff = false;
+            firstDraw = null;
         }
 
         public override void OnFilmLinkChanged(bool enabled)
@@ -36,14 +92,18 @@ namespace ABPlayer
 
         public override void OnEnvironmentPausedForPano(bool paused)
         {
-            if (paused) ClearFilmGlobals();
+            if (!paused) return;
+            CancelFirstDraw();
+            ClearFilmGlobals();
         }
 
         public override void OnEnvironmentFrame(in EnvironmentFilmFrame frame)
         {
+            // An immediate selection can end a transition without another tick.
+            if (firstDraw != null && frame.ArrivalProgress > 0f) CancelFirstDraw();
             float envBright = Mathf.Clamp01(frame.EnvironmentBrightness);
             float relight = frame.ImmersiveRelightBlend;
-            bool filmActive = linkEnabled && frame.FilmLinkEnabled && frame.HasVideo && frame.FilmMirrorTexture != null;
+            bool filmActive = linkEnabled && frame.HasLinkedImage && frame.FilmMirrorTexture != null;
 
             // Respond to the top-bar Environment Brightness slider and Immersive Relight toggle:
             // - Slider scales ambient cave glow and moonlight smoothly from intimate cinema to vivid cavern.
@@ -51,10 +111,14 @@ namespace ABPlayer
             //   screen irradiance / pool reflection, and cut-reactive light waves.
             float sliderGlowScale = Mathf.Lerp(0.32f, 1.45f, envBright);
             float sliderMoonScale = Mathf.Lerp(0.22f, 1.35f, envBright);
-            float effectiveGlowScale = sliderGlowScale * Mathf.Lerp(1f, filmActive ? 0.60f : 0.85f, relight);
-            float effectiveMoonScale = sliderMoonScale * Mathf.Lerp(1f, filmActive ? 0.42f : 0.80f, relight);
+            float effectiveGlowScale = sliderGlowScale * Mathf.Lerp(1f, filmActive ? 0.60f : 0.85f, frame.HouseDimming);
+            float effectiveMoonScale = sliderMoonScale * Mathf.Lerp(1f, filmActive ? 0.42f : 0.80f, frame.HouseDimming);
             float effectiveFilmTint = filmActive ? Mathf.Lerp(0.32f, 0.88f, relight) : 0f;
             float effectiveBeatScale = filmActive ? Mathf.Lerp(1.0f, 1.65f, relight) : 0.6f;
+            // Facets, water and the animated pulse all receive the same signal.
+            // Leave headroom for the pulse on a cut to a bright frame.
+            if (frame.UsePlaybackLighting && filmActive)
+                effectiveBeatScale = Mathf.Lerp(.10f, .20f, relight) * frame.PlaybackBlend;
 
             if (glow)
                 glow.SetRuntimeAtmosphere(effectiveGlowScale, effectiveFilmTint, effectiveBeatScale, effectiveMoonScale);
@@ -66,6 +130,8 @@ namespace ABPlayer
             }
 
             float effectiveFilmBrightness = filmBrightness * Mathf.Lerp(1.0f, 1.85f, relight);
+            if (frame.UsePlaybackLighting)
+                effectiveFilmBrightness = filmBrightness * Mathf.Lerp(.32f, .42f, relight) * frame.PlaybackBlend;
             Vector4 centre = new Vector4(frame.ScreenCenter.x, frame.ScreenCenter.y, frame.ScreenCenter.z, 1f);
             Shader.SetGlobalTexture(ScreenTexId, frame.FilmMirrorTexture);
             Shader.SetGlobalVector(CenterId, centre);
@@ -83,6 +149,7 @@ namespace ABPlayer
 
         public override void OnEnvironmentExit()
         {
+            CancelFirstDraw();
             ClearFilmGlobals();
             if (glow) glow.ResetRuntimeAtmosphere();
         }

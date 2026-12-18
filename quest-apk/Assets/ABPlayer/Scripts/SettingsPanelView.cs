@@ -31,6 +31,7 @@ namespace ABPlayer
         IDisposable viewChanges, overlayChanges;
         Button[] audioModeButtons, audioPresetButtons;
         Button followSceneReverbButton, spatialEnvironmentButton, cameraPermissionButton, showAvmLibraryButton, loginBilibiliButton, logoutBilibiliButton;
+        Button bilibiliOverseasButton;
 
         public static SettingsPanelView Instance { get; private set; }
 
@@ -110,6 +111,7 @@ namespace ABPlayer
                 ? "视频继续播放，返回即可收起设置。切换在线清晰度时会重建解码器并续播。" : "";
             RefreshServiceAndAccountStatus();
             RefreshAvmToggle();
+            RefreshBilibiliOverseasToggle();
             RefreshPermissionControl();
         }
 
@@ -140,11 +142,13 @@ namespace ABPlayer
             showAvmLibraryButton = CatalogWidgets.PillButton(root, "显示 AVM 片匣：开",
                 ToggleAvmLibrary, appearance, Store == null || Store.AvmEnabled, false, ControlFontSize);
             showAvmLibraryButton.name = "ToggleAvmLibrary";
-            Place((RectTransform)showAvmLibraryButton.transform, -62f, -8f, 268f, 48f);
+            Place((RectTransform)showAvmLibraryButton.transform, -362f, -8f, 268f, 48f);
             RefreshAvmToggle();
 
-            ActionButton("SaveConnections", "保存连接设置", 170f, 152f, SaveConnections);
-            ActionButton("ClearToken", "清除令牌", 342f, 152f, ClearToken);
+            ActionButton("SaveConnections", "保存连接设置", -130f, 152f, SaveConnections);
+            ActionButton("ClearToken", "清除令牌", 42f, 152f, ClearToken);
+            bilibiliOverseasButton = ActionButton("ToggleBilibiliOverseasCompatibility", "B站海外兼容模式", 278f, 280f, ToggleBilibiliOverseas);
+            RefreshBilibiliOverseasToggle();
             loginBilibiliButton = ActionButton("LoginBilibili", "B站登录", 548f, 220f, StartLogin);
             logoutBilibiliButton = ActionButton("LogoutBilibili", "退出 B站", 752f, 150f, LogoutBilibili);
             logoutBilibiliButton.gameObject.SetActive(false);
@@ -247,7 +251,8 @@ namespace ABPlayer
             webLoginImage.color = Color.white;
             webLoginImage.raycastTarget = true;
             var pointerForwarder = webLoginImage.gameObject.AddComponent<WebLoginPointerSurface>();
-            pointerForwarder.owner = this;
+            pointerForwarder.Touch = ForwardWebPointer;
+            pointerForwarder.Scroll = ForwardWebScroll;
 
             webLoginInput = CatalogWidgets.Input(webLoginHost, "", "键盘输入", appearance, null);
             webLoginInput.name = "WebLoginKeyboardInput";
@@ -390,6 +395,25 @@ namespace ABPlayer
             CatalogWidgets.SetPillSelected(showAvmLibraryButton, enabled);
             var lbl = showAvmLibraryButton.GetComponentInChildren<TMP_Text>(true);
             if (lbl) lbl.text = enabled ? "显示 AVM 片匣：开" : "显示 AVM 片匣：关";
+        }
+
+        void ToggleBilibiliOverseas()
+        {
+            Haptics.Click();
+            BilibiliPlaybackSettings.OverseasCompatibility = !BilibiliPlaybackSettings.OverseasCompatibility;
+            RefreshBilibiliOverseasToggle();
+            if (status) status.text = BilibiliPlaybackSettings.OverseasCompatibility
+                ? "已开启 B站海外兼容模式，适用于能看封面但视频无法播放的情况。下次打开视频时生效。"
+                : "已关闭 B站海外兼容模式，下次打开 B站视频时恢复默认播放方式。";
+        }
+
+        void RefreshBilibiliOverseasToggle()
+        {
+            if (!bilibiliOverseasButton) return;
+            bool enabled = BilibiliPlaybackSettings.OverseasCompatibility;
+            CatalogWidgets.SetPillSelected(bilibiliOverseasButton, enabled);
+            var label = bilibiliOverseasButton.GetComponentInChildren<TMP_Text>(true);
+            if (label) label.text = enabled ? "B站海外兼容模式：开" : "B站海外兼容模式：关";
         }
 
         void OnCapabilitiesChanged(ServiceCapabilitySnapshot _) => RefreshServiceAndAccountStatus();
@@ -558,20 +582,26 @@ namespace ABPlayer
 #endif
         }
 
-        internal void ForwardWebPointer(int action, PointerEventData eventData)
+        void ForwardWebPointer(WebTouch action, PointerEventData eventData)
         {
-            if (useQrLoginTab || !webLoginImage) return;
-            var rt = webLoginImage.rectTransform;
-            if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(rt, eventData.position, eventData.pressEventCamera, out Vector2 localPt))
-                return;
-            Rect r = rt.rect;
-            if (r.width <= 1f || r.height <= 1f) return;
-            float u = Mathf.Clamp01((localPt.x - r.xMin) / r.width);
-            float v = Mathf.Clamp01((localPt.y - r.yMin) / r.height);
-            // Unity UI v=0 is bottom, Android View y=0 is top.
-            float androidNormY = 1f - v;
+            float u = 0, androidNormY = 0;
+            // A terminal event must reach Android even if switching tabs has
+            // already hidden the image, or the ray no longer hits its plane.
+            if (action != WebTouch.Cancel)
+            {
+                var rt = webLoginImage ? webLoginImage.rectTransform : null;
+                if (!useQrLoginTab && rt && eventData != null && rt.rect.width > 1f && rt.rect.height > 1f &&
+                    RectTransformUtility.ScreenPointToLocalPointInRectangle(rt, eventData.position,
+                        eventData.pressEventCamera, out Vector2 localPt) && rt.rect.Contains(localPt))
+                {
+                    u = (localPt.x - rt.rect.xMin) / rt.rect.width;
+                    androidNormY = 1f - (localPt.y - rt.rect.yMin) / rt.rect.height;
+                }
+                else if (action == WebTouch.Up || action == WebTouch.Move) action = WebTouch.Cancel;
+                else return;
+            }
 #if UNITY_ANDROID && !UNITY_EDITOR
-            try { GetWebBridge().CallStatic("dispatchTouch", action, u, androidNormY); }
+            try { GetWebBridge().CallStatic("dispatchTouch", (int)action, u, androidNormY); }
             catch { }
 #endif
         }
@@ -790,14 +820,74 @@ namespace ABPlayer
             login = null;
         }
 
-        sealed class WebLoginPointerSurface : MonoBehaviour, IPointerDownHandler, IDragHandler, IPointerUpHandler, IScrollHandler
+        // Wire values for BiliWebLoginBridge.dispatchTouch.
+        internal enum WebTouch { Down = 0, Move = 1, Up = 2, Cancel = 3 }
+
+        internal sealed class WebLoginPointerSurface : MonoBehaviour, IPointerDownHandler, IDragHandler, IPointerUpHandler, IPointerExitHandler, IScrollHandler
         {
-            public SettingsPanelView owner;
-            public void OnPointerDown(PointerEventData eventData) => owner?.ForwardWebPointer(0, eventData);
-            public void OnDrag(PointerEventData eventData) => owner?.ForwardWebPointer(1, eventData);
-            public void OnPointerUp(PointerEventData eventData) => owner?.ForwardWebPointer(2, eventData);
-            public void OnScroll(PointerEventData eventData) => owner?.ForwardWebScroll(eventData.scrollDelta.y);
+            internal Action<WebTouch, PointerEventData> Touch;
+            internal Action<float> Scroll;
+            int? pointer;
+            public void OnPointerDown(PointerEventData e)
+            {
+                if (pointer.HasValue) return;
+                pointer = e.pointerId;
+                Touch?.Invoke(WebTouch.Down, e);
+            }
+            public void OnDrag(PointerEventData e)
+            {
+                if (pointer == e.pointerId) Touch?.Invoke(WebTouch.Move, e);
+            }
+            public void OnPointerUp(PointerEventData e)
+            {
+                if (pointer != e.pointerId) return;
+                pointer = null;
+                Touch?.Invoke(WebTouch.Up, e);
+            }
+            public void OnPointerExit(PointerEventData e)
+            {
+                if (pointer == e.pointerId) Cancel();
+            }
+            void OnDisable() => Cancel();
+            void OnApplicationFocus(bool focused) { if (!focused) Cancel(); }
+            void OnApplicationPause(bool paused) { if (paused) Cancel(); }
+            void Cancel()
+            {
+                if (!pointer.HasValue) return;
+                pointer = null;
+                Touch?.Invoke(WebTouch.Cancel, null);
+            }
+            public void OnScroll(PointerEventData e) => Scroll?.Invoke(e.scrollDelta.y);
         }
+
+#if UNITY_EDITOR
+        public static void CheckWebLoginPointer()
+        {
+            var surface = new GameObject("Login pointer test").AddComponent<WebLoginPointerSurface>();
+            try
+            {
+                var first = new PointerEventData(null) { pointerId = 1 };
+                var second = new PointerEventData(null) { pointerId = 2 };
+                string events = "";
+                surface.Touch = (action, _) => events += (int)action;
+                surface.OnPointerDown(first);
+                surface.OnPointerDown(second);
+                surface.OnPointerExit(second);
+                surface.OnPointerUp(second);
+                surface.OnDrag(first);
+                surface.OnPointerExit(first);
+                surface.OnPointerUp(first);
+                surface.OnPointerDown(second);
+                surface.gameObject.SetActive(false);
+                surface.gameObject.SetActive(true);
+                surface.OnPointerUp(second);
+                surface.OnPointerDown(first);
+                surface.OnPointerUp(first);
+                if (events != "0130302") throw new InvalidOperationException("Login pointer sequence " + events);
+            }
+            finally { DestroyImmediate(surface.gameObject); }
+        }
+#endif
 
         void OnVirtualEnvironmentChanged(VirtualEnvironmentDescriptor _) => RefreshAudioControls();
 

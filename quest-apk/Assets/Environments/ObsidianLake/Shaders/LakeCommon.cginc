@@ -1,6 +1,7 @@
 #ifndef OBSIDIAN_LAKE_COMMON_INCLUDED
 #define OBSIDIAN_LAKE_COMMON_INCLUDED
 #include "UnityCG.cginc"
+#include "../../EnvironmentFilmLight.cginc"
 
 // Globals published by LakeSky and LakeScreenLink.
 sampler2D _LakeSkyTex;          // Upper hemisphere. rgb: sky without ridges, a: ridge mask.
@@ -66,15 +67,20 @@ half3 LakeStarLayer(float2 g, float key, float pixel, float density, float rMin,
     float2 cell = floor(g);
     float2 id = cell + key;
     float h = LakeHash12(id);
-    float2 centre = LakeHash22(id + 17.0) * 0.6 + 0.2;
-    float2 offset = g - cell - centre;
-    float hb = LakeHash12(id + 41.0);
-    float r = lerp(rMin, rMax, hb * hb);
-    float w2 = r * r + pixel * pixel * 0.45;
-    float twinkle = 0.72 + 0.28 * sin(time * (1.1 + h * 37.0) + hb * 50.0);
-    float lum = gain * (0.15 + hb * hb * hb) * twinkle * (r * r / w2) * exp(-dot(offset, offset) / w2);
-    half3 tint = lerp(half3(0.62h, 0.74h, 1.0h), half3(1.0h, 0.84h, 0.64h), LakeHash12(id + 73.0));
-    return tint * (lum * step(h, density));
+    half3 star = 0;
+    UNITY_BRANCH if (h <= density)
+    {
+        float2 centre = LakeHash22(id + 17.0) * 0.6 + 0.2;
+        float2 offset = g - cell - centre;
+        float hb = LakeHash12(id + 41.0);
+        float r = lerp(rMin, rMax, hb * hb);
+        float w2 = r * r + pixel * pixel * 0.45;
+        float twinkle = 0.72 + 0.28 * sin(time * (1.1 + h * 37.0) + hb * 50.0);
+        float lum = gain * (0.15 + hb * hb * hb) * twinkle * (r * r / w2) * exp(-dot(offset, offset) / w2);
+        half3 tint = lerp(half3(0.62h, 0.74h, 1.0h), half3(1.0h, 0.84h, 0.64h), LakeHash12(id + 73.0));
+        star = tint * lum;
+    }
+    return star;
 }
 
 half3 LakeStars(float3 d, float pixelAngle, float time)
@@ -167,6 +173,11 @@ half4 LakeScreenAlongRay(float3 origin, float3 dir, float spread, float minLod, 
 half3 LakeFilmIrradianceWithAvg(float3 p, float3 n, half3 filmAvg)
 {
     if (_LakeScreenCenter.w < 0.5) return 0;
+    if (ABPFilmActive())
+    {
+        if (_ABPFilmFront.w == 0) return 0;
+        return ABPFilmDiffuse(p, n) * _LakeScreenParams.x;
+    }
     float3 toScreen = _LakeScreenCenter.xyz - p;
     float d2 = dot(toScreen, toScreen);
     float3 l = toScreen * rsqrt(d2);

@@ -16,9 +16,14 @@ namespace ABPlayer
         [SerializeField] public string spatialOrigin = "";
         [SerializeField] public string avmOrigin = "";
         MediaCatalogRepository repository;
+        ExternalSourceStore externalSources;
+        ExternalSourceClient externalClient;
         Coroutine spatialPoll;
         Coroutine avmProbe;
         string appliedAvmToken = "";
+        public ExternalSourceStore ExternalSources => externalSources ??= new ExternalSourceStore(
+            Connections.IsPreview ? new Dictionary<string, string>() : null);
+        internal ExternalSourceClient ExternalClient => externalClient ??= new ExternalSourceClient(ExternalSources);
         public MediaCatalogRepository Catalog
         {
             get
@@ -35,6 +40,7 @@ namespace ABPlayer
         {
             InitializeConnectionSettings();
             appliedAvmToken = Connections.TokenFor(avmOrigin);
+            ExternalSources.RefreshLocalProviders(notify: true);
             var repo = Catalog;
             repo.SyncInitialAvailability();
             if (repo.Bilibili.LoggedIn)
@@ -452,8 +458,27 @@ namespace ABPlayer
         CoverTextureCache textures;
         internal CoverTextureCache Covers => textures ??= new CoverTextureCache(this);
         public void BindCover(RawImage target, string url, Texture2D placeholder) => Covers.Bind(target, url, placeholder);
+        void OnApplicationPause(bool paused)
+        {
+            if (externalSources == null) return;
+            if (paused) externalSources.TrimLocalProviderMemory();
+            else
+            {
+                externalSources.RefreshLocalProviders(notify: true);
+                CatalogHomeView.Instance?.OnExternalAppResumed();
+            }
+        }
+
+        void OnApplicationFocus(bool hasFocus)
+        {
+            if (!hasFocus) return;
+            externalSources?.RefreshLocalProviders(notify: true);
+            CatalogHomeView.Instance?.OnExternalAppResumed();
+        }
+
         void OnDestroy()
         {
+            externalSources?.UnbindActiveLocal();
             if (ReferenceEquals(PlaybackSourceResolverRegistry.Current, repository))
                 PlaybackSourceResolverRegistry.Current = null;
             textures?.Clear();

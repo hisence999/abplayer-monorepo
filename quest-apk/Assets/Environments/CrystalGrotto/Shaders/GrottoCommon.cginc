@@ -1,6 +1,7 @@
 #ifndef CRYSTAL_GROTTO_COMMON_INCLUDED
 #define CRYSTAL_GROTTO_COMMON_INCLUDED
 #include "UnityCG.cginc"
+#include "../../EnvironmentFilmLight.cginc"
 
 // Globals published by GrottoGlow and GrottoScreenLink.
 float _GrottoTime;
@@ -49,25 +50,46 @@ half GrottoWave(float3 p)
 }
 
 // How brightly an emitter glows right now. Each emitter breathes on its own phase.
-half GrottoGlowLevel(float phase, float3 p)
+half GrottoGlowLevel(float phase, half wave)
 {
     half breath = 1 + _GrottoGlow.y * sin(_GrottoTime * 0.8 + phase * 6.2831853);
-    return _GrottoGlow.x * (breath + _GrottoPulse.x * 0.3 + _GrottoPulse.y * 1.2 + GrottoWave(p) * 2.0);
+    return _GrottoGlow.x * (breath*ABPHouseLight(.12h) + _GrottoPulse.x * 0.3 + _GrottoPulse.y * 1.2 + wave * 2.0);
 }
 
-// The palette leans toward the film's colour; dark films leave it alone.
-half3 GrottoTint(half3 tint)
+// The pool shares a single sample between shallows, shoreline and plankton.
+half3 GrottoIncident(float3 world)
 {
-    half3 film = GrottoFilmAverage();
+    half3 incident = 0;
+    UNITY_BRANCH if (ABPFilmActive())
+    {
+        // Keep the crystals' own colour in the distance. Nearby facets pick
+        // up the hue of their side of the screen, with a wide, soft footprint.
+        float3 p = ABPFilmCoords(world);
+        float reach = rsqrt(1 + .24*dot(p,p));
+        incident = ABPFilmSample(p.xy*reach, 2.35-reach) * (_GrottoScreenParams.x*reach);
+    }
+    else incident = GrottoFilmAverage();
+    return incident;
+}
+
+half3 GrottoLitTint(half3 tint, half3 film)
+{
+    half glow = max(tint.r, max(tint.g,tint.b));
+    if (ABPFilmActive())
+        return tint + film * (_GrottoGlow.z * (glow + .35h*tint)) * (1+.34h*_ABPFilmImmersion);
     half peak = max(film.r, max(film.g, film.b));
     half3 hue = film / max(peak, 1e-3);
-    half tintPeak = max(tint.r, max(tint.g, tint.b));
-    return lerp(tint, hue * tintPeak, _GrottoGlow.z * saturate(peak * 5));
+    return lerp(tint, hue * glow, _GrottoGlow.z * saturate(peak * 5));
+}
+
+half3 GrottoTint(half3 tint, float3 world)
+{
+    return GrottoLitTint(tint, GrottoIncident(world));
 }
 
 half3 GrottoEnvironment(float3 dir, float lod)
 {
-    return texCUBElod(_GrottoReflection, float4(dir, lod)).rgb * (1.0 / GROTTO_BAKE_SCALE);
+    return texCUBElod(_GrottoReflection, float4(dir, lod)).rgb * (ABPHouseLight(.24h) / GROTTO_BAKE_SCALE);
 }
 
 // Where a ray meets the screen.
@@ -94,6 +116,7 @@ bool GrottoScreenHit(float3 origin, float3 dir, float spread, float minLod, floa
     float soft = edgeSoft + blur;
     // Most of the fade sits inside the frame, and smoothly fades to zero as travel -> 0+.
     cover = smoothstep(-0.35 * soft, soft, min(inside.x, inside.y)) * smoothstep(0.0, 0.45, travel);
+    if (cover <= 0) return false;
     lod = max(minLod, log2(max(1.0, blur / (2.0 * extent.x) * _GrottoScreenParams.w)));
     uv = saturate(local * 0.5 + 0.5);
     return true;
@@ -123,6 +146,7 @@ half4 GrottoScreenStreak(float3 origin, float3 dir, float spread, float minLod, 
 half3 GrottoFilmIrradiance(float3 p, float3 n)
 {
     if (_GrottoScreenCenter.w < 0.5) return 0;
+    if (ABPFilmActive()) return ABPFilmDiffuse(p,n) * _GrottoScreenParams.x;
     float3 toScreen = _GrottoScreenCenter.xyz - p;
     float d2 = dot(toScreen, toScreen);
     float3 l = toScreen * rsqrt(d2);
@@ -142,14 +166,16 @@ half GrottoMoonlight(float3 p, float3 n)
     return _GrottoMoon.w * beam * saturate(dot(n, m));
 }
 
-// Dark mist that gathers low over the floor and the water.
-half3 GrottoFog(half3 c, float3 world, float dist)
+// Low-frequency mist. Interpolate in-scattered light and transmittance together.
+half4 GrottoFog(float3 world, half wave)
 {
+    float dist = distance(world, _WorldSpaceCameraPos);
     float low = exp(-max(world.y + 0.1, 0) * 1.2);
     float f = 1 - exp(-dist * (0.018 + 0.04 * low));
-    half3 haze = half3(0.0025h, 0.008h, 0.011h) * (1 + _GrottoPulse.y * 2 + GrottoWave(world) * 2)
-               + GrottoFilmAverage() * 0.01h;
-    return lerp(c, haze, f);
+    half3 haze = half3(0.0025h, 0.008h, 0.011h) * ABPHouseLight(.15h) * (1 + _GrottoPulse.y * 2 + wave * 2)
+               + (ABPFilmActive() ? ABPFilmSpill(world) * (_GrottoScreenParams.x * .022h)
+                                  : GrottoFilmAverage() * .01h);
+    return half4(haze * f, 1 - f);
 }
 
 half3 GrottoStarLayer(float2 g, float key, float pixel, float density, float radius, float gain)
@@ -186,5 +212,10 @@ half3 GrottoSky(float3 d, float pixel)
 half4 GrottoOutput(half3 c)
 {
     return half4(c * lerp(1.0, GROTTO_BAKE_SCALE, _GrottoBake), 1);
+}
+
+half4 GrottoOutput(half3 c, half4 fog)
+{
+    return GrottoOutput(c * fog.a + fog.rgb);
 }
 #endif

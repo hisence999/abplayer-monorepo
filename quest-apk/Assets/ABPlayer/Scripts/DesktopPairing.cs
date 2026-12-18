@@ -25,8 +25,9 @@ namespace ABPlayer
             };
         }
 
-        readonly Item avm = new(), spatial = new(), bili = new();
+        readonly Item avm = new(), spatial = new(), bili = new(), external = new();
         string desktopId, desktopName, sessionId, avmOrigin, spatialOrigin, token, cookie;
+        string extName, extOrigin, extDialect, extAuthMode, extSecret;
         bool trustedUsb;
         bool? avmEnabled;
         Guid desktop;
@@ -64,6 +65,9 @@ namespace ABPlayer
                 sessionId = Read("session_id"), desktopId = Read("desktop_id"), desktopName = Read("desktop_name"),
                 avmOrigin = Read("avm_origin"), spatialOrigin = Read("spatial_origin"),
                 token = Read("avm_token"), cookie = Read("bilibili_cookie"),
+                extName = Read("ext_source_name"), extOrigin = Read("ext_source_origin"),
+                extDialect = Read("ext_source_dialect"), extAuthMode = Read("ext_source_auth_mode"),
+                extSecret = Read("ext_source_secret"),
                 trustedUsb = json["trusted_usb"]?.Type == JTokenType.Boolean && (bool)json["trusted_usb"],
                 avmEnabled = parsedAvmEnabled
             };
@@ -71,23 +75,32 @@ namespace ABPlayer
                 || !ValidField(packet.sessionId, 128) || string.IsNullOrWhiteSpace(packet.sessionId)
                 || !ValidField(packet.desktopName, 128) || string.IsNullOrWhiteSpace(packet.desktopName)
                 || !ValidField(packet.avmOrigin, 512) || !ValidField(packet.spatialOrigin, 512)
-                || !ValidField(packet.token, 4096) || !ValidField(packet.cookie, 32768)) return null;
+                || !ValidField(packet.token, 4096) || !ValidField(packet.cookie, 32768)
+                || !ValidField(packet.extName, 64) || !ValidField(packet.extOrigin, 512)
+                || !ValidField(packet.extDialect, 64) || !ValidField(packet.extAuthMode, 32)
+                || !ValidField(packet.extSecret, 4096)) return null;
             packet.avm.Requested = packet.avmOrigin.Length > 0;
             packet.spatial.Requested = packet.spatialOrigin.Length > 0;
             packet.bili.Requested = packet.cookie.Length > 0;
-            if (!packet.avm.Requested && (packet.token.Length > 0 || !(packet.spatial.Requested || packet.bili.Requested)))
+            packet.external.Requested = packet.extOrigin.Length > 0;
+            if (!packet.external.Requested && packet.extSecret.Length > 0)
+                return null;
+            if (!packet.avm.Requested && (packet.token.Length > 0 || !(packet.spatial.Requested || packet.bili.Requested || packet.external.Requested)))
                 return null;
             ConnectionSettingsStore.TryOrigin(packet.avmOrigin, out packet.avmOrigin);
             ConnectionSettingsStore.TryOrigin(packet.spatialOrigin, out packet.spatialOrigin);
+            if (packet.external.Requested)
+                ExternalSourceRules.TryNormalizeOrigin(packet.extOrigin, out packet.extOrigin);
             return packet;
         }
 
-        internal bool NeedsConsent(ConnectionSettingsStore store, bool loopbackTransport = false)
+        internal bool NeedsConsent(ConnectionSettingsStore store, bool loopbackTransport = false, ExternalSourceStore externalStore = null)
         {
             if (loopbackTransport && trustedUsb) return false;
             return !store.IsTrusted(desktop)
                 || (avm.Requested && (avmOrigin.Length == 0 || avmOrigin != store.AvmOrigin))
-                || (spatial.Requested && (spatialOrigin.Length == 0 || spatialOrigin != store.SpatialOrigin));
+                || (spatial.Requested && (spatialOrigin.Length == 0 || spatialOrigin != store.SpatialOrigin))
+                || (external.Requested && (extOrigin.Length == 0 || externalStore == null || extOrigin != externalStore.RemoteOrigin || ExternalSourceRules.NormalizeAuthMode(extAuthMode) != externalStore.RemoteAuthMode));
         }
 
         internal string ConsentText(string pairUrl)
@@ -96,6 +109,7 @@ namespace ABPlayer
             if (avm.Requested) lines.Add((avmEnabled == false ? "PC 文件夹服务" : "AVM 片匣") + (token.Length > 0 ? "与令牌" : "") + "   " + Display(avmOrigin));
             if (spatial.Requested) lines.Add("PC 3D 转换   " + Display(spatialOrigin));
             if (bili.Requested) lines.Add("B站账号同步（登录态）");
+            if (external.Requested) lines.Add("第三方源" + (extSecret.Length > 0 ? "与鉴权" : "") + "   " + Display(extOrigin));
             return string.Join("\n", lines);
         }
 
@@ -169,30 +183,48 @@ namespace ABPlayer
                 store.AvmEnabled = avmEnabled.Value;
                 network.ApplyConnectionSettings();
             }
-            if ((avm.Saved || spatial.Saved || bili.Saved) && !store.IsTrusted(desktop))
+            if (external.Requested)
+            {
+                bool extOk = false;
+                string extMsg = "";
+                yield return network.ExternalSources.VerifyRemoteEndpoint(extOrigin, extAuthMode, extSecret, (ok, msg) => { extOk = ok; extMsg = msg; });
+                external.Verified = extOk;
+                if (extOk)
+                {
+                    external.Saved = network.ExternalSources.TrySaveRemote(extName, extOrigin, extDialect, extAuthMode, extSecret, out var saveMsg);
+                    external.Message = external.Saved ? "" : saveMsg;
+                }
+                else
+                {
+                    external.Message = string.IsNullOrEmpty(extMsg) ? "第三方源验证失败" : extMsg;
+                }
+            }
+            if ((avm.Saved || spatial.Saved || bili.Saved || external.Saved) && !store.IsTrusted(desktop))
                 store.Trust(desktop);
         }
 
         internal JObject Receipt(string decision)
         {
-            bool ok = decision == "allow" && !avm.Failed && !spatial.Failed && !bili.Failed;
+            bool ok = decision == "allow" && !avm.Failed && !spatial.Failed && !bili.Failed && !external.Failed;
             string status = decision == "allow" ? (ok ? "applied" : "partial") : decision;
             string message = status switch
             {
                 "applied" => "同步成功",
                 "rejected" => "已拒绝本次同步",
                 "cancelled" => "本次同步已取消",
-                _ => avm.Failed ? avm.Message : spatial.Failed ? spatial.Message : bili.Message
+                _ => avm.Failed ? avm.Message : spatial.Failed ? spatial.Message : bili.Failed ? bili.Message : external.Message
             };
+            var results = new JObject
+            {
+                ["avm"] = avm.Receipt(), ["spatial"] = spatial.Receipt(), ["bilibili"] = bili.Receipt()
+            };
+            if (external.Requested) results["external_source"] = external.Receipt();
             return new JObject
             {
                 ["protocol_version"] = Protocol, ["session_id"] = sessionId,
                 ["desktop_id"] = desktopId, ["desktop_name"] = desktopName,
                 ["ok"] = ok, ["status"] = status, ["message"] = message,
-                ["results"] = new JObject
-                {
-                    ["avm"] = avm.Receipt(), ["spatial"] = spatial.Receipt(), ["bilibili"] = bili.Receipt()
-                }
+                ["results"] = results
             };
         }
     }

@@ -54,7 +54,7 @@ Shader "Cloud Sea/Sky And Clouds"
             #pragma multi_compile_instancing
             #include "CloudCommon.cginc"
 
-            // Height samples per ray through the cloud slab. Each costs two fetches.
+            // Height samples per ray. Only potential cloud hits need the detail texture.
             #define CLOUD_STEPS 8
 
             sampler2D _ShapeTex, _DetailTex;
@@ -89,14 +89,6 @@ Shader "Cloud Sea/Sky And Clouds"
                 return log2(max(1.0, footprint * 256.0 / float2(_ShapeScale, _DetailScale)));
             }
 
-            float SurfaceY(float2 xz, float2 lods, float detail, out float4 a, out float4 b)
-            {
-                a = tex2Dlod(_ShapeTex, float4((xz + _Wind.xy * _CloudTime) / _ShapeScale, 0, lods.x));
-                b = tex2Dlod(_DetailTex, float4((xz + _Wind.zw * _CloudTime) / _DetailScale, 0, lods.y));
-                float h = lerp(a.r, b.r, detail);
-                return lerp(_CloudBase, _CloudTop, pow(max(h, 1e-3), CoverageGamma()));
-            }
-
             float DetailAt(float t) { return _DetailAmount * exp(-t / _DetailReach); }
 
             float ShapeOnlyY(float2 xz, float lod)
@@ -127,11 +119,18 @@ Shader "Cloud Sea/Sky And Clouds"
                     float t = tTop + stepT * (s + 0.5);
                     float3 p = eye + d * t;
                     float detail = DetailAt(t);
-                    float4 a, b;
-                    float y = SurfaceY(p.xz, Lods(t * k), detail, a, b);
-                    float h = lerp(a.r, b.r, detail);
+                    float2 lods = Lods(t * k);
+                    float4 a = tex2Dlod(_ShapeTex, float4((p.xz + _Wind.xy * _CloudTime) / _ShapeScale, 0, lods.x));
+                    // Even a white detail texel cannot raise this sample into the cloud.
+                    // For gamma >= 1, pow(h, gamma) <= h throughout [0,1].
+                    float upper = max(lerp(a.r, 1.0, detail), 1e-3);
+                    UNITY_BRANCH if (gamma >= 1 && lerp(_CloudBase, _CloudTop, upper) + 0.001 < p.y) continue;
+                    float4 b = tex2Dlod(_DetailTex, float4((p.xz + _Wind.zw * _CloudTime) / _DetailScale, 0, lods.y));
+                    float h = max(lerp(a.r, b.r, detail), 1e-3);
+                    float y = lerp(_CloudBase, _CloudTop, pow(h, gamma));
+                    if (y <= p.y) continue;
                     float2 gh = lerp((a.gb * 2 - 1) * (_SlopeScale.x / _ShapeScale), (b.gb * 2 - 1) * (_SlopeScale.y / _DetailScale), detail);
-                    float2 g = gh * (span * gamma * pow(max(h, 1e-3), gamma - 1));
+                    float2 g = gh * (span * gamma * pow(h, gamma - 1));
                     float inside = (y - p.y) * rsqrt(1 + dot(g, g));
                     float density = saturate(inside / _Softness);
                     if (density <= 0) continue;
@@ -164,8 +163,8 @@ Shader "Cloud Sea/Sky And Clouds"
                 shadow *= saturate(1 - (ShapeOnlyY(pRep.xz + toSun * (_ShapeScale * 0.2), lod + 1.0) - (yRep + rise * _ShapeScale * 0.2)) / (span * 0.2));
                 shadow = lerp(1, shadow, _SelfShadow) * smoothstep(-0.04, 0.03, L.y);
 
-                half3 col = sunAcc * shadow + ambAcc + CloudFilmLight(pRep, float3(0, 1, 0), _FilmReach, _FilmLod) * (_FilmStrength * weight);
-                col += _CloudShade.rgb * (0.45 * T);
+                half3 col = (sunAcc * shadow + ambAcc)*ABPHouseLight(.035h) + CloudFilmLight(pRep, float3(0, 1, 0), _FilmReach, _FilmLod) * (_FilmStrength * weight);
+                col += _CloudShade.rgb * (0.45 * T)*ABPHouseLight(.035h);
                 col = lerp(col, horizon, 1 - exp(-tRep / _Haze));
 
                 if (eye.y > _MistHeight)
@@ -177,9 +176,12 @@ Shader "Cloud Sea/Sky And Clouds"
                         float mlod = log2(max(1.0, tm * k * 256.0 / _MistScale));
                         float m = tex2Dlod(_ShapeTex, float4((mp + _Wind.zw * (_CloudTime * 1.5)) / _MistScale + 0.37, 0, mlod)).a;
                         half mist = smoothstep(0.5, 0.85, m) * _MistAmount * exp(-tm / _MistReach);
-                        half3 mc = _CloudShade.rgb * 0.9 + _CloudSunColor.rgb * 0.3
-                                 + CloudFilmLight(float3(mp.x, _MistHeight, mp.y), float3(0, 1, 0), _FilmReach, _FilmLod) * (_FilmStrength * 1.3);
-                        col = lerp(col, lerp(mc, horizon, 1 - exp(-tm / _Haze)), mist);
+                        UNITY_BRANCH if (mist > 0)
+                        {
+                            half3 mc = (_CloudShade.rgb * 0.9 + _CloudSunColor.rgb * 0.3)*ABPHouseLight(.035h)
+                                     + CloudFilmLight(float3(mp.x, _MistHeight, mp.y), float3(0, 1, 0), _FilmReach, _FilmLod) * (_FilmStrength * 1.3);
+                            col = lerp(col, lerp(mc, horizon, 1 - exp(-tm / _Haze)), mist);
+                        }
                     }
                 }
                 return col;
@@ -187,14 +189,18 @@ Shader "Cloud Sea/Sky And Clouds"
             half3 UpperSky(float3 d, float3 eye, float pixel)
             {
                 half3 c = CloudSkyGradient(d);
-                float t = (_CirrusHeight - eye.y) / max(d.y, 0.01);
-                float2 p = eye.xz + d.xz * t + _Wind.xy * (_CloudTime * 4.0);
-                float lod = log2(max(1.0, t * pixel * rsqrt(max(d.y, 0.02)) * 256.0 / _CirrusScale));
-                float s = tex2Dlod(_DetailTex, float4(p / _CirrusScale, 0, lod)).a;
-                half amount = smoothstep(0.48, 0.82, s) * _CirrusAmount * smoothstep(0.015, 0.14, d.y) * (1 - smoothstep(0.55, 0.95, d.y));
-                float toward = CloudTowardSun(d);
-                half3 lit = lerp(_CloudHorizonAway.rgb * 1.15, _CloudSunColor.rgb * 0.85, toward * toward) + CloudSunGlow(d) * 0.6;
-                c = lerp(c, lit, amount);
+                half amount = 0;
+                UNITY_BRANCH if (d.y > 0.015 && d.y < 0.95)
+                {
+                    float t = (_CirrusHeight - eye.y) / max(d.y, 0.01);
+                    float2 p = eye.xz + d.xz * t + _Wind.xy * (_CloudTime * 4.0);
+                    float lod = log2(max(1.0, t * pixel * rsqrt(max(d.y, 0.02)) * 256.0 / _CirrusScale));
+                    float s = tex2Dlod(_DetailTex, float4(p / _CirrusScale, 0, lod)).a;
+                    amount = smoothstep(0.48, 0.82, s) * _CirrusAmount * smoothstep(0.015, 0.14, d.y) * (1 - smoothstep(0.55, 0.95, d.y));
+                    float toward = CloudTowardSun(d);
+                    half3 lit = lerp(_CloudHorizonAway.rgb * 1.15, _CloudSunColor.rgb * 0.85, toward * toward) + CloudSunGlow(d) * 0.6;
+                    c = lerp(c, lit, amount);
+                }
                 float angle = sqrt(max(2.0 * (1.0 - dot(d, _CloudSunDir.xyz)), 0.0));
                 half disc = 1 - smoothstep(0.0115 - pixel, 0.0115 + pixel, angle);
                 c += _CloudSunColor.rgb * (5.0 * disc * (1 - amount * 0.6));
@@ -207,25 +213,46 @@ Shader "Cloud Sea/Sky And Clouds"
                 float3 d = normalize(i.view);
                 float3 eye = _WorldSpaceCameraPos;
                 float pixel = max(length(fwidth(d)), 1e-4);
-                half3 horizon = CloudHorizonColor(d);
-                half3 c = d.y >= 0 ? UpperSky(d, eye, pixel) : CloudSea(d, eye, pixel, horizon);
-
                 float el = asin(clamp(d.y, -1, 1));
                 float aa = max(fwidth(el), 1e-4);
-                float top = CloudPeakElevation(atan2(d.x, d.z));
                 float base = -atan((eye.y - _CloudTop) / _PeakDistance);
-                half peak = (1 - smoothstep(top - aa, top + aa, el)) * smoothstep(base - 0.002, base + 0.008, el);
-                if (peak > 0)
+                // Highest peak (0.095 rad) plus 0.0077 rad of ridge detail and the AA fringe.
+                bool inRidge = el > base - 0.002 && el < 0.103 + aa;
+                half3 horizon = 0;
+                UNITY_BRANCH if (d.y < 0 || inRidge)
+                    horizon = CloudHorizonColor(d)*ABPHouseLight(.035h);
+                half3 c;
+                UNITY_BRANCH if (d.y >= 0)
+                    c = UpperSky(d, eye, pixel)*ABPHouseLight(.035h);
+                else
+                    c = CloudSea(d, eye, pixel, horizon);
+
+                UNITY_BRANCH if (inRidge)
                 {
-                    float rel = saturate((el - base) / max(top - base, 1e-4));
-                    float away = 1 - CloudTowardSun(d);
-                    half3 rock = _PeakColor.rgb + _CloudHorizonAway.rgb * (_Alpenglow * away * smoothstep(0.35, 1.0, rel));
-                    rock = lerp(rock, horizon, _PeakHaze * (1 - 0.6 * rel));
-                    c = lerp(c, rock, peak);
+                    float az = atan2(d.x, d.z);
+                    // CloudPeakElevation leaves a gap between -0.68 and 0.53 radians.
+                    float top = -1;
+                    UNITY_BRANCH if (az < -0.67 || az > 0.52) top = CloudPeakElevation(az);
+                    half peak = (1 - smoothstep(top - aa, top + aa, el)) * smoothstep(base - 0.002, base + 0.008, el);
+                    if (peak > 0)
+                    {
+                        float rel = saturate((el - base) / max(top - base, 1e-4));
+                        float away = 1 - CloudTowardSun(d);
+                        half3 rock = (_PeakColor.rgb + _CloudHorizonAway.rgb * (_Alpenglow * away * smoothstep(0.35, 1.0, rel)))*ABPHouseLight(.035h);
+                        rock = lerp(rock, horizon, _PeakHaze * (1 - 0.6 * rel));
+                        c = lerp(c, rock, peak);
+                    }
                 }
 
-                if (_CloudScreenCenter.w > 0.5)
-                    c += CloudFilmAverage() * (_FilmHaze * pow(saturate(dot(d, normalize(_CloudScreenCenter.xyz - eye))), 6.0));
+                float3 panel = _CloudScreenCenter.xyz - eye;
+                UNITY_BRANCH if (_CloudScreenCenter.w > 0.5 && dot(d, panel) > 0 && (!ABPFilmActive() || _ABPFilmFront.w != 0))
+                {
+                    float range = max(length(panel),.001);
+                    half3 haze = ABPFilmActive()
+                        ? ABPFilmSample(ABPFilmCoords(eye+d*range).xy, 2.1) * (.60h*ABPHouseLight(.32h)*_CloudScreenParams.x)
+                        : CloudFilmAverage();
+                    c += haze * (_FilmHaze * pow(saturate(dot(d, panel/range)), 6.0));
+                }
                 return half4(c, 1);
             }
             ENDCG

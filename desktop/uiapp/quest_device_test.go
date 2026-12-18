@@ -31,7 +31,7 @@ func questController(t *testing.T) *App {
 	t.Cleanup(a.Shutdown)
 	a.settings.TargetDeviceSerial = serial
 	a.devices, _ = a.adbClient.Devices(context.Background(), config.DefaultAppID)
-	if a.primaryDeviceLocked() == nil {
+	if adb.SelectQuest(a.devices, serial) == nil {
 		t.Fatal("selected Quest unavailable")
 	}
 	return a
@@ -168,7 +168,7 @@ func TestQuestPairing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ack, err := s.PushViaADB(ctx, a.adbClient, serial, config.DefaultAppID)
+	ack, err := s.PushViaADB(ctx, a.adbClient, serial, config.DefaultAppID, false)
 	if err != nil || !ack.OK || !ack.Results.Avm.Verified {
 		t.Fatalf("Keystore recovery failed: %s %v", ack.Status, err)
 	}

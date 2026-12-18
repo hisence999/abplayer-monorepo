@@ -13,17 +13,20 @@ namespace ABPlayer
         // are enlarged around the seated eye, preserving the centred field of view.
         public const float StreetScale = 2.65f;
         public static bool IsFixedVenueId(string id) =>
-            id == "exhibit-07" || id == "table-08" || id == "on-air" || id == "rain-crossing" ||
-            id == "lecture-301" || id == "starsea" || id == "emberlake";
+            id == ScreeningRoom.Id || id == "exhibit-07" || id == "table-08" || id == "on-air" || id == "rain-crossing" ||
+            id == "lecture-301" || id == "starsea" || id == "emberlake" || id == "skyline";
         public static float ScreenScaleFor(string id) => id switch
         {
+            ScreeningRoom.Id => ScreeningRoom.Scale,
             "starsea" => 5f,
             "rain-crossing" => StreetScale,
             "emberlake" => 1.5f,
+            "skyline" => 1.25f,
             _ => 1f
         };
         public static Vector3 ScreenCenterFor(string id)
         {
+            if (id == ScreeningRoom.Id) return ScreeningRoom.Centre;
             if (id == "lecture-301") return new Vector3(0f, 2.17f, 4.56f);
             if (id == "starsea") return new Vector3(0f, 7.125f, 18.8f);
             float scale = ScreenScaleFor(id);
@@ -33,17 +36,21 @@ namespace ABPlayer
         public const float ControlsScale = .68f * ControlsDistance / 1.32f;
         public MeshRenderer room;
         public MeshRenderer panel;
+        public MeshRenderer skylinePatrol, skylineCarrier, skylineClouds;
         public static FixedVenueAdapter Current { get; private set; }
         internal static event System.Action SeatChanged;
         internal bool SwitchingSeats { get; set; }
         internal float SteadyExposure { get; private set; }
         public static bool IsSeated => Current && Current.seated;
+        internal static bool IsConcertSeat => IsSeated && Current.concert;
         internal static float ActiveScreenScale => IsSeated ? Current.screenScale : 1f;
         internal static bool ProtectUI => Current && !Current.paused && Current.isActiveAndEnabled;
         public static Transform Screen => IsSeated ? Current.panel.transform : null;
 
         static readonly int Lighting = Shader.PropertyToID("_VenueLighting");
         static readonly int BroadcastLive = Shader.PropertyToID("_BroadcastLive");
+        static readonly int HouseLights = Shader.PropertyToID("_HouseLights");
+        static readonly int SkyMotion = Shader.PropertyToID("_SkyMotion");
         static readonly int DepthTest = Shader.PropertyToID("_ScreenZTest");
         Material video;
         Material photoMaterial;
@@ -56,7 +63,13 @@ namespace ABPlayer
         Transform parent;
         Renderer floating;
         FixedVenueControls controls;
-        bool seated, seatedPhoto, paused, feed, photo, wasHidden, studio, concert, camp;
+        bool seated, seatedPhoto, paused, feed, photo, wasHidden, studio, concert, camp, skyline;
+        float cinemaProgress, skyTime;
+        bool skylineStarted;
+        static readonly int House = Shader.PropertyToID("_House");
+        internal bool Screening { get; private set; }
+        internal float HouseLight { get; private set; } = 1;
+        float lastPlaying = -10f;
         bool MediaActive => feed || photo;
         Vector3 position, scale;
         Quaternion rotation;
@@ -73,7 +86,19 @@ namespace ABPlayer
             studio = context.Descriptor.id == "on-air";
             concert = context.Descriptor.id == "starsea";
             camp = context.Descriptor.id == "emberlake";
-            if (camp) tint = Color.black;
+            Screening = context.Descriptor.id == ScreeningRoom.Id;
+            lastPlaying = -10f;
+            HouseLight = 1f;
+            skyline = context.Descriptor.id == "skyline";
+            if (skyline)
+            {
+                AllowSkyDrift(skylineCarrier);
+                AllowSkyDrift(skylineClouds);
+            }
+            if (camp || skyline) tint = Color.black;
+            cinemaProgress = 0f;
+            skylineStarted = false;
+            skyTime = 0f;
             lighting = new MaterialPropertyBlock();
             panel.gameObject.layer = 0;
             panel.enabled = false;
@@ -91,6 +116,7 @@ namespace ABPlayer
         {
             if (!Current) return;
             Current.feed = playingView;
+            if (!playingView) Current.skylineStarted = false;
             Current.Bind();
         }
 
@@ -280,23 +306,112 @@ namespace ABPlayer
             }
             bool hasMedia = frame.HasVideo || hasPhoto;
             float k = 1f - Mathf.Exp(-Time.unscaledDeltaTime * 3.5f);
-            level = Mathf.Lerp(level, hasMedia && seated ? .61f : 1f, k);
+            float windowLevel = 1f;
+            if (skyline)
+            {
+                // Keep the first frame, transport and underlay in sync. Only the
+                // house lighting ramps. Pausing with a frame stays in cinema mode.
+                skylineStarted = feed && (skylineStarted || frame.HasVideo);
+                cinemaProgress = AdvanceHouseLights(cinemaProgress, seated && (skylineStarted || hasPhoto), Time.unscaledDeltaTime);
+                var lights = SkylineLights(cinemaProgress);
+                lighting.SetVector(HouseLights, lights);
+                // Freeze all sky motion once the glass is fully dimmed.
+                if (cinemaProgress < 1f) skyTime += Mathf.Min(.1f, Time.unscaledDeltaTime);
+                windowLevel = lights.y;
+                level = 1f;
+            }
+            else if (frame.UsePlaybackLighting) level = PlaybackLevel(frame.PlaybackBlend);
+            else level = Mathf.Lerp(level, hasMedia && seated ? .61f : 1f, k);
             Color target = frame.HasVideo && frame.FilmLinkEnabled
                 ? frame.AmbientColor * Mathf.Clamp01(frame.Luminance) : Color.black;
-            tint = camp ? FilterCampLight(tint, target, Time.unscaledDeltaTime) : Color.Lerp(tint, target, k);
-            // Preserve the authored key light at the player's default slider level.
-            float exposure = frame.EnvironmentBrightness / BrightnessController.DEFAULT_BRIGHTNESS;
-            if (exposure > 1f) exposure = 1f + (exposure - 1f) * .36f;
+            tint = camp || skyline ? FilterCampLight(tint, target, Time.unscaledDeltaTime) : Color.Lerp(tint, target, k);
+            // Never bring back the old full-screen tint when the spatial light stops.
+            if (!frame.HasVideo || !frame.FilmLinkEnabled) tint = Color.black;
+            float exposure = RoomExposure(frame.EnvironmentBrightness);
             var sync = Relighted.GetSyncShaderVariable();
             float photoImmersiveDim = seatedPhoto && sync ? Mathf.Lerp(1f, .52f, Mathf.Clamp01(sync.CurrentImmersive)) : 1f;
-            SteadyExposure = level * exposure * (1f - .16f * frame.ImmersiveRelightBlend) * photoImmersiveDim;
+            SteadyExposure = level * exposure * (1f - .16f * frame.HouseDimming) * photoImmersiveDim;
+            if (Screening)
+            {
+                if (seated && feed && player && player.IsPlaying.Value) lastPlaying = Time.unscaledTime;
+                bool rolling = feed && Time.unscaledTime - lastPlaying < .7f;
+                HouseLight = ScreeningRoom.Fade(HouseLight, seated && (hasMedia || rolling), rolling, Time.unscaledDeltaTime);
+                lighting.SetFloat(House, HouseLight);
+                // The room has separate circuits for the screen and the house.
+                // Do not apply the generic venue's automatic dimmer a second time.
+                SteadyExposure = exposure * photoImmersiveDim * (1f-.4f*frame.ImmersiveRelightBlend);
+            }
             float intensity = SteadyExposure * Mathf.Lerp(.18f, 1f, frame.ArrivalProgress);
+            // Match frosted UI captures to the window dimmer, without applying it
+            // to the room twice or continuously refreshing the cubemap when idle.
+            SteadyExposure *= windowLevel;
             lighting.SetVector(Lighting, new Vector4(tint.r, tint.g, tint.b, intensity));
+            if (skyline) ApplySkylineLayers(lighting, skyTime, cinemaProgress);
             if (studio)
                 lighting.SetFloat(BroadcastLive, seated && ((frame.HasVideo && player && player.IsPlaying.Value) || hasPhoto) ? 1f : 0f);
             if (concert || camp)
                 lighting.SetFloat(BroadcastLive, seated && (camp || hasMedia) ? 1f : 0f);
             room.SetPropertyBlock(lighting);
+        }
+
+        internal static float PlaybackLevel(float progress) => Mathf.Lerp(1f, .72f, progress);
+
+        // Preserve the authored key light at the player's default slider level.
+        internal static float RoomExposure(float brightness)
+        {
+            float exposure = brightness / BrightnessController.DEFAULT_BRIGHTNESS;
+            return exposure > 1f ? 1f + (exposure - 1f) * .36f : exposure;
+        }
+
+        public static float AdvanceHouseLights(float progress, bool watching, float elapsed) =>
+            Mathf.MoveTowards(progress, watching ? 1f : 0f, Mathf.Clamp(elapsed, 0, .1f) * .5f);
+
+        // The GPU shifts these unit quads. Include the entire drift in CPU culling.
+        static void AllowSkyDrift(MeshRenderer layer)
+        {
+            var drift = layer.sharedMaterial.GetVector("_Drift");
+            layer.localBounds = new Bounds(Vector3.zero,
+                new Vector3(1+2*Mathf.Abs(drift.x), 1+2*Mathf.Abs(drift.y), .01f));
+        }
+
+        // Keep the patrol's actual culling bounds on its path as the viewer turns.
+        // It passes between the distant weather and the near carrier.
+        public static Vector3 PatrolPosition(float t) => new Vector3(-74 + 121*t, EyeHeight + 17 + 13*t, 105);
+
+        // The same per-seat clock drives all photographic plates. A fully
+        // dimmed seat submits none of their transparent draws.
+        public void ApplySkylineLayers(MaterialPropertyBlock block, float seconds, float progress)
+        {
+            bool showing = progress < 1f;
+            float pass = Mathf.Repeat(seconds,37f)/10f;
+            bool passing = showing && pass > 0 && pass < 1;
+            if (skylinePatrol.enabled != passing) skylinePatrol.enabled = passing;
+            if (skylineCarrier.enabled != showing) skylineCarrier.enabled = showing;
+            if (skylineClouds.enabled != showing) skylineClouds.enabled = showing;
+            if (!showing) return;
+            var motion = new Vector4(Mathf.Sin(seconds*.113f), Mathf.Sin(seconds*.297f),
+                1f + .041f*Mathf.Sin(seconds*.68f), 1);
+            if (passing)
+            {
+                skylinePatrol.transform.localPosition = PatrolPosition(pass);
+                motion.w = Mathf.SmoothStep(0,1,Mathf.Min(pass,1-pass)*7);
+                block.SetVector(SkyMotion,motion);
+                skylinePatrol.SetPropertyBlock(block);
+                motion.w = 1;
+            }
+            block.SetVector(SkyMotion,motion);
+            skylineCarrier.SetPropertyBlock(block);
+            skylineClouds.SetPropertyBlock(block);
+        }
+
+        // Independently baked lamp, skyline and cool indirect light. A single
+        // reversible clock also handles rapidly closing and opening another film.
+        public static Vector4 SkylineLights(float progress)
+        {
+            float lamps = Mathf.SmoothStep(1f, .105f, progress / .63f);
+            float glass = Mathf.SmoothStep(1f, .205f, (progress - .18f) / .82f);
+            float fill = Mathf.SmoothStep(1f, .42f, progress);
+            return new Vector4(lamps, glass, fill, Mathf.SmoothStep(0f, 1f, progress));
         }
 
         // Shared by the live player and the editor's deterministic lighting checks.

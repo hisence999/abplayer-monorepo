@@ -71,6 +71,18 @@ namespace ABPlayer
         int surfaceEvent, boundResource;
         CommandBuffer surfaceCommands;
         public int NativeBuffersThisSelection { get; private set; }
+        internal bool PlaybackRequestedByUser => wantsPlay;
+        internal long DanmakuImagePtsMs
+        {
+            get
+            {
+                // The overlay's native 3D path can present a held image behind
+                // the lighting export. Only the mesh has a matching RGB slot.
+                if (OnDevice3DOverlayActive || pendingSeekTargetMs >= 0) return -1L;
+                if (OnDevice3DMeshActive && onDeviceDepth) return onDeviceDepth.ActiveSyncedPtsMs;
+                return lastNativeFramePtsMs;
+            }
+        }
 #if DEVELOPMENT_BUILD || UNITY_EDITOR
         public int NativeCreates { get; private set; }
         public int NativeChanges { get; private set; }
@@ -224,7 +236,7 @@ namespace ABPlayer
         public string PreferredQualityKey { get; private set; } = "auto";
         public event Action<PlaybackQualityTier> QualityChanged;
         public event Action FormatChanged;
-        float lastNativeAspect = 16f / 9f;
+        float lastNativeAspect;
 
         public string CurrentQualityApiParam => QualityApiParam(PreferredQuality);
         public string CurrentQualityKey => string.IsNullOrEmpty(PreferredQualityKey) ? QualityKeyForTier(PreferredQuality) : PreferredQualityKey;
@@ -860,13 +872,27 @@ namespace ABPlayer
         bool flatEnvHoleModeInitialized;
         public void SetVr180FlatPreviewEnabled(bool enabled) => SetProjection(enabled ? VideoProjection.Equirect180 : VideoProjection.Flat);
 
+        // Always start with the unmodified per-eye aspect. Changing packing, quality
+        // or projection must never scale a value that has already been corrected.
+        internal void RefreshDisplayAspect()
+        {
+            float aspect = lastNativeAspect;
+            if (vr180Preview) aspect = 14f / 9f;
+            else if (aspect <= .01f || !float.IsFinite(aspect)) aspect = 16f / 9f;
+            else if (StereoLayout != 0)
+            {
+                var manager = PlayerApp.GetVideoPlayerManager();
+                if (manager) aspect = manager.FlatStereoAspect(aspect);
+            }
+            AspectRatio.Value = aspect;
+        }
+
         public void SetProjection(VideoProjection projection)
         {
             if (projection != VideoProjection.Flat && (onDevice3DRequested || OnDevice3DActive))
                 RequestOnDevice3D(false, immediateExit: true);
             Projection = projection;
-            if (vr180Preview) AspectRatio.Value = 14f / 9f;
-            else if (lastNativeAspect > 0.01f && float.IsFinite(lastNativeAspect)) AspectRatio.Value = lastNativeAspect;
+            RefreshDisplayAspect();
             CallPlayerApi("SetProjection", (int)projection);
             ApplyPanoEyeRects();
             FormatChanged?.Invoke();
@@ -1034,6 +1060,7 @@ namespace ABPlayer
             panoDeadlineArmed = false;
             panoFrameReady = false;
             IsPanoMode.Value = false;
+            if (Projection == VideoProjection.Flat && StereoLayout != 0) RefreshDisplayAspect();
             FormatChanged?.Invoke();
             if (!IsAndroidPlayer) return;
             int version = ++panoVersion;
@@ -1145,7 +1172,7 @@ namespace ABPlayer
             if (changed && !IsAndroidPlayer && VideoTexture && VideoTexture.height > 0)
             {
                 lastNativeAspect = (float)VideoTexture.width / VideoTexture.height * (mode == 1 ? .5f : mode == 2 ? 2f : 1f);
-                if (!vr180Preview) AspectRatio.Value = lastNativeAspect;
+                RefreshDisplayAspect();
             }
             SyncStereoLayoutToMaterials();
             SyncFlatMonoHalfState(false);
@@ -1854,7 +1881,6 @@ namespace ABPlayer
                 if (status < 0) return;
                 retire = frame.id;
                 if (_playerAPI == null || !TryReadUpdate(_playerAPI.CallStatic<string>("ConsumeTextureTag", frame.id), out string meta)) return;
-                ParseNativeFrameMeta(meta);
                 if (!nativeTexture || nativeTexture.width != frame.width || nativeTexture.height != frame.height)
                 {
                     // The image is RGBA8 UNORM. ABPlayer lighting shaders receive the original encoded channels.
@@ -1877,6 +1903,7 @@ namespace ABPlayer
                 }
                 retire = boundResource;
                 boundResource = frame.id;
+                ParseNativeFrameMeta(meta);
                 NativeBuffersThisSelection++;
                 if (nativeSessionConfirmed || lastNativeFrameFullRgb || HasFrame)
                     PresentFrame(nativeTexture, allowPaused: HasFrame || onDevice3DRequested || OnDevice3DMeshActive);
@@ -1895,12 +1922,13 @@ namespace ABPlayer
         void ParseNativeFrameMeta(string meta)
         {
             lastNativeFrameFullRgb = false;
+            lastNativeFramePtsMs = -1L;
             if (string.IsNullOrEmpty(meta)) return;
             var parts = meta.Split(',');
             if (parts.Length >= 4)
             {
                 long.TryParse(parts[0], out lastNativeFrameSeq);
-                long.TryParse(parts[1], out lastNativeFramePtsMs);
+                if (long.TryParse(parts[1], out long pts)) lastNativeFramePtsMs = pts;
                 int.TryParse(parts[2], out lastNativeFrameGen);
                 lastNativeFrameFullRgb = parts[3] == "1";
             }
@@ -1964,7 +1992,7 @@ namespace ABPlayer
             {
                 if (float.IsNaN(aspect) || float.IsInfinity(aspect)) return;
                 lastNativeAspect = aspect;
-                AspectRatio.Value = vr180Preview ? 14f / 9f : aspect;
+                RefreshDisplayAspect();
             }
         }
 
@@ -1983,8 +2011,10 @@ namespace ABPlayer
             if (parts.Length != 2 || !int.TryParse(parts[0], out int w) || !int.TryParse(parts[1], out int h)) return;
             if (w <= 0 || h <= 0) return;
             bool wasUnsupported = IsOnDevice3DResolutionUnsupported;
+            bool dimensionsChanged = ActiveVideoWidth != w || ActiveVideoHeight != h;
             ActiveVideoWidth = w;
             ActiveVideoHeight = h;
+            if (dimensionsChanged && StereoLayout != 0) RefreshDisplayAspect();
             bool nowUnsupported = IsOnDevice3DResolutionUnsupported;
             if (nowUnsupported && (onDevice3DRequested || OnDevice3DOverlayActive))
             {

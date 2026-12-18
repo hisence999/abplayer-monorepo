@@ -1,0 +1,329 @@
+using System;
+using System.Globalization;
+
+namespace ABPlayer
+{
+    /// <summary>
+    /// Pure, Unity-free validation and routing helpers for external media-source providers.
+    /// Compiled into both the Unity project and Tools/PlaybackRules.Tests.
+    /// </summary>
+    public static class ExternalSourceRules
+    {
+        public const string SourceId = "ext_source";
+        public const string DefaultDisplayName = "第三方源";
+        public const string DialectTvCore1 = "tvcore-1";
+        public const string ProviderAction = "com.abplayer.action.MEDIA_PROVIDER";
+        public const string ProviderAuthAction = "com.abplayer.action.MEDIA_PROVIDER_AUTH";
+        public const string ProviderAuthModeExtra = "com.abplayer.extra.MODE_ID";
+        public const string AuthNone = "none";
+        public const string AuthPassword = "password";
+        public const string AuthBearer = "bearer";
+
+        public static string NormalizeAuthMode(string mode)
+        {
+            string m = (mode ?? "").Trim().ToLowerInvariant();
+            return m == AuthNone || m == AuthPassword || m == AuthBearer ? m : AuthPassword;
+        }
+
+        public static string NormalizeDialect(string dialect)
+        {
+            string d = (dialect ?? "").Trim().ToLowerInvariant();
+            return string.IsNullOrEmpty(d) ? DialectTvCore1 : d;
+        }
+
+        public static bool IsSupportedProtocolVersion(string version)
+        {
+            string v = (version ?? "").Trim();
+            if (v.Length == 0) return true;
+            return v.StartsWith("tvcore-", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool HasControlOrFormat(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (char.IsControl(c) || char.GetUnicodeCategory(c) == UnicodeCategory.Format)
+                    return true;
+            }
+            return false;
+        }
+
+        public static bool TryNormalizeOrigin(string raw, out string origin)
+        {
+            origin = "";
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string s = raw.Trim().TrimEnd('/');
+            if (s.Length == 0) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (char.IsWhiteSpace(c) || char.IsControl(c) || c == '@' || c == '\\')
+                    return false;
+            }
+            if (!s.Contains("://")) s = "http://" + s;
+            if (!Uri.TryCreate(s, UriKind.Absolute, out var uri)) return false;
+            if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return false;
+            if (uri.Host.Length == 0 || uri.Port <= 0 || uri.Port > 65535) return false;
+            if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
+            if (uri.AbsolutePath != "/" || uri.Query.Length != 0 || uri.Fragment.Length != 0) return false;
+            origin = uri.GetLeftPart(UriPartial.Authority);
+            return true;
+        }
+
+        public static bool IsLoopbackOrigin(string raw)
+        {
+            if (!TryNormalizeOrigin(raw, out var norm) || !Uri.TryCreate(norm, UriKind.Absolute, out var uri))
+                return false;
+            string h = (uri.Host ?? "").Trim().ToLowerInvariant();
+            return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]";
+        }
+
+        public static bool IsSameOrigin(string origin, string targetUrl)
+        {
+            if (string.IsNullOrWhiteSpace(origin) || string.IsNullOrWhiteSpace(targetUrl)) return false;
+            if (targetUrl.Contains("\\")) return false;
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out var baseUri) ||
+                !Uri.TryCreate(targetUrl, UriKind.Absolute, out var targetUri))
+                return false;
+            if (!string.IsNullOrEmpty(targetUri.UserInfo)) return false;
+            return string.Equals(baseUri.Scheme, targetUri.Scheme, StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(baseUri.Host, targetUri.Host, StringComparison.OrdinalIgnoreCase) &&
+                   baseUri.Port == targetUri.Port;
+        }
+
+        public static bool HasAllowedAuthOrigin(string origin, string mediaOrigin, string authMode, string targetUrl)
+        {
+            if (string.IsNullOrWhiteSpace(targetUrl)) return false;
+            if (!string.IsNullOrWhiteSpace(origin) && IsSameOrigin(origin, targetUrl))
+                return true;
+            return NormalizeAuthMode(authMode) == AuthBearer &&
+                   !string.IsNullOrWhiteSpace(mediaOrigin) &&
+                   IsLoopbackOrigin(mediaOrigin) &&
+                   IsSameOrigin(mediaOrigin, targetUrl);
+        }
+
+        public static string ResolveMediaUrl(string origin, string mediaOrigin, string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string trimmed = raw.Trim();
+            if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("//", StringComparison.Ordinal) ||
+                trimmed.StartsWith("/api/", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(mediaOrigin))
+                return ResolveUrl(origin, trimmed);
+            return ResolveUrl(mediaOrigin, trimmed);
+        }
+
+        public static string ResolveUrl(string origin, string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string trimmed = raw.Trim();
+            if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                return trimmed;
+            if (trimmed.StartsWith("//", StringComparison.Ordinal))
+            {
+                if (Uri.TryCreate(origin, UriKind.Absolute, out var o))
+                    return o.Scheme + ":" + trimmed;
+                return "https:" + trimmed;
+            }
+            if (trimmed.StartsWith("/", StringComparison.Ordinal) &&
+                Uri.TryCreate(origin, UriKind.Absolute, out var root) &&
+                Uri.TryCreate(root, trimmed, out var resolved) &&
+                (resolved.Scheme == Uri.UriSchemeHttp || resolved.Scheme == Uri.UriSchemeHttps))
+                return resolved.AbsoluteUri;
+            return "";
+        }
+
+        public static string TryParseCookieHeader(string setCookieHeader)
+        {
+            if (string.IsNullOrWhiteSpace(setCookieHeader))
+                return "";
+            var names = new System.Collections.Generic.List<string>();
+            var values = new System.Collections.Generic.List<string>();
+            int idx = 0, len = setCookieHeader.Length;
+            while (idx < len)
+            {
+                while (idx < len && (setCookieHeader[idx] == ' ' || setCookieHeader[idx] == ',' ||
+                    setCookieHeader[idx] == '\t' || setCookieHeader[idx] == '\r' || setCookieHeader[idx] == '\n'))
+                    idx++;
+                if (idx >= len) break;
+                int eq = setCookieHeader.IndexOf('=', idx);
+                int nextDelim = setCookieHeader.IndexOfAny(new[] { ',', '\r', '\n' }, idx);
+                if (eq < 0 || (nextDelim >= 0 && eq > nextDelim))
+                {
+                    idx = nextDelim < 0 ? len : nextDelim + 1;
+                    continue;
+                }
+                string name = setCookieHeader.Substring(idx, eq - idx).Trim();
+                int valEnd = setCookieHeader.IndexOfAny(new[] { ';', ',', '\r', '\n' }, eq + 1);
+                if (valEnd < 0) valEnd = len;
+                string val = setCookieHeader.Substring(eq + 1, valEnd - eq - 1).Trim();
+                bool deleted = false;
+                int scan = valEnd;
+                while (scan < len && setCookieHeader[scan] == ';')
+                {
+                    scan++;
+                    int attrStart = scan;
+                    bool seenExpiresComma = false;
+                    while (scan < len && setCookieHeader[scan] != ';' && setCookieHeader[scan] != '\r' && setCookieHeader[scan] != '\n')
+                    {
+                        if (setCookieHeader[scan] == ',')
+                        {
+                            string soFar = setCookieHeader.Substring(attrStart, scan - attrStart).TrimStart();
+                            if (!seenExpiresComma && soFar.StartsWith("expires=", StringComparison.OrdinalIgnoreCase))
+                            {
+                                seenExpiresComma = true;
+                                scan++;
+                                continue;
+                            }
+                            break;
+                        }
+                        scan++;
+                    }
+                    string attr = setCookieHeader.Substring(attrStart, scan - attrStart).Trim();
+                    if (attr.StartsWith("max-age=", StringComparison.OrdinalIgnoreCase) &&
+                        long.TryParse(attr.Substring(8).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long age) &&
+                        age <= 0)
+                        deleted = true;
+                }
+                bool validName = name.Length > 0 && name.IndexOfAny(new[] { ';', ',', ' ', '\t', '\r', '\n' }) < 0 && !HasControlOrFormat(name);
+                if (validName)
+                {
+                    int existing = names.IndexOf(name);
+                    if (deleted || val.Length == 0 || HasControlOrFormat(val))
+                    {
+                        if (existing >= 0) { names.RemoveAt(existing); values.RemoveAt(existing); }
+                    }
+                    else if (existing >= 0) values[existing] = val;
+                    else { names.Add(name); values.Add(val); }
+                }
+                idx = scan < len ? scan + 1 : len;
+            }
+            if (names.Count == 0) return "";
+            var sb = new System.Text.StringBuilder();
+            for (int i = 0; i < names.Count; i++)
+            {
+                if (i > 0) sb.Append("; ");
+                sb.Append(names[i]).Append('=').Append(values[i]);
+            }
+            return sb.ToString();
+        }
+
+        public static string TryParseCookieValue(string setCookieHeader, string cookieName)
+        {
+            if (string.IsNullOrWhiteSpace(setCookieHeader) || string.IsNullOrWhiteSpace(cookieName))
+                return "";
+            string target = cookieName.Trim() + "=";
+            // Handle single or comma-merged Set-Cookie headers safely without splitting on Expires dates.
+            int idx = 0;
+            while (idx < setCookieHeader.Length)
+            {
+                int found = setCookieHeader.IndexOf(target, idx, StringComparison.Ordinal);
+                if (found < 0) return "";
+                bool atBoundary = found == 0;
+                if (!atBoundary)
+                {
+                    int prev = found - 1;
+                    while (prev >= 0 && setCookieHeader[prev] == ' ') prev--;
+                    atBoundary = prev < 0 || setCookieHeader[prev] == ',';
+                }
+                if (atBoundary)
+                {
+                    int start = found + target.Length;
+                    int end = setCookieHeader.IndexOfAny(new[] { ';', ',', '\r', '\n' }, start);
+                    if (end < 0) end = setCookieHeader.Length;
+                    string val = setCookieHeader.Substring(start, end - start).Trim();
+                    if (val.Length > 0 && !HasControlOrFormat(val)) return val;
+                }
+                idx = found + target.Length;
+            }
+            return "";
+        }
+
+        public static string BuildItemUri(string modeId, string itemId, string routeId = "", int episodeIndex = -1)
+        {
+            string m = Uri.EscapeDataString((modeId ?? "").Trim());
+            string id = Uri.EscapeDataString((itemId ?? "").Trim());
+            if (episodeIndex < 0 && string.IsNullOrEmpty(routeId))
+                return $"ext:{m}/{id}";
+            string r = Uri.EscapeDataString((routeId ?? "").Trim());
+            return $"ext:{m}/{id}/{r}/{episodeIndex}";
+        }
+
+        public static bool TryParseItemUri(string uri, out string modeId, out string itemId, out string routeId, out int episodeIndex)
+        {
+            modeId = "";
+            itemId = "";
+            routeId = "";
+            episodeIndex = -1;
+            if (string.IsNullOrWhiteSpace(uri) || !uri.StartsWith("ext:", StringComparison.Ordinal))
+                return false;
+            string rest = uri.Substring(4);
+            string[] parts = rest.Split('/');
+            if (parts.Length < 2) return false;
+            modeId = Uri.UnescapeDataString(parts[0]);
+            itemId = Uri.UnescapeDataString(parts[1]);
+            if (parts.Length >= 4)
+            {
+                routeId = Uri.UnescapeDataString(parts[2]);
+                int.TryParse(parts[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out episodeIndex);
+            }
+            return !string.IsNullOrEmpty(modeId) && !string.IsNullOrEmpty(itemId);
+        }
+
+        public static string MimeTypeForStreamType(string streamType)
+        {
+            string s = (streamType ?? "").Trim().ToLowerInvariant();
+            if (s == "hls") return "application/x-mpegURL";
+            if (s == "dash") return "application/dash+xml";
+            return "";
+        }
+
+        public static bool IsPortraitAspect(string aspect, bool isVertical)
+        {
+            if (isVertical) return true;
+            string a = (aspect ?? "").Trim();
+            return a == "2:3" || a == "3:4" || a == "9:16";
+        }
+
+        public static bool SupportsAuthMode(bool hasAuthUi, string[] authModes, bool canImport, string modeId)
+        {
+            if (!hasAuthUi || string.IsNullOrWhiteSpace(modeId)) return false;
+            if (authModes == null || authModes.Length == 0) return canImport;
+            string target = modeId.Trim();
+            for (int i = 0; i < authModes.Length; i++)
+            {
+                string entry = (authModes[i] ?? "").Trim();
+                if (entry.Length > 0 && string.Equals(entry, target, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        public static bool ShouldShowModeAuth(bool signedIn, bool needsLogin, bool canQr, bool hasQrCap, bool supportsProviderAuth) =>
+            signedIn || supportsProviderAuth || canQr || hasQrCap || needsLogin;
+
+        public static bool IsVideoMode(string group, string[] capabilities)
+        {
+            string g = (group ?? "").Trim().ToLowerInvariant();
+            if (g == "read_listen") return false;
+            if (capabilities != null && capabilities.Length > 0)
+            {
+                bool hasReader = false;
+                bool hasOther = false;
+                for (int i = 0; i < capabilities.Length; i++)
+                {
+                    string c = (capabilities[i] ?? "").Trim().ToLowerInvariant();
+                    if (c == "reader") hasReader = true;
+                    else if (c == "home" || c == "catalog" || c == "short_drama") hasOther = true;
+                }
+                if (hasReader && !hasOther) return false;
+            }
+            return true;
+        }
+    }
+}

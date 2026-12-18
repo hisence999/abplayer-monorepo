@@ -55,9 +55,11 @@ public final class BiliAccountBridge {
     private static final String KEYSTORE_PROVIDER = "AndroidKeyStore";
     private static final String COOKIE_ALIAS = "com.abplayer.xr.bili.cookies.v1";
     private static final String AVM_ALIAS = "com.abplayer.vr.avm.token.v1";
+    private static final String EXT_SOURCE_ALIAS = "com.abplayer.vr.ext.source.v1";
     private static final String PREFS_NAME = "abplayer_bili_account_v1";
     private static final String PREFS_KEY_JAR = "cookie_jar_enc";
     private static final String PREFS_KEY_AVM = "avm_token_enc";
+    private static final String PREFS_KEY_EXT_SOURCE = "ext_source_enc";
     private static final String TRANSFORMATION = "AES/GCM/NoPadding";
     private static final int GCM_IV_LENGTH = 12;
     private static final int GCM_TAG_BITS = 128;
@@ -128,6 +130,15 @@ public final class BiliAccountBridge {
 
     public static String loadAvmCredential(Context context) {
         SecretLoadResult res = loadSecretWithStatus(context, PREFS_KEY_AVM, AVM_ALIAS);
+        return "ok".equals(res.status) ? res.value : "";
+    }
+
+    public static boolean saveExternalSourceCredential(Context context, String credential) {
+        return saveSecret(context, PREFS_KEY_EXT_SOURCE, EXT_SOURCE_ALIAS, credential);
+    }
+
+    public static String loadExternalSourceCredential(Context context) {
+        SecretLoadResult res = loadSecretWithStatus(context, PREFS_KEY_EXT_SOURCE, EXT_SOURCE_ALIAS);
         return "ok".equals(res.status) ? res.value : "";
     }
 

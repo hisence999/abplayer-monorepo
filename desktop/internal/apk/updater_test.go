@@ -155,6 +155,19 @@ func TestDiscoverLocalAPK(t *testing.T) {
 	if foundSib == nil || foundSib.Path != sib || foundSib.Name != "ABPlayer-Release.apk" || !foundSib.Adjacent {
 		t.Fatalf("expected sibling release APK to take priority: %+v", foundSib)
 	}
+	if discoverPicoAPKIn(exeDir) != nil {
+		t.Fatal("offered Quest sibling for PICO")
+	}
+	pico := filepath.Join(exeDir, "ABPlayer-PICO.apk")
+	if err := os.WriteFile(pico, []byte("pico"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := discoverPicoAPKIn(exeDir); got == nil || !got.Adjacent || got.Path != pico {
+		t.Fatal("missing PICO sibling", got)
+	}
+	if got := discoverLocalAPKIn("", "", pico); got != nil {
+		t.Fatal("Quest reused a remembered PICO path", got)
+	}
 }
 
 func TestLatestDesktopEntry(t *testing.T) {

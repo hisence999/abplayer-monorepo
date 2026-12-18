@@ -44,6 +44,8 @@ Shader "Crystal Grotto/Rock"
                 half4 baked : TEXCOORD2;
                 half2 tag : TEXCOORD3;
                 half4 lightDir : TEXCOORD4;
+                half4 fog : TEXCOORD5;
+                half4 filmWave : TEXCOORD6;
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
@@ -59,11 +61,15 @@ Shader "Crystal Grotto/Rock"
                 o.baked = v.color;
                 o.tag = v.uv.xy;
                 o.lightDir = half4(UnityObjectToWorldDir(v.uv1.xyz), v.uv1.w);
+                half wave = GrottoWave(o.world);
+                o.fog = GrottoFog(o.world, wave);
+                o.filmWave = half4(GrottoFilmIrradiance(o.world, o.normal) * _FilmLight, wave);
                 return o;
             }
 
             half4 frag(Raster i) : SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float3 view = i.world - _WorldSpaceCameraPos;
                 float dist = length(view);
                 if (i.tag.x > 1.5)
@@ -93,9 +99,9 @@ Shader "Crystal Grotto/Rock"
 
                 half facing = saturate(dot(nb, i.lightDir.xyz)) * 1.8h;
                 half shade = lerp(1.0h, facing, i.lightDir.w * _Directional);
-                half3 light = i.baked.rgb * (_CrystalLight * GrottoGlowLevel(0.0, i.world) * shade)
-                            + GrottoFilmIrradiance(i.world, nb) * _FilmLight
-                            + _MoonColor.rgb * GrottoMoonlight(i.world, nb) + _Ambient;
+                half3 light = i.baked.rgb * (_CrystalLight * GrottoGlowLevel(0.0, i.filmWave.a) * shade)
+                            + i.filmWave.rgb
+                            + (_MoonColor.rgb * GrottoMoonlight(i.world, nb) + _Ambient) * ABPHouseLight(.14h);
                 half3 c = albedo * light * i.baked.a;
 
                 // Glowing moss lives in the cracks along the shore and on the lower walls.
@@ -103,10 +109,11 @@ Shader "Crystal Grotto/Rock"
                 {
                     half moss = i.tag.y * smoothstep(0.62h, 0.95h, s.a) * (0.3h + s.r * 0.7h) * _MossAmount;
                     if (moss > 0.001h)
-                        c += GrottoTint(_MossColor.rgb) * (moss * GrottoGlowLevel(s.g * 3.0, i.world) * 0.1h);
+                        c += GrottoTint(_MossColor.rgb, i.world) * (moss * GrottoGlowLevel(s.g * 3.0, i.filmWave.a) * 0.1h);
                 }
-                return GrottoOutput(GrottoFog(c, i.world, dist));
-            }            ENDCG
+                return GrottoOutput(c, i.fog);
+            }
+            ENDCG
         }
     }
 }

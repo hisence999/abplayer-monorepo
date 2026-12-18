@@ -24,7 +24,8 @@ Shader "Crystal Grotto/Pool"
     }
     SubShader
     {
-        Tags { "Queue"="Geometry+10" "RenderType"="Opaque" "IgnoreProjector"="True" }
+        // Mask the submerged floor before its triplanar rock shading runs.
+        Tags { "Queue"="Geometry+3" "RenderType"="Opaque" "IgnoreProjector"="True" }
         Pass
         {
             CGPROGRAM
@@ -41,7 +42,16 @@ Shader "Crystal Grotto/Pool"
 
             // uv.x: water depth at the vertex in metres, negative where the rock is above the water.
             struct Vertex { float4 vertex : POSITION; float4 uv : TEXCOORD0; UNITY_VERTEX_INPUT_INSTANCE_ID };
-            struct Raster { float4 pos : SV_POSITION; float3 world : TEXCOORD0; float depth : TEXCOORD1; UNITY_VERTEX_OUTPUT_STEREO };
+            struct Raster
+            {
+                float4 pos : SV_POSITION;
+                float3 world : TEXCOORD0;
+                float depth : TEXCOORD1;
+                half4 fog : TEXCOORD2;
+                half4 incidentWave : TEXCOORD3;
+                half4 diffuseLevel : TEXCOORD4;
+                UNITY_VERTEX_OUTPUT_STEREO
+            };
 
             Raster vert(Vertex v)
             {
@@ -52,6 +62,10 @@ Shader "Crystal Grotto/Pool"
                 o.pos = UnityObjectToClipPos(v.vertex);
                 o.world = mul(unity_ObjectToWorld, v.vertex).xyz;
                 o.depth = v.uv.x;
+                half wave = GrottoWave(o.world);
+                o.fog = GrottoFog(o.world, wave);
+                o.incidentWave = half4(GrottoIncident(o.world), wave);
+                o.diffuseLevel = half4(GrottoFilmIrradiance(o.world, float3(0, 1, 0)), GrottoGlowLevel(0.4, wave));
                 return o;
             }
 
@@ -66,6 +80,9 @@ Shader "Crystal Grotto/Pool"
                     float age = frac(phase);
                     float2 h = GrottoHash22(float2(floor(phase), k * 13.0 + 5.0));
                     float2 o = xz - (_PoolShape.xy + (h * 2 - 1) * _PoolShape.zw * 0.6);
+                    // Outside the ring the Gaussian is below 0.000001.
+                    float bound = age * 1.8 + 0.85;
+                    UNITY_BRANCH if (dot(o, o) > bound * bound) continue;
                     float d = length(o) + 1e-4;
                     float x = d - age * 1.8;
                     float ring = exp(-x * x * 20.0) * (1 - age) * (1 - age);
@@ -92,6 +109,7 @@ Shader "Crystal Grotto/Pool"
 
             half4 frag(Raster i) : SV_Target
             {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 float t = _GrottoTime;
                 float2 xz = i.world.xz;
                 float2 slope = ((tex2D(_RippleTex, xz * 0.21 + t * float2(0.012, 0.007)).xy * 2 - 1) * 0.6
@@ -109,21 +127,23 @@ Shader "Crystal Grotto/Pool"
                 half fres = 0.02h + 0.98h * pow(1 - cosT, 5);
                 fres = lerp(fres, 1, _Mirror);
 
-                half level = GrottoGlowLevel(0.4, i.world);
+                half level = i.diffuseLevel.a;
                 half3 env = GrottoEnvironment(R, _Blur + dist * 0.05) * level;
                 half4 film = GrottoScreenStreak(i.world, R, _FilmBlur + length(slope) * 0.8, _FilmMinLod, 0.9, 0.3);
                 half3 reflection = env * (1 - film.a * _FilmCover) + film.rgb * _FilmReflect;
 
                 half depth = max(i.depth, 0);
-                half3 body = _Deep.rgb * 0.05h + GrottoTint(_Shallow.rgb) * (exp(-depth * 6.0) * 0.04h * level)
-                           + GrottoFilmIrradiance(i.world, float3(0, 1, 0)) * 0.03h;
+                half3 incident = i.incidentWave.rgb;
+                half3 body = _Deep.rgb * 0.05h + GrottoLitTint(_Shallow.rgb, incident) * (exp(-depth * 6.0) * 0.04h * level)
+                           + i.diffuseLevel.rgb * 0.03h;
                 half3 c = body * (1 - fres) + reflection * fres;
 
                 half n = tex2D(_NoiseTex, xz * 0.6 + t * 0.02).r;
                 half shore = exp(-depth / _ShoreWidth) * (0.4h + n);
-                half stir = 0.25h + crest * 4.0h + GrottoWave(i.world) * 3.0h + _GrottoPulse.y * 2.0h;
-                c += GrottoTint(_Shore.rgb) * (shore * level * 0.35h) + GrottoTint(_Plankton.rgb) * (Plankton(xz, t) * stir * _GrottoGlow.x);
-                return GrottoOutput(GrottoFog(c, i.world, dist));
+                half stir = 0.25h + crest * 4.0h + i.incidentWave.a * 3.0h + _GrottoPulse.y * 2.0h;
+                c += GrottoLitTint(_Shore.rgb, incident) * (shore * level * 0.35h)
+                   + GrottoLitTint(_Plankton.rgb, incident) * (Plankton(xz, t) * stir * _GrottoGlow.x);
+                return GrottoOutput(c, i.fog);
             }
             ENDCG
         }

@@ -315,6 +315,29 @@ final class SpatialAudioProcessor extends BaseAudioProcessor {
     static final class Renderers extends DefaultRenderersFactory {
         Renderers(Context context) { super(context); }
 
+        @Override protected androidx.media3.exoplayer.mediacodec.MediaCodecAdapter.Factory getCodecAdapterFactory() {
+            var factory = super.getCodecAdapterFactory();
+            return config -> {
+                if (!config.codecInfo.mimeType.startsWith("video/")) return factory.createAdapter(config);
+                var fmt = config.format;
+                int transfer = fmt.colorInfo == null ? -1 : fmt.colorInfo.colorTransfer;
+                boolean hdr = transfer == android.media.MediaFormat.COLOR_TRANSFER_ST2084 ||
+                        transfer == android.media.MediaFormat.COLOR_TRANSFER_HLG;
+                if (hdr && android.os.Build.VERSION.SDK_INT >= 31) {
+                    var mediaFormat = new android.media.MediaFormat(config.mediaFormat);
+                    mediaFormat.setInteger(android.media.MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                            android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+                    var sdr = androidx.media3.exoplayer.mediacodec.MediaCodecAdapter.Configuration
+                            .createForVideoDecoding(config.codecInfo, mediaFormat, fmt, config.surface, config.crypto);
+                    try { return factory.createAdapter(sdr); }
+                    catch (IllegalArgumentException | IllegalStateException | java.io.IOException failure) {
+                        android.util.Log.w("VideoOutput", "Codec refused SDR request, retrying source transfer", failure);
+                    }
+                }
+                return factory.createAdapter(config);
+            };
+        }
+
         @Override protected AudioSink buildAudioSink(Context context, boolean enableFloatOutput, boolean enableAudioTrackPlaybackParams) {
             return new DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(enableFloatOutput)

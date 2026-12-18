@@ -6,6 +6,8 @@ namespace ABPlayer
     public struct EnvironmentFilmFrame
     {
         public bool HasVideo;
+        internal Texture2D PhotoSource;
+        internal bool HasLinkedImage => FilmLinkEnabled && (HasVideo || PhotoSource);
         public bool FilmLinkEnabled;
         public RenderTexture FilmMirrorTexture;
         public int FilmMirrorWidth;
@@ -20,6 +22,38 @@ namespace ABPlayer
         public float ArrivalProgress;
         public bool ImmersiveRelightEnabled;
         public float ImmersiveRelightBlend;
+
+        internal bool UsePlaybackLighting;
+        internal float PlaybackBlend;
+
+        // Derive both levels from the same slider without writing back to it.
+        // At zero the catalog stays navigable. At full power there is still
+        // headroom between the house lights and the light from the screen.
+        internal void ApplyPlaybackLighting(float progress)
+        {
+            UsePlaybackLighting = true;
+            PlaybackBlend = Mathf.Clamp01(progress);
+            float slider = Mathf.Clamp01(EnvironmentBrightness);
+            float idle = Mathf.Lerp(BrightnessController.DEFAULT_BRIGHTNESS, 1f, slider);
+            EnvironmentBrightness = Mathf.Lerp(idle, .76f * slider, PlaybackBlend);
+            ImmersiveRelightBlend *= PlaybackBlend;
+            ImmersiveRelightEnabled &= PlaybackBlend > 0f;
+        }
+
+        // Immersion leaves less steady light even at the top of the slider.
+        // At the bottom, preserve the near-black room and independent emitter.
+        internal float HouseDimming
+        {
+            get
+            {
+                float dark = 1f - Mathf.Clamp01(EnvironmentBrightness);
+                float square = dark * dark;
+                float blend = Mathf.Clamp01(ImmersiveRelightBlend);
+                if (UsePlaybackLighting)
+                    return .08f * PlaybackBlend + blend * (.19f + .73f * square * square);
+                return blend * square * square;
+            }
+        }
     }
 
     public readonly struct EnvironmentEnterContext
@@ -60,6 +94,9 @@ namespace ABPlayer
         public virtual float MinimumEyeHeight => 0f;
 
         public virtual void OnEnvironmentEnter(in EnvironmentEnterContext context) { }
+        // While the outgoing view still fully covers the destination, returning
+        // false defers both the reveal and the first glass capture by one frame.
+        internal virtual bool PrepareReveal() => true;
         public virtual void OnEnvironmentFrame(in EnvironmentFilmFrame frame) { }
         public virtual void OnFilmLinkChanged(bool enabled) { }
         public virtual void OnEnvironmentPausedForPano(bool paused) { }

@@ -47,7 +47,7 @@ DEPTH_ENGINE_EXPORTS = {
     "Java_com_abplayer_xr_NativeDepthPipeline_nativeSetWakeupCallback",
 }
 JNI = "Java_com_abplayer_xr_PlayerAPI_SendHardwareBufferToNative"
-CORE = {"PlayerAPI", "VideoOutput", "HardwareFrames", "NativeDepthPipeline", "AbPlayerActivity", "ExternalLaunchParser", "BiliAccountBridge",
+CORE = {"PlayerAPI", "VideoOutput", "HardwareFrames", "NativeDepthPipeline", "AbPlayerActivity", "ExternalLaunchParser", "ExternalProviderBridge", "BiliAccountBridge",
         "BiliWebLoginBridge", "SpatialAudio", "SpatialAudioProcessor", "SpatialDsp"}
 MEDIA3 = {"androidx.media3.exoplayer.ExoPlayer", "androidx.media3.exoplayer.hls.HlsMediaSource",
           "androidx.media3.exoplayer.dash.DashMediaSource",
@@ -227,6 +227,8 @@ def check_manifest(apk, debug, expected_code=None, expected_name=None):
     require(version_name.strip(), "missing versionName")
     require(expected_name is None or version_name == expected_name,
             f"versionName {version_name!r}, expected {expected_name!r}")
+    require(any(n.get(ANDROID + "name") == "com.abplayer.action.MEDIA_PROVIDER"
+                for n in root.findall("queries/intent/action")), "missing media provider query")
     app = root.find("application")
     require(app is not None, "missing application")
     require((app.get(ANDROID + "debuggable", "false") == "true") == debug, "manifest build type mismatch")
@@ -684,6 +686,10 @@ def audit(path, debug, expected_code=None, expected_name=None):
         require(all(m in shader for m in (b"uFlatten", b"uFxOriginOffset", b"videoAlpha", b"uOutput",
                                           b"uOnDevice3D", b"uWarpMapTex", b"uCutGuardTex", b"uDepthMix")),
                 "incomplete flat video shader")
+        begin, end = b"// BEGIN_HDR_TO_SDR", b"// END_HDR_TO_SDR"
+        require(shader.count(begin) == shader.count(end) == 1 and
+                shader.index(begin) < shader.find(b"uniform float uHdrTransfer;") < shader.find(b"vec3 toSdr(") < shader.index(end),
+                "missing shared HDR conversion for video, held Y/UV and depth")
         source = PROJECT / "Assets/Plugins/Android/ABPlayerMedia3~/FlatVideo.frag"
         if source.is_file():
             require(shader == source.read_bytes(), "packaged shader differs from source")
@@ -725,12 +731,15 @@ def audit(path, debug, expected_code=None, expected_name=None):
                          for m in startup["root"])
         require(has_replay == debug, "replay startup registration mismatch")
         required = {JAVA_NAMESPACE + "." + name for name in CORE} | MEDIA3
+        required.add(JAVA_NAMESPACE + ".DecodeCapabilities")
         classes = set()
         words = RETIRED + ("performancetestruninfo", "performancetestrunsettings") + (() if debug else ("abplayer-loopback-fixture", ":18791", ":18792"))
         markers = [(w, w.lower().encode(enc)) for w in words for enc in ("utf8", "utf-16le", "utf-16be")]
         allowed_dev_addrs = dev_default_addresses(PROJECT) if debug else set()
         dev_addr_members = {UNITY + "Managed/Metadata/global-metadata.dat", ABI + "libil2cpp.so"}
         dex_count = 0
+        provider_symbols = {"discoverProvidersJson", "bindProvider", "getBoundStateJson", "trimMemory",
+                            "unbindProvider", "saveExternalSourceCredential", "loadExternalSourceCredential"}
         pairing_symbols = {PAIRING_SCHEME, "SetPairingPrompt", "OnPairingKey", "OnExternalConfigJson",
                            "TakePendingConfigJson", "AcknowledgeConfig", "saveAvmCredential", "loadAvmCredential"}
         for name in sorted(names):
@@ -748,9 +757,11 @@ def audit(path, debug, expected_code=None, expected_name=None):
             if re.fullmatch(r"classes(?:[2-9]\d*|1\d+)?\.dex", name):
                 classes.update(dex_classes(data))
                 pairing_symbols = {s for s in pairing_symbols if s.encode() + b"\0" not in data}
+                provider_symbols = {s for s in provider_symbols if s.encode() + b"\0" not in data}
                 dex_count += 1
         require(not pairing_symbols, "missing Android pairing symbols: " + str(sorted(pairing_symbols)))
         require(required <= classes, "missing DEX class definitions: " + str(sorted(required - classes)))
+        require(not provider_symbols, "missing media provider methods: " + str(sorted(provider_symbols)))
         require((JAVA_NAMESPACE + ".OutputProbe" in classes) == debug, "Java output probe build type mismatch")
         recorder = {JAVA_NAMESPACE + ".debugrec." + n for n in ("ScreenRecorder", "ScreenRecordActivity", "ScreenRecordService", "VrApiLogcatCollector")}
         declared = {n.get(ANDROID + "name") for n in [*app.findall("activity"), *app.findall("service")]}

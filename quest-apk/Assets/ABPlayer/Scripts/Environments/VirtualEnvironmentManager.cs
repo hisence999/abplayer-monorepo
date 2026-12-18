@@ -38,6 +38,7 @@ namespace ABPlayer
         GameObject activeEnvironmentInstance;
         VirtualEnvironmentAdapter activeAdapter;
         EnvironmentFilmSampler filmSampler;
+        readonly EnvironmentFilmLight filmLight = new();
         EnvironmentScreenHole screenHole;
         VirtualEnvironmentTransition transition;
         VirtualEnvironmentGlassCapture glassCapture;
@@ -238,6 +239,8 @@ namespace ABPlayer
         {
             if (!next || next.isPassthrough || next == activeDescriptor || IsTransitioning) return;
             RequestPrefab(next);
+            if (transition && activeDescriptor && !activeDescriptor.isPassthrough && !activeDescriptor.usesRoomWindows)
+                transition.WarmStorage();
         }
 
         void RequestPrefab(VirtualEnvironmentDescriptor next)
@@ -305,6 +308,7 @@ namespace ABPlayer
             if (transition.IsTransitioning)
             {
                 var destination = transition.Destination;
+                if (destination == activeDescriptor && activeAdapter && !activeAdapter.PrepareReveal()) return true;
                 if (!transition.Advance(destination != targetDescriptor)) return false;
                 if (destination.isPassthrough && destination == targetDescriptor) ApplyEnvironmentCore(destination, null);
                 if (activeDescriptor == targetDescriptor) FinishSelection();
@@ -314,7 +318,12 @@ namespace ABPlayer
 
             var next = targetDescriptor;
             if (next == activeDescriptor) return false;
-            if (prefabLoad != null && !prefabLoad.isDone) return false;
+            bool loading = prefabLoad != null && !prefabLoad.isDone;
+            // Capture one face per frame while loading, leaving the old world
+            // live. A stale or incomplete capture can never start a reveal.
+            bool needsSnapshot = !next.isPassthrough && !activeDescriptor.isPassthrough && !activeDescriptor.usesRoomWindows;
+            if (needsSnapshot && !transition.PrepareSource(glassCapture, ResolveEyePosition(), loading)) return true;
+            if (loading) return true;
             var prefab = prefabLoad?.asset as GameObject;
             if (!next.isPassthrough && !prefab)
             {
@@ -325,9 +334,6 @@ namespace ABPlayer
                 FinishSelection();
                 return false;
             }
-
-            if (!next.isPassthrough && !activeDescriptor.isPassthrough && !activeDescriptor.usesRoomWindows &&
-                !transition.PrepareSource(glassCapture, ResolveEyePosition())) return true;
 
             RequestPrefab(null);
             float transitionFloorY = ResolveFloorY(prefab);
@@ -390,7 +396,10 @@ namespace ABPlayer
                 PlayerPrefs.Save();
             }
             if (!enabled)
+            {
                 filmSampler?.ReleaseMirror();
+                filmLight.Stop();
+            }
             if (activeAdapter)
                 activeAdapter.OnFilmLinkChanged(enabled);
             FilmLinkChanged?.Invoke(enabled);
@@ -474,6 +483,14 @@ namespace ABPlayer
             var ctx = new EnvironmentEnterContext(next, activeEnvironmentInstance.transform, this);
             activeAdapter.OnEnvironmentEnter(in ctx);
             activeAdapter.OnFilmLinkChanged(filmLinkEnabled);
+            // The sea can start as a dome before its window scan arrives. Keep
+            // those first draws under the cover too. Never defer the movie panel
+            // in a fixed venue. Crystal Grotto owns its own arrival wave.
+            if (transition && transition.Destination == next &&
+                (activeAdapter is MistMeadowAdapter || activeAdapter is MistMeadowWheatAdapter ||
+                 activeAdapter is CloudSeaAdapter || activeAdapter is ObsidianLakeAdapter ||
+                 activeAdapter is PelagicAdapter))
+                transition.StageMaterials(activeEnvironmentInstance);
             Debug.Log($"[ABPlayerEnv] Active: {next.id} (passthrough=False)");
 
             if (hiddenForPano)
@@ -496,6 +513,7 @@ namespace ABPlayer
 
         void UnloadActiveInstance()
         {
+            filmLight.Stop();
             if (activeAdapter)
             {
                 try { activeAdapter.OnEnvironmentExit(); }
@@ -532,8 +550,10 @@ namespace ABPlayer
 
                 if (inPano)
                 {
+                    filmLight.Stop();
                     filmSampler?.ReleaseMirror();
                     glassCapture?.ReleaseRenderTextures();
+                    if (transition) transition.DiscardSource();
                 }
                 else if (IsVirtualEnvironmentEffectivelyVisible && !RoomWindowsVisible && glassCapture && activeDescriptor)
                 {
@@ -542,42 +562,81 @@ namespace ABPlayer
             }
         }
 
+        PlaybackLighting playbackLighting;
+
+        internal static void ConfigureLighting(ref EnvironmentFilmFrame frame, VirtualEnvironmentDescriptor scene,
+            float playback, bool inViewer)
+        {
+            // Ocean windows change the stencil, not the virtual sea's lighting.
+            // A late scan can open or close them without changing the descriptor.
+            if (!scene.isPassthrough && scene.id != ScreeningRoom.Id && scene.id != "skyline")
+                frame.ApplyPlaybackLighting(playback);
+            else if (!inViewer && !frame.HasVideo && !frame.PhotoSource)
+            {
+                frame.EnvironmentBrightness = BrightnessController.DEFAULT_BRIGHTNESS;
+                frame.ImmersiveRelightEnabled = false;
+                frame.ImmersiveRelightBlend = 0f;
+            }
+        }
+
+        internal struct PlaybackLighting
+        {
+            bool started;
+            float progress;
+
+            // Wait for the first visible frame. A pause, seek, next episode or
+            // decoder swap inside the player must not turn the lights back on.
+            internal float Step(bool inViewer, bool hasImage, float delta)
+            {
+                started = hasImage || (started && inViewer);
+                progress = Mathf.MoveTowards(progress, started ? 1f : 0f, Mathf.Clamp(delta, 0f, .05f) / .65f);
+                return Mathf.SmoothStep(0f, 1f, progress);
+            }
+        }
+
         void LateUpdate()
         {
             if (!initialized || hiddenForPano) return;
             bool captureBusy = IsTransitioning && TickTransition();
-            if (!IsVirtualEnvironmentEffectivelyVisible || !activeDescriptor) return;
-
             if (!player) player = MyVulkanSurfacePlugin.Instance;
+            var home = CatalogHomeView.Instance;
+            bool photoOpen = home && home.IsPhotoOpen;
+            var photoSource = photoOpen ? home.PhotoLightSource : null;
+            bool hasVideo = !photoOpen && player && player.HasFrame && player.VideoTexture &&
+                !Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying();
+            // Track the first frame even in passthrough, so entering a venue
+            // midway through a film does not flash the catalog lights.
+            bool inViewer = photoOpen || PlayerApp.GetViewModel()?.CurrentView.Value?.IsFeedStream == true;
+            float playback = playbackLighting.Step(inViewer, hasVideo || photoSource, Time.unscaledDeltaTime);
+            if (!IsVirtualEnvironmentEffectivelyVisible || !activeDescriptor)
+            {
+                filmLight.Stop();
+                return;
+            }
+
             if (!passthroughRelight && Relighted.Instance)
                 passthroughRelight = Relighted.Instance.GetComponentInChildren<PassThroughRelight>(true);
 
             var screen = Relighted.GetScreenTransform();
-            bool hasVideo = player && player.HasFrame && player.VideoTexture &&
-                !Relighted.GetNotInFeedOrJustSwitchedToAFeedButNoVideoPlaying();
-            if (!hasVideo && CatalogHomeView.Instance?.IsPhotoOpen == true)
+            if (photoOpen)
             {
                 screen = FixedVenueAdapter.IsSeated
                     ? FixedVenueAdapter.Screen
-                    : CatalogHomeView.Instance.PhotoScreenTransform;
+                    : home.PhotoScreenTransform;
             }
 
             RenderTexture mirror = null;
             int mirrorWidth = 0;
             float mirrorAverageLod = 0f;
 
-            if (hasVideo && filmLinkEnabled && activeDescriptor.supportsFilmLink && activeDescriptor.requiresFilmMirrorTexture)
+            if ((hasVideo || photoSource) && filmLinkEnabled && activeDescriptor.supportsFilmLink && activeDescriptor.requiresFilmMirrorTexture)
             {
-                if (filmSampler != null && filmSampler.Sample(player, activeDescriptor.filmMirrorSize))
+                if (filmSampler != null && filmSampler.Sample(player, activeDescriptor.filmMirrorSize, photoSource))
                 {
                     mirror = filmSampler.Texture;
                     mirrorWidth = filmSampler.Width;
                     mirrorAverageLod = filmSampler.AverageLod;
                 }
-            }
-            else if (!filmLinkEnabled || !hasVideo)
-            {
-                // Keep allocated mirror only while video is actively feeding it? Releasing only on exit avoids churn on seek/pause.
             }
 
             Color ambient = passthroughRelight ? passthroughRelight.AmbientTint : Color.black;
@@ -600,12 +659,13 @@ namespace ABPlayer
             bool immersiveRelight = Relighted.GetImmersiveRelightMode();
             float relightBlend = sync ? Mathf.Clamp01(sync.CurrentRelightBlend) : (immersiveRelight ? 1f : 0f);
             float envBrightness = Mathf.Clamp01(Relighted.GetExternalIntensity());
-            if (!hasVideo && CatalogHomeView.Instance?.IsPhotoOpen == true && !FixedVenueAdapter.IsSeated && sync)
+            if (photoOpen && !FixedVenueAdapter.IsSeated && sync)
                 envBrightness *= Mathf.Lerp(1f, 0.55f, Mathf.Clamp01(sync.CurrentImmersive));
 
             var frame = new EnvironmentFilmFrame
             {
                 HasVideo = hasVideo,
+                PhotoSource = photoSource,
                 FilmLinkEnabled = filmLinkEnabled && activeDescriptor.supportsFilmLink,
                 FilmMirrorTexture = mirror,
                 FilmMirrorWidth = mirrorWidth,
@@ -623,6 +683,8 @@ namespace ABPlayer
                 ImmersiveRelightBlend = relightBlend
             };
 
+            ConfigureLighting(ref frame, activeDescriptor, playback, inViewer);
+            filmLight.Tick(player, in frame, activeDescriptor.id == "emberlake");
             if (activeAdapter)
                 activeAdapter.OnEnvironmentFrame(in frame);
 
@@ -637,7 +699,8 @@ namespace ABPlayer
             if (glassCapture && !captureBusy && !showingWindows)
             {
                 var fixedRoom = activeAdapter as FixedVenueAdapter;
-                if (fixedRoom && IsTransitioning) return;
+                // Do not capture a partially staged room for the frosted UI.
+                if (IsTransitioning && (fixedRoom || (transition && transition.NormalizedProgress < .2f))) return;
                 bool hasConsumer = (Time.frameCount - lastGlassConsumerFrame) <= 2;
                 bool allowSteady = hasConsumer && !PassthroughFrostedPanel.IsHeadMovingNow();
                 bool dynamicLight = hasVideo && filmLinkEnabled && activeDescriptor.supportsFilmLink;
@@ -703,6 +766,8 @@ namespace ABPlayer
             var net = PlayerApp.GetNetworkManager();
             return net != null && net.Connections != null && net.Connections.IsPreview;
         }
+
+        void OnDisable() => filmLight.Dispose();
 
         void OnDestroy()
         {

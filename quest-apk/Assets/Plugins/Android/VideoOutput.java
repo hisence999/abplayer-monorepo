@@ -34,7 +34,7 @@ final class VideoOutput {
         volatile int layout, width, height;
         volatile float pixelRatio = 1;
         private final ArrayDeque<long[]> times = new ArrayDeque<>();
-        int texture;
+        int texture, hdrTransfer;
         private SurfaceTexture decoder;
         private Surface surface;
         final float[] matrix = new float[16];
@@ -58,9 +58,10 @@ final class VideoOutput {
             this.layout = layout;
         }
         String tag(String value) { return track + '\u001f' + content + '\u001f' + session + '\u001f' + value; }
-        synchronized void metadata(long releaseNs, long ptsUs) {
+        // Codec metadata may arrive ahead of the image. Keep transfer and PTS together.
+        synchronized void metadata(long releaseNs, long ptsUs, int transfer) {
             if (times.size() == 32) times.removeFirst();
-            times.addLast(new long[] {releaseNs, ptsUs / 1000});
+            times.addLast(new long[] {releaseNs, ptsUs / 1000, transfer});
         }
         synchronized void retargetRequestedMs(long positionMs) {
             requestedMs = Math.max(0L, positionMs);
@@ -150,7 +151,20 @@ final class VideoOutput {
             long now = System.nanoTime();
             long relNs = nearest[0];
             frameReleaseNs = (relNs > 0L && Math.abs(now - relNs) <= 1_000_000_000L) ? relNs : now;
+            hdrTransfer = shaderTransfer((int) nearest[2]);
             return nearest[1];
+        }
+        private int shaderTransfer(int transfer) {
+            // A decoder that honoured the SDR request must bypass the shader conversion.
+            if (transfer == android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO) return 0;
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                int actual = android.hardware.DataSpace.getTransfer(decoder.getDataSpace());
+                if (actual != android.hardware.DataSpace.TRANSFER_UNSPECIFIED)
+                    return actual == android.hardware.DataSpace.TRANSFER_ST2084 ? 1 :
+                           actual == android.hardware.DataSpace.TRANSFER_HLG ? 2 : 0;
+            }
+            return transfer == android.media.MediaFormat.COLOR_TRANSFER_ST2084 ? 1 :
+                   transfer == android.media.MediaFormat.COLOR_TRANSFER_HLG ? 2 : 0;
         }
         float aspect() {
             return width * pixelRatio / Math.max(1, height) * (layout == 1 ? .5f : layout == 2 ? 2f : 1f);
@@ -177,7 +191,8 @@ final class VideoOutput {
         "uTexel","uTransform","uTransition","uOutput","uImmersive","uSliderValue","uPreviewMode","uPreviewHorizontalFov","uFlatten","uFxOriginOffset","uPanoDisparity","uPanoZoom","uRelightBlend",
         "uWarpMapTex","uCutGuardTex","uOnDevice3D","uDepthMix","uWarpScale","uWarpBias","uWarpTexSize",
         "uHeldFrame","uHeldY","uHeldUV","uSyncPulse","uSyncWave","uOutwardPad","uAlphaA","uAlphaB","uMonoHalf"};
-    private int program, position, blurLocation;
+    private int program, position, blurLocation, hdrLocation;
+    private String hdrSource;
     private Input active, candidate;
     private Input depthOwner;
     private boolean panoMode, flatEnabled, unityRgbEnabled, unityRgbHighRes;
@@ -346,6 +361,7 @@ final class VideoOutput {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(context.getAssets().open("abplayer/FlatVideo.frag"), "UTF-8"))) {
             for (String line; (line=reader.readLine())!=null;) source.append(line).append('\n');
         }
+        hdrSource = source.substring(source.indexOf("// BEGIN_HDR_TO_SDR"), source.indexOf("// END_HDR_TO_SDR"));
         int vertex = shader(GL_VERTEX_SHADER,"attribute vec2 aPosition; varying vec2 vTexCoord; void main(){gl_Position=vec4(aPosition,0.,1.); vTexCoord=vec2(aPosition.x,-aPosition.y)*0.5+0.5;}");
         int fragment = shader(GL_FRAGMENT_SHADER,source.toString());
         int linked = glCreateProgram();
@@ -357,7 +373,8 @@ final class VideoOutput {
         for (int i=0;i<NAMES.length;i++) uniform[i]=glGetUniformLocation(program,NAMES[i]);
         position=glGetAttribLocation(program,"aPosition");
         blurLocation=glGetUniformLocation(program,"uBlurStrength");
-        depthPipeline = new NativeDepthPipeline(context, isEs3, quad, (state, backend, profile, detail) ->
+        hdrLocation=glGetUniformLocation(program,"uHdrTransfer");
+        depthPipeline = new NativeDepthPipeline(context, isEs3, quad, hdrSource, (state, backend, profile, detail) ->
             events.depthStateChanged(depthOwner, state, backend, profile, detail), depthWakeupBridge);
         refreshDisplayTiming();
         try {
@@ -1033,6 +1050,7 @@ final class VideoOutput {
         boolean useMonoHalf = canUseFlatMonoHalf(output, input, useHeld) && w >= 4;
         int drawW = useMonoHalf ? (w / 2) : w;
         current(target); glViewport(0,0,drawW,h); glUseProgram(program);
+        glUniform1f(hdrLocation, useHeld ? 0f : input.hdrTransfer);
         glActiveTexture(GL_TEXTURE0); glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,input.texture);
         glVertexAttribPointer(position,2,GL_FLOAT,false,0,quad); glEnableVertexAttribArray(position);
         glUniform1i(uniform[0],0);
@@ -1567,9 +1585,10 @@ final class VideoOutput {
             "uniform samplerExternalOES uOesTex;\n" +
             "uniform mat4 uTransform;\n" +
             "varying vec2 vUv;\n" +
+            "// COLOR_TRANSFER\n" +
             "void main() {\n" +
             "    vec2 oesUv = (uTransform * vec4(vUv.x, 1.0 - vUv.y, 0.0, 1.0)).xy;\n" +
-            "    vec3 rgb = texture2D(uOesTex, oesUv).rgb;\n" +
+            "    vec3 rgb = toSdr(texture2D(uOesTex, oesUv).rgb);\n" +
             "    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n" +
             "    gl_FragColor = vec4(y, 0.0, 0.0, 1.0);\n" +
             "}\n";
@@ -1579,11 +1598,12 @@ final class VideoOutput {
             "uniform samplerExternalOES uOesTex;\n" +
             "uniform mat4 uTransform;\n" +
             "varying vec2 vUv;\n" +
+            "// COLOR_TRANSFER\n" +
             "void main() {\n" +
             "    // Half-res UV texel centers sit exactly between 2x2 source pixels; hardware GL_LINEAR\n" +
             "    // averages all 4 source texels in 1 tap (4x fewer OES fetches, mathematically identical).\n" +
             "    vec2 oesUv = (uTransform * vec4(vUv.x, 1.0 - vUv.y, 0.0, 1.0)).xy;\n" +
-            "    vec3 rgb = texture2D(uOesTex, oesUv).rgb;\n" +
+            "    vec3 rgb = toSdr(texture2D(uOesTex, oesUv).rgb);\n" +
             "    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n" +
             "    float cb = (rgb.b - y) * (1.0 / 1.8556) + 0.5;\n" +
             "    float cr = (rgb.r - y) * (1.0 / 1.5748) + 0.5;\n" +
@@ -1602,18 +1622,20 @@ final class VideoOutput {
         Slot[] slots = new Slot[0];
         int count;
         int width, height, uvWidth, uvHeight;
-        private int copyYProg, copyYPos, copyYOes, copyYTransform;
-        private int copyUvProg, copyUvPos, copyUvOes, copyUvTransform;
+        private int copyYProg, copyYPos, copyYOes, copyYTransform, copyYHdr;
+        private int copyUvProg, copyUvPos, copyUvOes, copyUvTransform, copyUvHdr;
         private final int[] lookupPair = new int[2];
 
         private void ensurePrograms() {
             if (copyYProg != 0 && copyUvProg != 0) return;
-            copyYProg = link(HELD_QUAD_VS, COPY_Y_FS);
+            copyYProg = link(HELD_QUAD_VS, COPY_Y_FS.replace("// COLOR_TRANSFER", hdrSource));
+            copyYHdr = glGetUniformLocation(copyYProg, "uHdrTransfer");
             copyYPos = glGetAttribLocation(copyYProg, "aPosition");
             copyYOes = glGetUniformLocation(copyYProg, "uOesTex");
             copyYTransform = glGetUniformLocation(copyYProg, "uTransform");
 
-            copyUvProg = link(HELD_QUAD_VS, COPY_UV_FS);
+            copyUvProg = link(HELD_QUAD_VS, COPY_UV_FS.replace("// COLOR_TRANSFER", hdrSource));
+            copyUvHdr = glGetUniformLocation(copyUvProg, "uHdrTransfer");
             copyUvPos = glGetAttribLocation(copyUvProg, "aPosition");
             copyUvOes = glGetUniformLocation(copyUvProg, "uOesTex");
             copyUvTransform = glGetUniformLocation(copyUvProg, "uTransform");
@@ -1730,6 +1752,7 @@ final class VideoOutput {
             glBindFramebuffer(GL_FRAMEBUFFER, s.yFbo);
             glViewport(0, 0, width, height);
             glUseProgram(copyYProg);
+            glUniform1f(copyYHdr, input.hdrTransfer);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, input.texture);
             glVertexAttribPointer(copyYPos, 2, GL_FLOAT, false, 0, quad);
@@ -1741,6 +1764,7 @@ final class VideoOutput {
             glBindFramebuffer(GL_FRAMEBUFFER, s.uvFbo);
             glViewport(0, 0, uvWidth, uvHeight);
             glUseProgram(copyUvProg);
+            glUniform1f(copyUvHdr, input.hdrTransfer);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, input.texture);
             glVertexAttribPointer(copyUvPos, 2, GL_FLOAT, false, 0, quad);

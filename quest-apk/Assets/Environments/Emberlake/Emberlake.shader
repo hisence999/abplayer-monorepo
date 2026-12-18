@@ -25,6 +25,7 @@ Shader "ABPlayer/Emberlake"
             #pragma fragment frag
             #pragma multi_compile_instancing
             #include "UnityCG.cginc"
+            #include "../EnvironmentFilmLight.cginc"
             sampler2D _MainTex, _Detail;
             half4 _VenueLighting;
             float _CampClock;
@@ -44,6 +45,8 @@ Shader "ABPlayer/Emberlake"
                 float4 uv : TEXCOORD0;
                 half4 rgb : TEXCOORD1;
                 float4 data : TEXCOORD2;
+                float3 world : TEXCOORD3;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
                 UNITY_VERTEX_OUTPUT_STEREO
             };
 
@@ -51,6 +54,7 @@ Shader "ABPlayer/Emberlake"
             {
                 UNITY_SETUP_INSTANCE_ID(v);
                 Output o;
+                UNITY_TRANSFER_INSTANCE_ID(v,o);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(o);
                 float t = _CampClock < 0 ? _Time.y : _CampClock;
                 float3 p = v.pos.xyz;
@@ -61,10 +65,15 @@ Shader "ABPlayer/Emberlake"
                 // small, slower band, independent of the movie and the night sky.
                 float pulse = 1+.042*sin(3.13*t)+.025*sin(5.43*t+.3)+.013*sin(8.9*t+1.71);
                 o.data = float4(t,pulse,v.cue.x,v.cue.w);
+                // Let the coals remain warm, without making the tent and
+                // lake as bright as the fire. Scale film and fire separately.
+                o.rgb.rgb *= ABPHouseLight(style>=6 ? .27h : .14h);
                 if (style==0 || style==2)
                 {
                     if (v.cue.w == -1 && _BroadcastLive < .5) p = float3(0,3.94,6.1);
-                    o.rgb.rgb += v.cue.rgb*pulse + _VenueLighting.rgb*v.color.a*.148h;
+                    half3 film = ABPFilmActive() ? ABPFilmSpill(mul(unity_ObjectToWorld,v.pos).xyz) : _VenueLighting.rgb;
+                    o.rgb.rgb += v.cue.rgb*pulse*ABPHouseLight(.22h) +
+                        film*(v.color.a*.148h+_ABPFilmImmersion*(.12h+.35h*v.color.a));
                     o.data.z = saturate(1.27-length(p.xz-float2(-1.63,2.02))*2.46);
                 }
                 else if (style==1)
@@ -84,9 +93,10 @@ Shader "ABPlayer/Emberlake"
                     float life = frac(t*v.cue.y+v.cue.x);
                     p.y += v.cue.z*life;
                     p.xz += float2(life*v.cue.w-.057*life*life,.02*sin(t+v.cue.x*50)*life);
-                    o.rgb.rgb = half3(1,.286,.038)*smoothstep(.18,.49,life)*
+                    o.rgb.rgb = half3(1,.286,.038)*ABPHouseLight(.26h)*smoothstep(.18,.49,life)*
                         (1-smoothstep(.52,.97,life))*(.48+.38*sin(v.cue.x*61+1.9*t));
                 }
+                o.world = mul(unity_ObjectToWorld,float4(p,1)).xyz;
                 o.pos = UnityObjectToClipPos(float4(p,1));
                 return o;
             }
@@ -113,6 +123,8 @@ Shader "ABPlayer/Emberlake"
 
             half4 frag(Output i) : SV_Target
             {
+                UNITY_SETUP_INSTANCE_ID(i);
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(i);
                 int style = (int)_Style;
                 float t = i.data.x;
                 float2 uv = i.uv.xy;
@@ -126,10 +138,12 @@ Shader "ABPlayer/Emberlake"
                     half3 sky = half3(.011,.033,.092)*light.b;
                     half3 fire = half3(5,1.81,.43)*light.r*i.data.y;
                     half3 fill = half3(1.45,.64,.21)*light.g;
-                    half3 spill = _VenueLighting.rgb*i.rgb.a*light.b*.24h;
+                    half3 film = ABPFilmActive() ? ABPFilmDiffuse(i.world,float3(0,1,0))*1.8h : _VenueLighting.rgb;
+                    half3 spill = film*i.rgb.a*light.b*.24h;
                     half3 dirt = tex2D(_MainTex,uv).rgb;
                     half mono = dot(dirt,half3(.34,.43,.23));
-                    color = lerp(dirt,mono.xxx,.56h)*(sky+fire+fill+spill);
+                    color = lerp(dirt,mono.xxx,.56h)*(sky*ABPHouseLight(.12h)+(fire+fill)*ABPHouseLight(.19h)+
+                        spill*(1+_ABPFilmImmersion)+film*(.18h*_ABPFilmImmersion*light.b));
                 }
                 else if (style==2)
                 {
@@ -137,7 +151,7 @@ Shader "ABPlayer/Emberlake"
                     half ash = tex2D(_Detail,uv*float2(4.9,1.85)).g;
                     half heat = i.data.z*(.72h+.45h*ash)*i.data.y;
                     half seam = 1-smoothstep(.032h,.145h,bark.r);
-                    color = bark*i.rgb.rgb + half3(1,.135,.012)*seam*heat*heat;
+                    color = bark*i.rgb.rgb + half3(1,.135,.012)*seam*heat*heat*ABPHouseLight(.26h);
                 }
                 else if (style==4)
                 {
@@ -150,13 +164,19 @@ Shader "ABPlayer/Emberlake"
                     // Sampling the film itself would make bright cuts legible twice.
                     half band = 1-smoothstep(.7,2.95,abs(xz.x+wave.x*.91));
                     half streak = saturate(.47h+wave.y*1.43h);
-                    half3 spill = _VenueLighting.rgb*band*streak*streak*blur*.183h;
+                    half3 film = _VenueLighting.rgb;
+                    UNITY_BRANCH if (ABPFilmActive() && band > 0 && streak > 0)
+                    {
+                        float3 n = UnityObjectToWorldNormal(normalize(float3(wave.x*.14,1,wave.y*.24)));
+                        film = .46h*ABPFilmSpill(i.world) + ABPFilmSheen(i.world,n,.36);
+                    }
+                    half3 spill = film*band*streak*streak*blur*.183h;
                     half nearWater = 1-smoothstep(12,32,length(xz));
-                    color = mirror*lerp(half3(.60,.71,.90),half3(.46,.56,.66),nearWater) +
-                            half3(.002,.004,.008)*streak*nearWater+spill;
+                    color = mirror*ABPHouseLight(.14h)*lerp(half3(.60,.71,.90),half3(.46,.56,.66),nearWater) +
+                            half3(.002,.004,.008)*streak*nearWater*ABPHouseLight(.14h)+spill*(1+1.25h*_ABPFilmImmersion);
                 }
                 else if (style==6)
-                    color = plume(uv,t,i.data.z)*i.data.w;
+                    color = plume(uv,t,i.data.z)*i.data.w*ABPHouseLight(.32h);
                 else if (style==5 || style==9)
                 {
                     half4 tex = tex2D(_MainTex,uv);
@@ -180,7 +200,7 @@ Shader "ABPlayer/Emberlake"
                     color = tex2D(_MainTex,uv).rgb*i.rgb.rgb;
                     if (style==3) color = lerp(color,half3(.001,.002,.006),i.data.z);
                 }
-                return half4(color*_VenueLighting.w,alpha);
+                return half4(color*lerp(_VenueLighting.w,max(_VenueLighting.w,.38h+.25h*_VenueLighting.w),_ABPFilmImmersion),alpha);
             }
             ENDCG
         }

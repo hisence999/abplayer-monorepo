@@ -96,7 +96,7 @@ func (a *App) TraySnapshot() TraySnapshot {
 	}
 	switch {
 	case dev != nil:
-		snap.QuestLine = fmt.Sprintf("头显：%s · USB 已连接", dev.Model)
+		snap.QuestLine = fmt.Sprintf("头显：%s · USB 已连接", dev.DisplayModel())
 	case ws.active && ws.peerIP != "":
 		snap.QuestLine = fmt.Sprintf("头显：局域网在线 (%s)", ws.peerIP)
 	case ws.ready:

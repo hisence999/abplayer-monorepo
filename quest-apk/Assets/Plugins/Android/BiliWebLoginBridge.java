@@ -331,14 +331,16 @@ public final class BiliWebLoginBridge {
             if (action == 0) {
                 touchDownTimeMs = now;
                 motionAction = MotionEvent.ACTION_DOWN;
-            } else if (action == 1) {
-                if (touchDownTimeMs <= 0L) touchDownTimeMs = now;
-                motionAction = MotionEvent.ACTION_MOVE;
             } else {
-                if (touchDownTimeMs <= 0L) touchDownTimeMs = now;
-                motionAction = MotionEvent.ACTION_UP;
+                if (touchDownTimeMs <= 0L) return;
+                if (action == 1) motionAction = MotionEvent.ACTION_MOVE;
+                else if (action == 2) motionAction = MotionEvent.ACTION_UP;
+                else if (action == 3) motionAction = MotionEvent.ACTION_CANCEL;
+                else return;
             }
             MotionEvent ev = MotionEvent.obtain(touchDownTimeMs, now, motionAction, px, py, 0);
+            if (motionAction == MotionEvent.ACTION_UP || motionAction == MotionEvent.ACTION_CANCEL)
+                touchDownTimeMs = 0L;
             try {
                 webView.dispatchTouchEvent(ev);
             } finally {
@@ -606,6 +608,7 @@ public final class BiliWebLoginBridge {
     }
 
     private static void destroyOnUiThread(boolean wipeCookies) {
+        touchDownTimeMs = 0L;
         MAIN_HANDLER.removeCallbacks(CAPTURE_TICK);
         if (webView != null) {
             try {

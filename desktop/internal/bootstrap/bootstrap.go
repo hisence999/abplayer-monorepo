@@ -375,7 +375,7 @@ func serviceRequirements(name string) (string, []string) {
 	case "spatial":
 		return "PC 3D 转换", []string{"fastapi", "uvicorn", "torch", "cv2", "timm", "yt_dlp", "win32crypt", "win32security"}
 	case "avm":
-		return "AVM 片匣", []string{"fastapi", "uvicorn", "PIL", "bs4", "send2trash.win.modern", "win32com.shell"}
+		return "AVM 片匣", []string{"fastapi", "uvicorn", "PIL", "bs4", "send2trash.win.modern", "win32com.shell", "pywin32_bootstrap", "win32file"}
 	}
 	return "", nil
 }
@@ -440,7 +440,7 @@ func (r *RuntimeManager) EnsureServiceVenv(ctx context.Context, serviceDir, venv
 	installedOffline := false
 	if venvName == "avm" {
 		if wheelsDir, werr := r.EnsureAvmWheels(); werr == nil && wheelsDir != "" {
-			if err := r.uvPipInstallOffline(ctx, uvBin, serviceDir, pyExe, wheelsDir, reqPath); err == nil {
+			if err := r.uvPipInstallOffline(ctx, uvBin, serviceDir, pyExe, wheelsDir, reqPath, false); err == nil {
 				installedOffline = true
 			} else if ctx.Err() != nil {
 				return "", ctx.Err()
@@ -459,13 +459,26 @@ func (r *RuntimeManager) EnsureServiceVenv(ctx context.Context, serviceDir, venv
 			return "", err
 		}
 	}
+	finish := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if requirementsStamp(reqPath) != wantStamp {
+			return errors.New("安装期间 requirements.txt 已更新，请重试")
+		}
+		return writeStamp(venvDir, wantStamp)
+	}
 	if err := probePython(ctx, pyExe, probeImports); err != nil {
-		return "", fmt.Errorf("%s 依赖校验失败：%w", serviceLabel, err)
-	}
-	if requirementsStamp(reqPath) != wantStamp {
-		return "", errors.New("安装期间 requirements.txt 已更新，请重试")
-	}
-	if err := writeStamp(venvDir, wantStamp); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if venvName != "avm" || !canRepairAVM(serviceDir, venvDir, wantStamp) {
+			return "", fmt.Errorf("%s 依赖校验失败：%w", serviceLabel, err)
+		}
+		if err := r.repairAVM(ctx, uvBin, serviceDir, venvDir, probeImports, finish); err != nil {
+			return "", fmt.Errorf("%s 依赖自动修复失败：%w", serviceLabel, err)
+		}
+	} else if err := finish(); err != nil {
 		return "", err
 	}
 	return pyExe, nil
@@ -542,11 +555,18 @@ func (r *RuntimeManager) createManagedVenv(ctx context.Context, uvBin, serviceDi
 	return nil
 }
 
-func (r *RuntimeManager) uvPipInstallOffline(ctx context.Context, uvBin, dir, pyExe, wheelsDir, reqPath string) error {
+func (r *RuntimeManager) uvPipInstallOffline(ctx context.Context, uvBin, dir, pyExe, wheelsDir, reqPath string, repair bool) error {
 	args := []string{"pip", "install", "--python", pyExe, "--no-index", "--find-links", wheelsDir, "-r", reqPath}
+	if repair {
+		args = append(args, "--offline", "--no-config", "--no-cache", "--reinstall")
+	}
 	cmd := exec.CommandContext(ctx, uvBin, args...)
 	cmd.Dir = dir
-	cmd.Env = r.pipEnv()
+	if repair {
+		cmd.Env = avmRepairEnv()
+	} else {
+		cmd.Env = r.pipEnv()
+	}
 	adb.HideWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

@@ -198,6 +198,36 @@ vec2 previewUV(vec2 eyeUV) {
                 0.5 - asin(clamp(dir.y, -1.0, 1.0)) / 3.14159265359);
 }
 
+// BEGIN_HDR_TO_SDR
+// 0 SDR (including decoder tone mapping), 1 PQ and 2 HLG.
+// The external OES sampler has already applied the YCbCr matrix.
+uniform float uHdrTransfer;
+vec3 toSdr(vec3 code) {
+    if (uHdrTransfer < 0.5) return code;
+    vec3 v = clamp(code, 0.0, 1.0);
+    vec3 linear2020;
+    if (uHdrTransfer < 1.5) {
+        vec3 p = pow(v, vec3(32.0 / 2523.0));
+        vec3 n = max(p - 0.8359375, vec3(0.0)) / (18.8515625 - 18.6875 * p);
+        linear2020 = pow(n, vec3(16384.0 / 2610.0)) * (10000.0 / 203.0);
+    } else {
+        vec3 lo = v * v / 3.0;
+        vec3 hi = (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+        vec3 scene = mix(lo, hi, step(vec3(0.5), v));
+        float lum = dot(scene, vec3(0.2627, 0.6780, 0.0593));
+        linear2020 = scene * pow(lum, 0.2) * (1000.0 / 203.0);
+    }
+    // Linear BT.2020 -> BT.709, then a continuous luminance shoulder.
+    vec3 rgb = mat3(1.660491, -0.124550, -0.018151,
+                   -0.587641,  1.132900, -0.100579,
+                   -0.072850, -0.008350,  1.118730) * linear2020;
+    float y = dot(linear2020, vec3(0.2627, 0.6780, 0.0593));
+    float mapped = y < 0.6 ? y : 1.0 - 0.16 / (y - 0.2);
+    rgb = clamp(rgb * (mapped / max(y, 0.000001)), 0.0, 1.0);
+    return mix(12.92 * rgb, 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), rgb));
+}
+// END_HDR_TO_SDR
+
 vec3 heldRgb(vec2 p) {
     float y = texture2D(uHeldY, p).r;
     vec2 cbcr = texture2D(uHeldUV, p).rg - vec2(0.5);
@@ -387,8 +417,9 @@ void main() {
     eyeMin += 0.5 * uTexel;
     eyeMax -= 0.5 * uTexel;
     vec3 rgb = hasEdgeSafeRgb ? edgeSafeRgb : tap(baseUV, eyeMin, eyeMax);
-    if (lighting) { gl_FragColor = vec4(rgb, 1.0); return; }
     if (uOutput > 0.5) {
+        rgb = toSdr(rgb);
+        if (lighting) { gl_FragColor = vec4(rgb, 1.0); return; }
         gl_FragColor = vec4(panoEdgeAlpha > 0.001 ? rgb : vec3(0.0), panoEdgeAlpha);
         return;
     }
@@ -418,6 +449,11 @@ void main() {
             }
             rgb = mix(mono, rgb, blend);
         }
+    }
+    // Map once after the blur/eye taps and before adding display-space effects.
+    // Held Y/UV frames were already mapped when captured.
+    rgb = toSdr(rgb);
+    if (wave) {
         // Translucent screen-blended optical caustic: delicate glass filament + cool prism aura, never chalky white.
         vec3 auraCol = mix(FX_TINT, vec3(0.40, 0.56, 1.00), 0.38);
         vec3 crestCol = mix(FX_TINT, vec3(0.95, 0.99, 1.00), 0.42);

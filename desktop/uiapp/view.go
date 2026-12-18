@@ -2,6 +2,7 @@ package uiapp
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -242,10 +243,10 @@ func (a *App) renderPendingSpatialModal(c *ui.Context, pal Palette) {
 				})
 
 				if questOn {
-					ui.Text(c, fmt.Sprintf("电脑端 PC 3D 运行环境与服务已准备完成，已检测到 %s。点击下方按钮即可通过数据线一键补同步；同步完成后即可拔线使用。", dev.Model)).
+					ui.Text(c, fmt.Sprintf("电脑端 PC 3D 运行环境与服务已准备完成，已检测到 %s。点击下方按钮即可通过数据线一键补同步；同步完成后即可拔线使用。", dev.DisplayModel())).
 						FontSize(12.5).TextColor(pal.TextSecondary)
 				} else {
-					ui.Text(c, "电脑端 PC 3D 运行环境与服务已准备完成。请用 USB 数据线连接 Quest 头显并点亮屏幕，连接后即可直接一键同步（关闭此窗后也可随时从顶部高亮条同步）。").
+					ui.Text(c, "电脑端 PC 3D 运行环境与服务已准备完成。请用 USB 数据线连接头显并点亮屏幕，连接后即可直接一键同步（关闭此窗后也可随时从顶部高亮条同步）。").
 						FontSize(12.5).TextColor(pal.TextSecondary)
 				}
 
@@ -293,6 +294,9 @@ func (a *App) renderSyncPickerModal(c *ui.Context, pal Palette) {
 	avmSt := a.avmSyncStatusLocked()
 	spatialSt := a.spatialSyncStatusLocked()
 	biliSt := a.biliSyncStatusLocked()
+	showExt := a.externalSourceConfiguredLocked()
+	extSt := a.externalSyncStatusLocked()
+	extName := strings.TrimSpace(a.settings.ExternalSource.Name)
 	a.mu.Unlock()
 
 	if !avmSt.ready {
@@ -303,6 +307,9 @@ func (a *App) renderSyncPickerModal(c *ui.Context, pal Palette) {
 	}
 	if !biliSt.ready {
 		pick.bilibili = false
+	}
+	if !showExt || !extSt.ready {
+		pick.external = false
 	}
 	questOn := dev != nil
 
@@ -396,12 +403,23 @@ func (a *App) renderSyncPickerModal(c *ui.Context, pal Palette) {
 						a.syncPicker.bilibili = v
 						a.mu.Unlock()
 					})
+					if showExt {
+						extTitle := "第三方源"
+						if extName != "" {
+							extTitle = "第三方源（" + extName + "）"
+						}
+						renderPickRow("sync-pick-ext", extTitle, &pick.external, extSt, func(v bool) {
+							a.mu.Lock()
+							a.syncPicker.external = v
+							a.mu.Unlock()
+						})
+					}
 				})
 
-				sel := syncSelection{avm: pick.avm, spatial: pick.spatial, bilibili: pick.bilibili}
+				sel := syncSelection{avm: pick.avm, spatial: pick.spatial, bilibili: pick.bilibili, external: pick.external}
 				selectedCount := sel.count()
 				if !questOn {
-					ui.Text(c, "Quest 数据线已断开，请重新插线后再确认同步").FontSize(11.5).TextColor(pal.StatusWarn)
+					ui.Text(c, "头显数据线已断开，请重新插线后再确认同步").FontSize(11.5).TextColor(pal.StatusWarn)
 				} else if selectedCount == 0 {
 					ui.Text(c, "请至少勾选 1 个已就绪的项目").FontSize(11.5).TextColor(pal.TextMuted)
 				}
@@ -416,7 +434,7 @@ func (a *App) renderSyncPickerModal(c *ui.Context, pal Palette) {
 					}
 					if pillButton(c, "sync-picker-confirm", pal, iconSync, confirmLbl, true, !questOn || selectedCount == 0 || apkBusy || pushBusy) {
 						open = false
-						a.confirmSyncPicker(syncSelection{avm: pick.avm, spatial: pick.spatial, bilibili: pick.bilibili})
+						a.confirmSyncPicker(syncSelection{avm: pick.avm, spatial: pick.spatial, bilibili: pick.bilibili, external: pick.external})
 					}
 				})
 			})

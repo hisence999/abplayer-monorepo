@@ -1,6 +1,7 @@
 #ifndef WHEAT_MEADOW_ATMOSPHERE_INCLUDED
 #define WHEAT_MEADOW_ATMOSPHERE_INCLUDED
 #include "UnityCG.cginc"
+#include "../../EnvironmentFilmLight.cginc"
 
 float _WheatTime;
 float _WheatWindSpeed;
@@ -48,6 +49,8 @@ inline half3 WheatSampleScreenDirColor(float3 rel, float3 rDir, float3 uDir, flo
 inline half3 WheatFilmGroundLight(float3 worldPos, half3 surfaceAlbedo)
 {
     if (_WheatScreenCenter.w <= 0.001) return 0;
+    UNITY_BRANCH if (ABPFilmActive())
+        return ABPFilmDiffuse(worldPos, float3(0, 1, 0)) * (surfaceAlbedo * 1.85h + .04h) * _WheatScreenCenter.w;
     float3 right = _WheatScreenRight.xyz;
     float3 up = _WheatScreenUp.xyz;
     float rLen = max(length(right), 0.1);
@@ -72,6 +75,12 @@ inline half3 WheatFilmGroundLight(float3 worldPos, half3 surfaceAlbedo)
 inline half3 WheatFilmMistLight(float3 worldPos, float3 viewDir)
 {
     if (_WheatScreenCenter.w <= 0.001) return 0;
+    UNITY_BRANCH if (ABPFilmActive())
+    {
+        float3 toPanel = _WheatScreenCenter.xyz - _WorldSpaceCameraPos;
+        half align = saturate(dot(viewDir, toPanel) * rsqrt(max(dot(toPanel, toPanel), .001)));
+        return ABPFilmSpill(worldPos) * ((.17h + .28h * align * align) * _WheatScreenCenter.w);
+    }
     float3 right = _WheatScreenRight.xyz;
     float3 up = _WheatScreenUp.xyz;
     float rLen = max(length(right), 0.1);
@@ -96,6 +105,9 @@ inline half3 WheatFilmMistLight(float3 worldPos, float3 viewDir)
 inline half3 WheatFilmSurfaceAndMistLight(float3 worldPos, float3 viewDir, half3 surfaceAlbedo, half airTransmittance)
 {
     if (_WheatScreenCenter.w <= 0.001) return 0;
+    UNITY_BRANCH if (ABPFilmActive())
+        return WheatFilmGroundLight(worldPos, surfaceAlbedo) * airTransmittance
+             + WheatFilmMistLight(worldPos, viewDir) * (0.60h * (1.0h - airTransmittance));
     float3 right = _WheatScreenRight.xyz;
     float3 up = _WheatScreenUp.xyz;
     float rLen = max(length(right), 0.1);
@@ -142,14 +154,18 @@ inline half3 WheatFilmSkyGlow(float3 worldDir)
     float a3 = a2 * align;
     float a5 = a3 * a2;
     half glow = (half)(a3 * 0.22 + (a5 * a5) * 0.12);
-    half3 filmCol = WheatSampleScreenDirColor(worldDir * 6.0, rDir, uDir, rLen, uLen);
-    return filmCol * (glow * (half)_WheatScreenCenter.w);
+    half3 filmCol = ABPFilmActive() ? ABPFilmSample(float2(dot(worldDir, rDir), dot(worldDir, uDir)), 2.0) :
+        WheatSampleScreenDirColor(worldDir * 6.0, rDir, uDir, rLen, uLen);
+    // Keep the far horizon in shadow. Scatter above the panel without
+    // cutting a glowing line between the sky and unlit grass.
+    half haze = lerp(1, .065h * smoothstep(-.035, .22, worldDir.y), _ABPFilmImmersion);
+    return filmCol * (glow * (half)_WheatScreenCenter.w) * haze;
 }
 
 inline half3 WheatApplyRuntimeAtmosphere(half3 col)
 {
-    half3 c = col * WheatExposure();
-    if (_WheatScreenTint.a > 0.001)
+    half3 c = col * WheatExposure() * ABPHouseLight(.041h);
+    if (!ABPFilmActive() && _WheatScreenTint.a > 0.001)
     {
         half lum = dot(c, half3(0.2126h, 0.7152h, 0.0722h));
         half3 relit = c * 0.58h + _WheatScreenTint.rgb * max(lum * 1.10h, 0.015h);
@@ -287,7 +303,7 @@ half3 WheatSkyColor(float3 dir)
     float sd16 = sd8 * sd8;
     sky += WHEAT_SRGB(1.00h, 0.93h, 0.76h, 1.0000h, 0.8524h, 0.5468h) * (half)((sd16 * sd8 * sd4) * 0.28);
 
-    if (_WheatScreenTint.a > 0.001)
+    if (!ABPFilmActive() && _WheatScreenTint.a > 0.001)
     {
         sky = lerp(sky, sky * 0.68h + _WheatScreenTint.rgb * 0.50h, _WheatScreenTint.a * 0.35h);
     }

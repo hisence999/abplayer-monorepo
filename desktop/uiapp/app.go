@@ -84,7 +84,7 @@ type App struct {
 	apkUpdater     *apk.Updater
 	biliClient     *syncpush.BiliClient
 
-	// Live Quest ADB state
+	// Live headset ADB state
 	adbAvailable       bool
 	adbEnumerated      bool
 	adbTransientMisses int
@@ -132,10 +132,14 @@ type App struct {
 	lastReleaseAttempt     time.Time
 	nowFunc                func() time.Time
 	localAPK               *apk.LocalAPK
+	picoAPK                *apk.LocalAPK
+	apkTargetSerial        string
+	apkTargetPico          bool
 	apkBusy                bool
 	apkCancel              context.CancelFunc
 	apkStage               string
 	apkProgress            float64
+	apkProgressUntil       time.Time
 	apkSpeed               string
 	apkLastResult          string
 
@@ -152,6 +156,21 @@ type App struct {
 	manualAvmToken    string
 	manualTokenOrigin string
 	manualSpatial     string
+	extSourceSecret    syncpush.ExternalSourceSecret
+	extDraftSecret     string
+	extProbeBusy       bool
+	extProbeOK         bool
+	extProbeStatus     string
+	extProviders       []adb.InstalledProvider
+	extProvidersSerial string
+	extProvidersBusy   bool
+	extProvidersErr    string
+	extPluginBusy      bool
+	extPluginOK        bool
+	extPluginStatus    string
+	extPluginUntil     time.Time
+	extRelaySerial    string
+	extRelayLocalPort int
 	pushBusy          bool
 	pushDone          bool
 	pushStatus        string
@@ -220,11 +239,15 @@ func NewApp() *App {
 	a.spatialManager = spatial.NewManager(cfg, a.runtimeManager, a.invalidate)
 	a.avmManager = avm.NewManager(cfg.AvmDir, cfg.AvmPort, a.runtimeManager, a.invalidate)
 	a.localAPK = apk.DiscoverLocalAPK(cfg.ABPlayerDir, cfg.LastLocalAPK)
+	a.picoAPK = apk.DiscoverPicoAPK()
 	a.desktopVersion, a.desktopVersionCode = embedded.ReadAvmVersion(cfg.AvmDir)
 
 	if !cfg.Staging() {
 		if sess, err := syncpush.LoadSession(); err == nil && sess.LoggedIn {
 			a.biliSession = sess
+		}
+		if sec, err := syncpush.LoadExternalSourceSecret(); err == nil && sec.Origin != "" && sec.Secret != "" {
+			a.extSourceSecret = sec
 		}
 	}
 	return a
@@ -520,7 +543,7 @@ func (a *App) saveSettings() {
 }
 
 func (a *App) primaryDeviceLocked() *adb.Device {
-	return adb.SelectQuest(a.devices, a.settings.TargetDeviceSerial)
+	return adb.SelectHeadset(a.devices, a.settings.TargetDeviceSerial)
 }
 
 // activeLANIPLocked selects the best cached LAN IPv4 with ZERO syscalls (safe on render thread).
@@ -607,7 +630,7 @@ func (a *App) pollHardwareLoop() {
 }
 
 // RetryQuestAuth triggers a fresh ADB RSA handshake (or backs up stale local
-// adbkey files and restarts ADB) so Quest 3 re-displays the USB debugging dialog.
+// adbkey files and restarts ADB) so the headset re-displays the USB debugging dialog.
 func (a *App) RetryQuestAuth(resetKeys bool) {
 	a.mu.Lock()
 	if a.adbAuthBusy {
@@ -646,17 +669,17 @@ func (a *App) RetryQuestAuth(resetKeys bool) {
 			a.adbAuthStatus = "重连失败：" + err.Error()
 		} else if resetKeys {
 			if backedUp {
-				a.adbAuthStatus = "已生成新密钥并重连（旧密钥已备份）。请戴上亮屏头显查看「允许 USB 调试」弹窗；若仍无弹窗，请拔线重启一次 Quest 3"
+				a.adbAuthStatus = "已生成新密钥并重连（旧密钥已备份）。请戴上亮屏头显查看「允许 USB 调试」弹窗；若仍无弹窗，请拔线重启一次头显"
 			} else {
-				a.adbAuthStatus = "已重启 ADB 并重新发起授权。请戴上亮屏头显查看「允许 USB 调试」弹窗；若仍无弹窗，请拔线重启一次 Quest 3"
+				a.adbAuthStatus = "已重启 ADB 并重新发起授权。请戴上亮屏头显查看「允许 USB 调试」弹窗；若仍无弹窗，请拔线重启一次头显"
 			}
 		} else {
-			a.adbAuthStatus = "已重发授权请求，请戴上亮屏头显确认（不要先点文件传输）；若仍不弹框，请点「重置密钥重连」或重启 Quest 3"
+			a.adbAuthStatus = "已重发授权请求，请戴上亮屏头显确认（不要先点文件传输）；若仍不弹框，请点「重置密钥重连」或重启头显"
 		}
 		a.mu.Unlock()
 		a.invalidate()
 		if authorized {
-			a.setNotice("ok", "Quest 3 已完成 USB 调试授权")
+			a.setNotice("ok", "头显已完成 USB 调试授权")
 		} else if err != nil {
 			a.setNotice("err", "重新请求授权失败："+err.Error())
 		} else if resetKeys {
@@ -804,6 +827,7 @@ func (a *App) pollHardwareOnceLocked() {
 	}
 	lans := config.DetectLANAddresses()
 	locAPK := apk.DiscoverLocalAPK(abDir, lastAPK)
+	picoAPK := apk.DiscoverPicoAPK()
 
 	a.mu.Lock()
 	if adbCli != a.adbClient || abDir != a.settings.ABPlayerDir || lastAPK != a.settings.LastLocalAPK {
@@ -824,7 +848,7 @@ func (a *App) pollHardwareOnceLocked() {
 	}
 	changed := a.tools != checks || a.adbEnumerated != enumerated || !slices.Equal(a.devices, devs) ||
 		checkDisk && a.diskCache != disk || checkGit && a.avmBranch != branch ||
-		!slices.Equal(a.lanAddrs, lans) || !reflect.DeepEqual(a.localAPK, locAPK)
+		!slices.Equal(a.lanAddrs, lans) || !reflect.DeepEqual(a.localAPK, locAPK) || !reflect.DeepEqual(a.picoAPK, picoAPK)
 	a.adbAvailable = avail
 	a.tools, a.adbEnumerated = checks, enumerated
 	a.devices = devs
@@ -841,6 +865,31 @@ func (a *App) pollHardwareOnceLocked() {
 		a.saveAsyncLocked()
 		changed = true
 	}
+	if d := a.primaryDeviceLocked(); d == nil || (a.extProvidersSerial != "" && a.extProvidersSerial != d.Serial) {
+		if len(a.extProviders) > 0 || a.extProvidersSerial != "" || a.extProvidersErr != "" {
+			a.extProviders = nil
+			a.extProvidersSerial = ""
+			a.extProvidersErr = ""
+			changed = true
+		}
+		if !a.extPluginBusy && a.extPluginStatus != "" {
+			a.extPluginStatus = ""
+			a.extPluginOK = false
+			changed = true
+		}
+		if a.extRelayLocalPort > 0 && a.extRelaySerial != "" {
+			oldSerial, oldPort, client := a.extRelaySerial, a.extRelayLocalPort, a.adbClient
+			a.extRelaySerial = ""
+			a.extRelayLocalPort = 0
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				_ = client.ForwardRemove(ctx, oldSerial, oldPort)
+			}()
+		}
+	} else if d != nil && a.settingsOpen && a.settingsAdvanced && !a.extProvidersBusy && a.extProvidersErr == "" && a.extProvidersSerial != d.Serial {
+		go a.RefreshInstalledProviders()
+	}
 	if checkDisk {
 		a.diskCache = disk
 	}
@@ -852,7 +901,7 @@ func (a *App) pollHardwareOnceLocked() {
 		a.clearAvmInfoLocked()
 		changed = true
 	}
-	a.localAPK = locAPK
+	a.localAPK, a.picoAPK = locAPK, picoAPK
 	a.mu.Unlock()
 	if changed {
 		a.invalidate()
@@ -1266,6 +1315,8 @@ func (a *App) checkRelease(manual bool) {
 				switch {
 				case a.desktopUpdateAvailableLocked():
 					noticeKind, noticeMsg = "warn", fmt.Sprintf("主应用有新版（%s），请前往 GitHub 下载新 EXE 覆盖安装", rel.DesktopAsset.Version)
+				case a.picoSelectedLocked(dev):
+					noticeKind, noticeMsg = "ok", "桌面端已检查更新，PICO 头显请使用本地安装包"
 				case rel != nil && rel.APKAsset != nil && dev != nil && dev.Installed && rel.NewerThan(dev.AppCode):
 					noticeKind, noticeMsg = "info", fmt.Sprintf("已连通 GitHub · 发现头显新版 %s，可点击「GH 更新」安装", rel.TagName)
 				case rel != nil && rel.TagName != "":
@@ -1303,15 +1354,20 @@ func (a *App) CancelAPKDownload() {
 
 func (a *App) downloadAndInstallReleaseAPK(expectedSerial string) {
 	a.mu.Lock()
-	if a.apkBusy || a.pushBusy {
+	if a.apkBusy || a.pushBusy || a.extPluginBusy {
 		a.mu.Unlock()
 		return
 	}
 	rel := a.releaseInfo
 	dev := a.primaryDeviceLocked()
 	if expectedSerial != "" && (!a.onboardingActiveLocked() || a.onboard.step != obInstall ||
-		dev == nil || dev.Serial != expectedSerial || a.onboard.serial != expectedSerial) {
+		!a.onboard.matchesHeadset(dev) || a.onboard.serial != expectedSerial) {
 		a.mu.Unlock()
+		return
+	}
+	if dev != nil && dev.IsPico() {
+		a.mu.Unlock()
+		a.setNotice("warn", "PICO Space Pro 请使用本地 PICO 安装包")
 		return
 	}
 	if rel == nil || rel.APKAsset == nil {
@@ -1321,7 +1377,7 @@ func (a *App) downloadAndInstallReleaseAPK(expectedSerial string) {
 	}
 	if dev == nil {
 		a.mu.Unlock()
-		a.setNotice("warn", "请先通过数据线连接 Quest 3")
+		a.setNotice("warn", "请先通过数据线连接头显")
 		return
 	}
 	if dev.Installed && !rel.NewerThan(dev.AppCode) {
@@ -1332,6 +1388,7 @@ func (a *App) downloadAndInstallReleaseAPK(expectedSerial string) {
 	serial := dev.Serial
 	ctx, cancel := context.WithCancel(context.Background())
 	a.apkBusy = true
+	a.apkTargetSerial, a.apkTargetPico = serial, false
 	a.apkCancel = cancel
 	a.apkStage = "正在从 GitHub 拉取 APK…"
 	a.apkProgress = 0.02
@@ -1384,32 +1441,20 @@ func (a *App) downloadAndInstallReleaseAPK(expectedSerial string) {
 	}()
 }
 
-func (a *App) InstallLocalAPK(apkPath string) {
-	a.installLocalAPK(apkPath, "")
-}
-
-func (a *App) installLocalAPK(apkPath, expectedSerial string) {
+func (a *App) installLocalAPK(apkPath string, expected *adb.Device, remember bool) {
 	a.mu.Lock()
-	if a.apkBusy || a.pushBusy {
+	if a.apkBusy || a.pushBusy || a.extPluginBusy {
 		a.mu.Unlock()
 		return
 	}
 	dev := a.primaryDeviceLocked()
-	if expectedSerial != "" && (dev == nil || dev.Serial != expectedSerial) {
+	if dev == nil || expected == nil || dev.Serial != expected.Serial || dev.IsPico() != expected.IsPico() {
 		a.mu.Unlock()
 		a.setNotice("warn", "头显已变化，已取消安装")
 		return
 	}
-	if dev == nil {
-		a.mu.Unlock()
-		a.setNotice("warn", "未检测到已授权的 Quest 3 设备")
-		return
-	}
 	serial := dev.Serial
-	if expectedSerial != "" {
-		a.settings.LastLocalAPK = apkPath
-		a.saveAsyncLocked()
-	}
+	a.apkTargetSerial, a.apkTargetPico = serial, dev.IsPico()
 	a.apkBusy = true
 	a.apkStage = "ADB 推送安装中…"
 	a.apkProgress = 0.25
@@ -1426,14 +1471,19 @@ func (a *App) installLocalAPK(apkPath, expectedSerial string) {
 			a.pollHardwareOnce()
 			a.invalidate()
 		}()
-		a.installAPKToSerial(context.Background(), serial, apkPath, 0.35)
+		if a.installAPKToSerial(context.Background(), serial, apkPath, 0.35) && remember && !dev.IsPico() {
+			a.mu.Lock()
+			a.settings.LastLocalAPK = apkPath
+			a.saveAsyncLocked()
+			a.mu.Unlock()
+		}
 	}()
 }
 
 func (a *App) PickLocalAPKAndInstall() {
 	a.mu.Lock()
 	win, dev := a.win, a.primaryDeviceLocked()
-	blocked := dev == nil || a.apkBusy || a.pushBusy
+	blocked := dev == nil || a.apkBusy || a.pushBusy || a.extPluginBusy
 	a.mu.Unlock()
 	if blocked {
 		return
@@ -1441,7 +1491,7 @@ func (a *App) PickLocalAPKAndInstall() {
 	go func() {
 		paths, err := a.openDialog(mygo.OpenDialogOptions{
 			Parent: win,
-			Title:  "选择本地 ABPlayer APK 安装到 Quest 3",
+			Title:  "选择 ABPlayer 安装包 · " + dev.DisplayModel(),
 			Filters: []mygo.FileFilter{
 				{Name: "Android 安装包", Extensions: []string{"apk"}},
 			},
@@ -1453,13 +1503,13 @@ func (a *App) PickLocalAPKAndInstall() {
 		if len(paths) == 0 {
 			return
 		}
-		a.installLocalAPK(paths[0], dev.Serial)
+		a.installLocalAPK(paths[0], dev, true)
 	}()
 }
 
-func (a *App) installAPKToSerial(ctx context.Context, serial, apkPath string, startProg float64) {
+func (a *App) installAPKToSerial(ctx context.Context, serial, apkPath string, startProg float64) bool {
 	a.mu.Lock()
-	a.apkStage = "正在通过 ADB 安装到 Quest 3…"
+	a.apkStage = "正在通过 ADB 安装到头显…"
 	client := a.adbClient
 	a.apkProgress = startProg
 	a.apkSpeed = ""
@@ -1479,13 +1529,15 @@ func (a *App) installAPKToSerial(ctx context.Context, serial, apkPath string, st
 		a.apkLastResult = err.Error()
 		a.mu.Unlock()
 		a.setNotice("err", err.Error())
-		return
+		return false
 	}
 	a.mu.Lock()
 	a.apkProgress = 1.0
+	a.apkProgressUntil = a.nowLocked().Add(headsetSuccessDuration)
 	a.apkLastResult = a.apkStage
 	a.mu.Unlock()
-	a.setNotice("ok", "Quest 3 APK 更新安装完成")
+	a.setNotice("ok", "头显应用安装完成")
+	return true
 }
 
 // --- Bilibili QR Login & Ephemeral One-Click Push ---
@@ -1676,10 +1728,15 @@ func (a *App) SyncAvmToQuest() {
 }
 
 func (a *App) buildPushPayloadLocked() syncpush.ConfigPayload {
-	return a.buildPushPayloadForLocked(a.settings.PushAvm, a.settings.PushSpatial, a.settings.PushBilibili)
+	pushExt := a.settings.PushExternal && a.externalSyncStatusLocked().ready
+	return a.buildPushPayloadForAllLocked(a.settings.PushAvm, a.settings.PushSpatial, a.settings.PushBilibili, pushExt)
 }
 
 func (a *App) buildPushPayloadForLocked(pushAvm, pushSpatial, pushBili bool) syncpush.ConfigPayload {
+	return a.buildPushPayloadForAllLocked(pushAvm, pushSpatial, pushBili, false)
+}
+
+func (a *App) buildPushPayloadForAllLocked(pushAvm, pushSpatial, pushBili, pushExt bool) syncpush.ConfigPayload {
 	var p syncpush.ConfigPayload
 	p.DesktopID = a.settings.DesktopID
 	p.DesktopName, _ = os.Hostname()
@@ -1696,6 +1753,17 @@ func (a *App) buildPushPayloadForLocked(pushAvm, pushSpatial, pushBili bool) syn
 	}
 	if !a.settings.Staging() && pushBili && a.biliSession.LoggedIn {
 		p.BilibiliCookie = a.biliSession.CookieHeader
+	}
+	if !a.settings.Staging() && pushExt {
+		if origin, ok := syncpush.ValidateExternalOrigin(a.settings.ExternalSource.Origin); ok {
+			p.ExtSourceOrigin = origin
+			p.ExtSourceName = strings.TrimSpace(a.settings.ExternalSource.Name)
+			p.ExtSourceDial = config.NormalizeExternalDialect(a.settings.ExternalSource.Dialect)
+			p.ExtSourceAuth = config.NormalizeExternalAuthMode(a.settings.ExternalSource.AuthMode)
+			if p.ExtSourceAuth != "none" {
+				p.ExtSourceSecret = a.resolvedExternalSecretLocked(origin)
+			}
+		}
 	}
 	return p
 }

@@ -56,8 +56,23 @@ Shader "Obsidian Lake/Lake Floor"
                 float3 normal : TEXCOORD2;
                 float2 local : TEXCOORD3;
                 half tag : TEXCOORD4;
+                nointerpolation float3 drop0 : TEXCOORD5;
+                nointerpolation float3 drop1 : TEXCOORD6;
+                nointerpolation float3 drop2 : TEXCOORD7;
                 UNITY_VERTEX_OUTPUT_STEREO
             };
+
+            // All pixels and both eyes see the same three drop centres and ages.
+            float3 DropState(float t, int k)
+            {
+                float phase = t / (2.7 + k * 1.31) + k * 0.37;
+                float cycle = floor(phase);
+                float age = frac(phase);
+                float2 h = LakeHash22(float2(cycle, k * 17.0 + 3.0));
+                float bearing = (h.x - 0.5) * 3.8;
+                float2 centre = float2(sin(bearing), cos(bearing)) * (2.6 + h.y * 6.5);
+                return float3(centre, age);
+            }
 
             Raster vert(Vertex v)
             {
@@ -72,27 +87,27 @@ Shader "Obsidian Lake/Lake Floor"
                 o.normal = UnityObjectToWorldNormal(v.normal);
                 o.local = v.vertex.xz;
                 o.tag = v.color.r;
+                o.drop0 = DropState(_LakeTime, 0);
+                o.drop1 = DropState(_LakeTime, 1);
+                o.drop2 = DropState(_LakeTime, 2);
                 return o;
             }
 
             // A few drops land on the lake at a time, mostly in front of the viewer.
-            float2 DropRings(float2 xz, float t)
+            float2 DropRing(float2 xz, float3 drop)
             {
+                float2 offset = xz - drop.xy;
+                float age = drop.z;
+                // At 3.2 m beyond the ring exp(-12*x*x) underflows even in float.
+                float bound = age * 2.4 + 3.2;
                 float2 slope = 0;
-                [unroll] for (int k = 0; k < 3; k++)
+                UNITY_BRANCH if (dot(offset, offset) <= bound * bound)
                 {
-                    float phase = t / (2.7 + k * 1.31) + k * 0.37;
-                    float cycle = floor(phase);
-                    float age = frac(phase);
-                    float2 h = LakeHash22(float2(cycle, k * 17.0 + 3.0));
-                    float bearing = (h.x - 0.5) * 3.8;
-                    float2 centre = float2(sin(bearing), cos(bearing)) * (2.6 + h.y * 6.5);
-                    float2 offset = xz - centre;
                     float d = length(offset) + 1e-4;
                     float x = d - age * 2.4;
-                    slope += offset / d * (sin(x * 30.0) * exp(-x * x * 12.0) * (1 - age) * (1 - age));
+                    slope = offset / d * (sin(x * 30.0) * exp(-x * x * 12.0) * (1 - age) * (1 - age));
                 }
-                return slope * 0.08;
+                return slope;
             }
 
             half4 frag(Raster i) : SV_Target
@@ -109,11 +124,16 @@ Shader "Obsidian Lake/Lake Floor"
                              + (tex2D(_RippleTex, xz * 0.83 + t * float2(-0.015, 0.026)).xy * 2 - 1) * 0.4;
                 float bump = lerp(_StoneBump, _WaterBump, water);
                 slope *= bump;
-                if (water > 0.5h && _DropStrength > 0.001 && dist < 25.6)
-                    slope += DropRings(xz, t) * (_DropStrength * saturate(1.6 - dist * 0.0625));
+                // Drop centres are within 9.1 m. The largest ring plus its tail
+                // reaches another 2.4 + 3.2 m, so all three are zero by 15 m.
+                if (water > 0.5h && _DropStrength > 0.001 && dist < 25.6 && dot(xz, xz) < 225.0)
+                {
+                    float2 rings = DropRing(xz, i.drop0) + DropRing(xz, i.drop1) + DropRing(xz, i.drop2);
+                    slope += (rings * 0.08) * (_DropStrength * saturate(1.6 - dist * 0.0625));
+                }
                 // One drop below the screen. Distort both the sky and the film reflection
                 // using the water normal, with no billboard or extra transparent pass.
-                if (_LakeArrival > 0.0 && _LakeArrival < 1.0)
+                if (water > 0 && _LakeArrival > 0.0 && _LakeArrival < 1.0)
                 {
                     float2 offset = xz - float2(0.0, 4.8);
                     float radius = length(offset);
@@ -145,6 +165,7 @@ Shader "Obsidian Lake/Lake Floor"
                 half3 reflection = LakeSkyReflection(R, log2(max(1.0, rough * 81.5)));
                 if (R.y > 0.005)
                     reflection += LakeStarsReflection(mul((float3x3)_LakeCelestial, R), max(pixel, rough), t) * smoothstep(0.0, 0.1, R.y);
+                reflection *= ABPHouseLight(.13h);
                 half3 filmAvg = LakeFilmAverage();
                 if (_LakeScreenCenter.w >= 0.5)
                 {
@@ -175,13 +196,17 @@ Shader "Obsidian Lake/Lake Floor"
                     half veins = tex2Dgrad(_NoiseTex, stoneUv, stoneGx, stoneGy).a;
                     body = lerp(half3(0.004h, 0.004h, 0.006h), half3(0.022h, 0.017h, 0.030h), veins);
                 }
-                half3 light = LakeFilmIrradianceWithAvg(i.world, N, filmAvg) + half3(0.02h, 0.03h, 0.04h);
+                half3 incident = LakeFilmIrradianceWithAvg(i.world, N, filmAvg);
+                half3 light = incident + half3(0.02h, 0.03h, 0.04h) * ABPHouseLight(.13h);
                 half3 color = body * light * (1 - fres) + reflection * fres;
+                // Broad subsurface scatter survives between the sharper wave glints.
+                if (ABPFilmActive()) color += incident * ((.028h + .067h * _ABPFilmImmersion) * water * (1 - fres));
 
                 half rim = (1 - water) * flat * smoothstep(_PlatformRadius - 0.04, _PlatformRadius - 0.015, length(xz));
                 if (rim > 0.001h)
                 {
-                    half3 rimColor = lerp(_RimColor.rgb, filmAvg * 0.8h, _RimFilm * _LakeScreenCenter.w);
+                    half3 rimFilm = ABPFilmActive() ? ABPFilmSpill(i.world) * _LakeScreenParams.x : filmAvg;
+                    half3 rimColor = lerp(_RimColor.rgb * ABPHouseLight(.13h), rimFilm * 0.8h, _RimFilm * _LakeScreenCenter.w);
                     color += rim * rimColor;
                 }
                 return half4(color, 1);

@@ -22,6 +22,8 @@ namespace ABPlayer
 
         CatalogHomeView home;
         RectTransform libraryCanvas, barCanvas, browse, cancelLayer, cancelBox;
+        RectTransform bilibiliRetry;
+        string retryTrack;
         Transform searchPanel, backing, progress;
         CanvasGroup libraryInk, backingInk, browserInk, playerInk, photoInk, progressInk, cancelInk;
         BrightnessController brightness;
@@ -256,6 +258,7 @@ namespace ABPlayer
 
         internal bool Navigate(ViewModel.PlayerViewType target,ViewModel.PlayerViewType? from)
         {
+            HideBilibiliRetry();
             const ViewModel.PlayerViewType library=ViewModel.PlayerViewType.Search, feed=ViewModel.PlayerViewType.FeedStream;
             if(target!=library && photoMode)
             {
@@ -331,8 +334,61 @@ namespace ABPlayer
             return crossing;
         }
 
+        void ShowBilibiliRetry()
+        {
+            if (retryTrack == decoder.CurrentTrackId) return;
+            // With no frame the usual controller tap cannot reveal hidden playback controls.
+            var ui = UIController.GetInstance();
+            if (ui && ui.isImmersiveUIMode) ui.ExitImmersiveUIMode();
+            if (!bilibiliRetry)
+            {
+                var style = home.Style;
+                bilibiliRetry = Rect(Shell, "Bilibili playback retry");
+                bilibiliRetry.sizeDelta = new Vector2(790f, 64f);
+                var message = PanelText(bilibiliRetry, "Reason", "B站读取失败，试用海外兼容模式？", 21, style.ink, true);
+                Box(message.rectTransform, 0, 2, 385, 32);
+                var hint = PanelText(bilibiliRetry, "Remember", "播放成功后自动记住，可在设置中关闭", 17, style.muted, true);
+                Box(hint.rectTransform, 0, 34, 385, 26);
+                var retry = PillButton(bilibiliRetry, "切换并重试", () =>
+                {
+                    if (decoder && retryTrack == decoder.CurrentTrackId)
+                        PlayerApp.GetVideoPlayerManager()?.RetryBilibiliCompatibility();
+                }, style, true);
+                Box((RectTransform)retry.transform, 401, 5, 216, 54);
+                var back = PillButton(bilibiliRetry, "返回", () => PlayerApp.GetViewModel()?.NavigateBack(), style);
+                Box((RectTransform)back.transform, 635, 5, 155, 54);
+            }
+            if (State == Phase.WaitingForFrame)
+            {
+                waitingElapsed = .46f;
+                Sample();
+            }
+            retryTrack = decoder.CurrentTrackId;
+            float scale = Mathf.Min(1f, Mathf.Min(Shell.rect.width / 840f, Shell.rect.height / 72f));
+            bilibiliRetry.localScale = new Vector3(scale, scale, 1);
+            bilibiliRetry.gameObject.SetActive(true);
+            cancelLayer.gameObject.SetActive(false);
+            playerInk.alpha = progressInk.alpha = 0;
+            SetInputs();
+        }
+
+        void HideBilibiliRetry()
+        {
+            if (retryTrack == null) return;
+            retryTrack = null;
+            bilibiliRetry.gameObject.SetActive(false);
+            Sample();
+        }
+
         void LateUpdate()
         {
+            if ((DrivesVideo || State == Phase.Playing) && decoder && decoder.PlaybackError != null &&
+                PlayerApp.GetVideoPlayerManager()?.CanOfferBilibiliCompatibility == true)
+            {
+                if (!settingsOverlay) ShowBilibiliRetry();
+                return;
+            }
+            HideBilibiliRetry();
             if(photoMode && State==Phase.Library)
             {
                 SyncPhotoBarState(forceSize: false);
@@ -442,6 +498,7 @@ namespace ABPlayer
         internal void SetSettingsOverlay(bool open)
         {
             settingsOverlay = open;
+            if (open) HideBilibiliRetry();
             SyncBackingVisibility();
             SetInputs();
         }
@@ -457,7 +514,7 @@ namespace ABPlayer
             libraryInk.interactable=libraryInk.blocksRaycasts=browsing;
             browserInk.interactable=browserInk.blocksRaycasts=browsing;
             libraryRay.enabled=browsing;
-            bool playing=!settingsOverlay && (State==Phase.Playing || (State==Phase.Opening && position>=.88f));
+            bool playing=retryTrack == null && !settingsOverlay && (State==Phase.Playing || (State==Phase.Opening && position>=.88f));
             playerInk.interactable=playerInk.blocksRaycasts=playing;
             progressInk.interactable=progressInk.blocksRaycasts=playing;
         }
@@ -565,26 +622,9 @@ namespace ABPlayer
             float extIntensity)
         {
             if (!mat) return;
-            float heightRef = Mathf.Max(0.002f, Mathf.Abs(localScale.y));
-            float aspect = Mathf.Max(0.005f, Mathf.Abs(localScale.x) / heightRef);
-            float targetCornerNorm;
-            float targetFeatherNorm;
-            if (virtualEnv)
-            {
-                EnvironmentScreenHole.ComputeHoleFeatherMetrics(
-                    heightRef, aspect, relight, extIntensity, featherEnabled, outwardFeatherPref,
-                    out targetCornerNorm, out targetFeatherNorm, out _);
-            }
-            else if (featherEnabled)
-            {
-                targetCornerNorm = Mathf.Min(0.08f / heightRef, 0.4f * Mathf.Min(1f, aspect));
-                targetFeatherNorm = 0.084f / heightRef;
-            }
-            else
-            {
-                targetCornerNorm = Mathf.Min(Relighted.CleanCornerMetres / heightRef, 0.45f * Mathf.Min(1f, aspect));
-                targetFeatherNorm = 0f;
-            }
+            EnvironmentScreenHole.ComputeFlatFeatherMetrics(localScale, featherEnabled, virtualEnv,
+                outwardFeatherPref, relight, extIntensity, out float aspect, out float targetCornerNorm,
+                out float targetFeatherNorm);
             if (mat.HasProperty("_PhotoFeather")) mat.SetFloat("_PhotoFeather", 1f);
             if (mat.HasProperty("_ScreenAspect")) mat.SetFloat("_ScreenAspect", aspect);
             if (mat.HasProperty("_CornerRNorm")) mat.SetFloat("_CornerRNorm", targetCornerNorm);

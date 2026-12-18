@@ -42,12 +42,12 @@ namespace ABPlayer
         {
             float envBright = Mathf.Clamp01(frame.EnvironmentBrightness);
             float relight = frame.ImmersiveRelightBlend;
-            bool filmActive = linkEnabled && frame.FilmLinkEnabled && frame.HasVideo && frame.FilmMirrorTexture != null;
+            bool filmActive = linkEnabled && frame.HasLinkedImage && frame.FilmMirrorTexture != null;
 
             // Scale dusk sky & sun smoothly with Environment Brightness; dim static dusk light
             // when Immersive Relight is active so film irradiance takes center stage on the cloud sea.
-            float skyScale = Mathf.Lerp(0.18f, 1.15f, envBright) * Mathf.Lerp(1f, filmActive ? 0.48f : 0.78f, relight);
-            float sunScale = Mathf.Lerp(0.14f, 1.25f, envBright) * Mathf.Lerp(1f, filmActive ? 0.34f : 0.72f, relight);
+            float skyScale = Mathf.Lerp(0.18f, 1.15f, envBright) * Mathf.Lerp(1f, filmActive ? 0.48f : 0.78f, frame.HouseDimming);
+            float sunScale = Mathf.Lerp(0.14f, 1.25f, envBright) * Mathf.Lerp(1f, filmActive ? 0.34f : 0.72f, frame.HouseDimming);
             // Let the horizon appear before the direct sunlight reaches full exposure.
             sunScale *= Mathf.SmoothStep(0.30f, 1f, Mathf.InverseLerp(.32f, .93f, frame.ArrivalProgress));
             if (cloudSky) cloudSky.SetRuntimeExposure(skyScale, sunScale);

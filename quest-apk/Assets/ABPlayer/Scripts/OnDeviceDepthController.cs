@@ -226,6 +226,8 @@ namespace ABPlayer
         public RenderTexture ActiveSyncedRgbTexture =>
             (HasValidDepth && displayedSlot >= 0 && displayedSlot < RingSlotCount) ? slots[displayedSlot].rgbFull : null;
 
+        internal long ActiveSyncedPtsMs => ActiveSyncedRgbTexture ? slots[displayedSlot].mediaPtsMs : -1L;
+
         public float TargetInferenceHz { get; set; } = DefaultInferenceHz;
         public float StereoStrength { get; private set; } = DefaultStereoStrength;
         public float Convergence { get; set; } = DefaultConvergence;

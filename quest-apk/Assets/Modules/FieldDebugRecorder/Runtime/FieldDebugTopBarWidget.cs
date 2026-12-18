@@ -14,7 +14,7 @@ namespace ABPlayer.FieldDebug
     public sealed class FieldDebugTopBarWidget : MonoBehaviour
     {
         public const float BrowseButtonWidth = 92f;
-        public const float BrowseRightReserve = 108f;
+        public const float BrowseRightReserve = 212f;
         public const float PlaybackButtonWidth = 66f;
         public const float PlaybackRightReserve = 74f;
 
@@ -23,6 +23,7 @@ namespace ABPlayer.FieldDebug
         ButtonHoverColorEffect hover;
         TMP_Text label;
         bool compact;
+        bool logButton;
         int lastShownSeconds = -1;
         FieldDebugState lastVisualState = (FieldDebugState)(-1);
         bool lastVideoActive;
@@ -37,6 +38,8 @@ namespace ABPlayer.FieldDebug
         {
             var btn = CreatePill(header, style, BrowseButtonWidth, height, false);
             Box((RectTransform)btn.transform, style.panel.x - style.inset - BrowseButtonWidth, y, BrowseButtonWidth, height);
+            var logs = CreatePill(header, style, BrowseButtonWidth, height, false, true);
+            Box((RectTransform)logs.transform, style.panel.x - style.inset - 2 * BrowseButtonWidth - 12f, y, BrowseButtonWidth, height);
             return btn;
         }
 
@@ -50,10 +53,10 @@ namespace ABPlayer.FieldDebug
             return btn;
         }
 
-        static Button CreatePill(RectTransform parent, CatalogAppearance style, float width, float height, bool isCompact)
+        static Button CreatePill(RectTransform parent, CatalogAppearance style, float width, float height, bool isCompact, bool logs = false)
         {
-            var btn = PillButton(parent, "", FieldDebugRecorder.Toggle, style, false, isCompact, isCompact ? 14.5f : 17f);
-            btn.name = "Debug录屏";
+            var btn = PillButton(parent, "", logs ? FieldDebugRecorder.ToggleLogs : FieldDebugRecorder.Toggle, style, false, isCompact, isCompact ? 14.5f : 17f);
+            btn.name = logs ? "Debug日志" : "Debug录屏";
             var rect = (RectTransform)btn.transform;
             var widget = btn.gameObject.AddComponent<FieldDebugTopBarWidget>();
             widget.button = btn;
@@ -61,6 +64,7 @@ namespace ABPlayer.FieldDebug
             widget.hover = btn.GetComponent<ButtonHoverColorEffect>();
             widget.label = btn.GetComponentInChildren<TMP_Text>(true);
             widget.compact = isCompact;
+            widget.logButton = logs;
 
             float dotSize = isCompact ? 8f : 10f;
             float dotLeft = isCompact ? 9f : 13f;
@@ -112,7 +116,8 @@ namespace ABPlayer.FieldDebug
             bool vid = FieldDebugRecorder.VideoActive;
             int sec = st == FieldDebugState.Recording ? Mathf.FloorToInt(FieldDebugRecorder.ElapsedSeconds) : -1;
 
-            if (forceColors || st != lastVisualState || vid != lastVideoActive)
+            bool changed = forceColors || st != lastVisualState || vid != lastVideoActive;
+            if (changed)
             {
                 lastVisualState = st;
                 lastVideoActive = vid;
@@ -135,14 +140,14 @@ namespace ABPlayer.FieldDebug
                     hover.normalColor = compact ? new Color(1f, 1f, 1f, 0.08f) : new Color(1f, 1f, 1f, 0.16f);
                     hover.hoverColor = compact ? new Color(1f, 1f, 1f, 0.24f) : new Color(1f, 1f, 1f, 0.30f);
                     hover.selectedColor = new Color(1f, 1f, 1f, 0.90f);
-                    if (dot) dot.color = IdleDot;
+                    if (dot) dot.color = logButton ? new Color(0.25f, 0.92f, 0.84f) : IdleDot;
                 }
                 hover.SetSelected(false);
                 hover.RefreshVisual();
                 button.interactable = st != FieldDebugState.Finalizing;
             }
 
-            if (sec != lastShownSeconds || forceColors)
+            if (sec != lastShownSeconds || changed)
             {
                 lastShownSeconds = sec;
                 if (dot && st == FieldDebugState.Recording)
@@ -151,8 +156,9 @@ namespace ABPlayer.FieldDebug
                 {
                     FieldDebugState.RequestingPermission => compact ? "授权" : "授权中",
                     FieldDebugState.Finalizing => compact ? "保存" : "保存中",
+                    FieldDebugState.Recording when !compact && logButton == vid => "停止",
                     FieldDebugState.Recording => $"{sec / 60:00}:{sec % 60:00}",
-                    _ => "REC"
+                    _ => logButton ? "LOG" : "REC"
                 };
             }
         }

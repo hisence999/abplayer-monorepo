@@ -94,7 +94,12 @@ namespace ObsidianLake
         {
             ResetRuntimeAtmosphere();
             Shader.SetGlobalTexture(SkyTex, Texture2D.blackTexture);
-            if (sky) { sky.Release(); DestroyImmediate(sky); }
+            if (sky)
+            {
+                if (RenderTexture.active == sky) RenderTexture.active = null;
+                sky.Release();
+                DestroyImmediate(sky);
+            }
             if (pass) DestroyImmediate(pass);
         }
 
@@ -138,7 +143,15 @@ namespace ObsidianLake
             pass.SetFloat(FilmTint, runtimeFilmTint >= 0f ? runtimeFilmTint : filmTint);
             pass.SetFloat(AuroraAngle, time * auroraTurn / 60f * Mathf.Deg2Rad);
             pass.SetFloat(AuroraClock, time);
-            Graphics.Blit(Texture2D.blackTexture, sky, pass);
+            var previous = RenderTexture.active;
+            try
+            {
+                Graphics.Blit(Texture2D.blackTexture, sky, pass);
+            }
+            finally
+            {
+                RenderTexture.active = previous;
+            }
             Shader.SetGlobalTexture(SkyTex, sky);
         }
 
